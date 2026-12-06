@@ -1,0 +1,357 @@
+using System.Text.Json.Serialization;
+
+namespace PrintCutStudio.Core.Models;
+
+/// <summary>
+/// Built-in (A4, A3) or user-saved custom paper size preset in millimeters.
+/// </summary>
+public sealed class PaperPreset
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Custom";
+    public double WidthMm { get; set; } = 297.0;
+    public double HeightMm { get; set; } = 210.0;
+    public bool IsBuiltIn { get; set; }
+
+    /// <summary>
+    /// Runtime indicator set by PaperPresetRepository when this preset is configured as the startup default.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsDefault { get; set; }
+
+    // Paper print margins (default 5 mm)
+    public double PrintMarginTopMm { get; set; } = 5.0;
+    public double PrintMarginBottomMm { get; set; } = 5.0;
+    public double PrintMarginLeftMm { get; set; } = 5.0;
+    public double PrintMarginRightMm { get; set; } = 5.0;
+
+    // Registration mark offsets (default 10 mm)
+    public double MarginTopMm { get; set; } = 10.0;
+    public double MarginBottomMm { get; set; } = 10.0;
+    public double MarginLeftMm { get; set; } = 10.0;
+    public double MarginRightMm { get; set; } = 10.0;
+
+    public PaperSheet ToPaperSheet() => new()
+    {
+        Name = Name,
+        WidthMm = WidthMm,
+        HeightMm = HeightMm,
+        PrintMarginTopMm = PrintMarginTopMm,
+        PrintMarginBottomMm = PrintMarginBottomMm,
+        PrintMarginLeftMm = PrintMarginLeftMm,
+        PrintMarginRightMm = PrintMarginRightMm,
+        MarginTopMm = MarginTopMm,
+        MarginBottomMm = MarginBottomMm,
+        MarginLeftMm = MarginLeftMm,
+        MarginRightMm = MarginRightMm
+    };
+
+    public PaperPreset Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        WidthMm = WidthMm,
+        HeightMm = HeightMm,
+        IsBuiltIn = IsBuiltIn,
+        IsDefault = IsDefault,
+        PrintMarginTopMm = PrintMarginTopMm,
+        PrintMarginBottomMm = PrintMarginBottomMm,
+        PrintMarginLeftMm = PrintMarginLeftMm,
+        PrintMarginRightMm = PrintMarginRightMm,
+        MarginTopMm = MarginTopMm,
+        MarginBottomMm = MarginBottomMm,
+        MarginLeftMm = MarginLeftMm,
+        MarginRightMm = MarginRightMm
+    };
+
+    public override string ToString() => IsDefault
+        ? $"★ {Name} ({WidthMm:0.#}×{HeightMm:0.#} mm) [Mặc định]"
+        : $"{Name} ({WidthMm:0.#}×{HeightMm:0.#} mm)";
+}
+
+public enum ContourShapeMode
+{
+    AutoDetect,
+    Freeform,
+    Circle,
+    Ellipse,
+    Rectangle,
+    Triangle,
+    Hexagon
+}
+
+public enum NestingMode
+{
+    RectangularMaxRects,
+    TrueShapeSaving,
+    GridSharedCut
+}
+
+public enum NestingRotationMode
+{
+    Fixed0,
+    Orthogonal0Or90,
+    FourWay0_90_180_270
+}
+
+public sealed class NestingOptions
+{
+    public NestingMode Mode { get; set; } = NestingMode.RectangularMaxRects;
+    public NestingRotationMode RotationMode { get; set; } = NestingRotationMode.FourWay0_90_180_270;
+    public double SpacingMm { get; set; } = 3.0;
+    /// <summary>
+    /// When true, duplicates designs to fill 1 sheet to maximum capacity.
+    /// When false, places exact Quantity of each StickerDesign across 1 or more sheets.
+    /// </summary>
+    public bool FillSingleSheet { get; set; } = false;
+    /// <summary>
+    /// When true, protects only the 4 corner registration mark zones (carving/omitting individual items
+    /// that would cover a mark without deleting entire rows or columns).
+    /// </summary>
+    public bool AvoidRegistrationMarks { get; set; } = true;
+    /// <summary>
+    /// Extra safety clearance (mm) around each of the 4 corner registration marks.
+    /// </summary>
+    public double MarkAvoidanceClearanceMm { get; set; } = 2.5;
+    /// <summary>
+    /// Over-extension (mm) added to outer endpoints of straight shared-edge grid cut lines
+    /// in <see cref="NestingMode.GridSharedCut"/> mode to guarantee clean corner release.
+    /// </summary>
+    public double GridCutExtendMm { get; set; } = 1.0;
+    public PaperSheet Paper { get; set; } = PaperSheet.CreateDefaultA4();
+    public RegistrationMarkSpec RegistrationMarks { get; set; } = new();
+}
+
+/// <summary>
+/// A single imported customer design (PNG, JPG, SVG, PDF) with its physical size, quantity,
+/// contour settings, and generated cut contours in local sticker mm coordinates (Bottom-Left origin).
+/// </summary>
+public sealed class StickerDesign
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "Sticker";
+    public string SourceFilePath { get; set; } = string.Empty;
+    public string FileType { get; set; } = "PNG";
+
+    public double WidthMm { get; set; } = 50.0;
+    public double HeightMm { get; set; } = 50.0;
+    public double NaturalAspectRatio { get; set; } = 1.0;
+    public int Quantity { get; set; } = 1;
+
+    // Auto-Contour parameters
+    public double ContourOffsetMm { get; set; } = 0.0;
+    public double ContourSmoothness { get; set; } = 35.0;
+    public int BackgroundThreshold { get; set; } = 240;
+    public bool IncludeInnerHoles { get; set; }
+    public ContourShapeMode ShapeMode { get; set; } = ContourShapeMode.AutoDetect;
+    public double CornerRadiusMm { get; set; } = 0.0;
+    public string DetectedShapeLabel { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Generated cut contours in local sticker mm space, where artwork occupies [0..WidthMm] x [0..HeightMm]
+    /// (Bottom-Left origin). Positive ContourOffsetMm may extend slightly outside [0..WidthMm].
+    /// </summary>
+    public List<CutPolyline> CutContoursMm { get; set; } = new();
+
+    /// <summary>
+    /// Compact downsampled foreground pixel occupancy mask (row-major, Y-down, 1 = visible ink pixel,
+    /// 0 = transparent / removed background) used for pixel-accurate corner registration mark avoidance.
+    /// </summary>
+    public byte[]? OpaquePixelMask { get; set; }
+    public int OpaquePixelMaskWidth { get; set; }
+    public int OpaquePixelMaskHeight { get; set; }
+
+    public (double MinX, double MinY, double MaxX, double MaxY) GetCombinedBoundsMm()
+    {
+        double minX = 0.0, minY = 0.0;
+        double maxX = Math.Max(0.1, WidthMm);
+        double maxY = Math.Max(0.1, HeightMm);
+
+        foreach (var path in CutContoursMm)
+        {
+            foreach (var pt in path.Points)
+            {
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.Y > maxY) maxY = pt.Y;
+            }
+        }
+
+        return (minX, minY, maxX, maxY);
+    }
+
+    public StickerDesign Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        SourceFilePath = SourceFilePath,
+        FileType = FileType,
+        WidthMm = WidthMm,
+        HeightMm = HeightMm,
+        NaturalAspectRatio = NaturalAspectRatio,
+        Quantity = Quantity,
+        ContourOffsetMm = ContourOffsetMm,
+        ContourSmoothness = ContourSmoothness,
+        BackgroundThreshold = BackgroundThreshold,
+        IncludeInnerHoles = IncludeInnerHoles,
+        ShapeMode = ShapeMode,
+        CornerRadiusMm = CornerRadiusMm,
+        DetectedShapeLabel = DetectedShapeLabel,
+        CutContoursMm = CutContoursMm.Select(c => c.Clone()).ToList(),
+        OpaquePixelMask = OpaquePixelMask?.ToArray(),
+        OpaquePixelMaskWidth = OpaquePixelMaskWidth,
+        OpaquePixelMaskHeight = OpaquePixelMaskHeight
+    };
+}
+
+/// <summary>
+/// One placed instance of a StickerDesign inside a NestedSheet's cut area (mm, Bottom-Left origin).
+/// </summary>
+public sealed class NestedPlacement
+{
+    public Guid DesignId { get; init; }
+    public string DesignName { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Bottom-Left X of the rotated artwork rectangle inside the cut area (mm).
+    /// </summary>
+    public double ArtworkXMm { get; init; }
+
+    /// <summary>
+    /// Bottom-Left Y of the rotated artwork rectangle inside the cut area (mm).
+    /// </summary>
+    public double ArtworkYMm { get; init; }
+
+    public double ArtworkWidthMm { get; init; }
+    public double ArtworkHeightMm { get; init; }
+
+    /// <summary>
+    /// Counter-clockwise rotation angle in degrees (0, 90, 180, 270).
+    /// </summary>
+    public double RotationDegrees { get; init; }
+
+    /// <summary>
+    /// Ready-to-cut contours already transformed into cut-area mm coordinates.
+    /// </summary>
+    public List<CutPolyline> CutPathsMm { get; init; } = new();
+
+    /// <summary>
+    /// Single canonical transform from sticker-local mm (Bottom-Left origin) to cut-area mm.
+    /// Shared identically by AutoNestingEngine, SkiaCanvasControl, and PrintPdfExporter.
+    /// </summary>
+    public static PointMm TransformLocalToCutArea(
+        PointMm localPt,
+        double artworkWidthMm,
+        double artworkHeightMm,
+        double rotationDegrees,
+        double artworkOriginXMm,
+        double artworkOriginYMm)
+    {
+        int deg = (((int)Math.Round(rotationDegrees)) % 360 + 360) % 360;
+        double rx, ry;
+        switch (deg)
+        {
+            case 90:
+                rx = artworkHeightMm - localPt.Y;
+                ry = localPt.X;
+                break;
+            case 180:
+                rx = artworkWidthMm - localPt.X;
+                ry = artworkHeightMm - localPt.Y;
+                break;
+            case 270:
+                rx = localPt.Y;
+                ry = artworkWidthMm - localPt.X;
+                break;
+            default:
+                rx = localPt.X;
+                ry = localPt.Y;
+                break;
+        }
+
+        return new PointMm(artworkOriginXMm + rx, artworkOriginYMm + ry);
+    }
+
+    public static (double RotatedW, double RotatedH) GetRotatedBoxSize(double widthMm, double heightMm, double rotationDegrees)
+    {
+        int deg = (((int)Math.Round(rotationDegrees)) % 360 + 360) % 360;
+        return deg is 90 or 270 ? (heightMm, widthMm) : (widthMm, heightMm);
+    }
+
+    public NestedPlacement Clone() => new()
+    {
+        DesignId = DesignId,
+        DesignName = DesignName,
+        ArtworkXMm = ArtworkXMm,
+        ArtworkYMm = ArtworkYMm,
+        ArtworkWidthMm = ArtworkWidthMm,
+        ArtworkHeightMm = ArtworkHeightMm,
+        RotationDegrees = RotationDegrees,
+        CutPathsMm = CutPathsMm.Select(p => p.Clone()).ToList()
+    };
+}
+
+/// <summary>
+/// One complete print-and-cut sheet (paper, 4-margin registration marks, artwork placements, and cut paths).
+/// </summary>
+public sealed class NestedSheet
+{
+    public int SheetIndex { get; init; } = 1;
+    public PaperSheet Paper { get; init; } = PaperSheet.CreateDefaultA4();
+    public RegistrationMarkSpec RegistrationMarks { get; init; } = new();
+    public List<NestedPlacement> Placements { get; init; } = new();
+    public double UtilizationPercent { get; init; }
+
+    /// <summary>
+    /// Sheet-level merged straight cut lines generated in <see cref="NestingMode.GridSharedCut"/> mode.
+    /// When non-empty, replaces per-placement contours for canvas rendering, PDF export, and cutter output.
+    /// </summary>
+    public List<CutPolyline>? SharedCutPathsMm { get; set; }
+
+    public CutJob ToCutJob(string? jobName = null)
+    {
+        var cutPaths = new List<CutPolyline>();
+        if (SharedCutPathsMm is { Count: > 0 })
+        {
+            foreach (var path in SharedCutPathsMm)
+                cutPaths.Add(path.Clone());
+        }
+        else
+        {
+            foreach (var placement in Placements)
+            {
+                foreach (var path in placement.CutPathsMm)
+                {
+                    cutPaths.Add(path.Clone());
+                }
+            }
+        }
+
+        return new CutJob
+        {
+            Name = jobName ?? $"Sheet_{SheetIndex}",
+            Paper = Paper.Clone(),
+            RegistrationMarks = RegistrationMarks.Clone(),
+            CutPaths = cutPaths
+        };
+    }
+
+    public NestedSheet Clone() => new()
+    {
+        SheetIndex = SheetIndex,
+        Paper = Paper.Clone(),
+        RegistrationMarks = RegistrationMarks.Clone(),
+        Placements = Placements.Select(p => p.Clone()).ToList(),
+        UtilizationPercent = UtilizationPercent,
+        SharedCutPathsMm = SharedCutPathsMm?.Select(p => p.Clone()).ToList()
+    };
+}
+
+public sealed record NestingResult(
+    List<NestedSheet> Sheets,
+    int TotalRequestedCount,
+    int TotalPlacedCount,
+    int UnplacedCount,
+    double AverageUtilizationPercent,
+    string Summary);

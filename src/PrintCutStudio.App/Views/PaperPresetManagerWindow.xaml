@@ -1,0 +1,161 @@
+<Window x:Class="PrintCutStudio.App.Views.PaperPresetManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Quản lý khổ giấy (A4 / A3 / Custom mm)"
+        Width="740" Height="520"
+        MinWidth="680" MinHeight="460"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WindowBg}"
+        Foreground="{DynamicResource TextPrimary}">
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="265"/>
+            <ColumnDefinition Width="12"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Left: List of Paper Presets -->
+        <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource CardBorder}" Margin="0">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="Khổ giấy đã lưu (double-click để chọn)" Style="{StaticResource SectionHeader}"/>
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                    <Button Content="★ Đặt làm khổ mặc định"
+                            Command="{Binding SetDefaultSelectedCommand}"
+                            IsEnabled="{Binding CanSetDefaultSelected}"
+                            Margin="0,0,0,6"/>
+                    <Button Content="+ Thêm khổ Custom"
+                            Command="{Binding CreateNewCustomCommand}"
+                            Style="{StaticResource PrimaryButton}"
+                            Margin="0,0,0,6"/>
+                    <Button Content="Xóa khổ đã chọn"
+                            Command="{Binding DeleteSelectedCommand}"
+                            IsEnabled="{Binding CanDeleteSelected}"
+                            Style="{StaticResource DangerButton}"/>
+                </StackPanel>
+                <ListBox ItemsSource="{Binding Presets}"
+                         SelectedItem="{Binding SelectedPreset}"
+                         MouseDoubleClick="OnPresetDoubleClicked"
+                         Padding="4"/>
+            </DockPanel>
+        </Border>
+
+        <!-- Right: Paper Editor -->
+        <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource CardBorder}" Margin="0">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel IsEnabled="{Binding CanEditSelected}">
+                    <TextBlock Text="Thông số khổ giấy Custom (mm)" Style="{StaticResource SectionHeader}"/>
+
+                    <TextBlock Text="Tên khổ giấy" Style="{StaticResource FieldLabel}"/>
+                    <TextBox Text="{Binding PresetName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"/>
+
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Chiều rộng (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding WidthMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Chiều cao (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding HeightMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- 4 Paper Print Margins -->
+                    <TextBlock Text="4 lề giấy vùng in theo khổ này (mặc định 5 mm)" Style="{StaticResource SectionHeader}" FontSize="12"/>
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Trên" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding PrintMarginTopMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Dưới" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding PrintMarginBottomMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="Trái" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding PrintMarginLeftMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="6">
+                            <TextBlock Text="Phải" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding PrintMarginRightMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- 4 Registration Mark Offsets -->
+                    <TextBlock Text="4 lề bon mặc định theo khổ này (mặc định 10 mm)" Style="{StaticResource SectionHeader}" FontSize="12"/>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Cách mép trên (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding MarginTopMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Cách mép dưới (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding MarginBottomMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Cách mép trái (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding MarginLeftMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Cách mép phải (mm)" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Text="{Binding MarginRightMm, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <!-- Bottom Bar -->
+        <DockPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,12,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" Margin="12,0,0,0">
+                <Button Content="Chọn khổ này"
+                        Command="{Binding SelectAndApplyCommand}"
+                        IsEnabled="{Binding CanSelectAndApply}"
+                        Style="{StaticResource PrimaryButton}"
+                        Margin="0,0,8,0"
+                        MinWidth="115"/>
+                <Button Content="Lưu khổ giấy"
+                        Command="{Binding SaveSelectedCommand}"
+                        IsEnabled="{Binding CanEditSelected}"
+                        Margin="0,0,8,0"
+                        MinWidth="105"/>
+                <Button Content="Đóng" Click="OnCloseClicked" MinWidth="72"/>
+            </StackPanel>
+            <TextBlock Text="{Binding StatusMessage}"
+                       Foreground="{DynamicResource TextSecondary}"
+                       FontSize="11.5"
+                       TextWrapping="Wrap"
+                       VerticalAlignment="Center"/>
+        </DockPanel>
+    </Grid>
+</Window>

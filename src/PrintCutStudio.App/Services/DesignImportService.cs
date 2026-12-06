@@ -1,0 +1,523 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using PDFtoImage;
+using PrintCutStudio.Core.Models;
+using PrintCutStudio.Core.Services;
+using PrintCutStudio.Drivers.Export;
+using SkiaSharp;
+using Svg.Skia;
+
+namespace PrintCutStudio.App.Services;
+
+public sealed class ImportedDesignPackage : IDisposable
+{
+    public required StickerDesign Design { get; init; }
+    public required ArtworkRenderAsset RenderAsset { get; init; }
+    public required byte[] ContourPixelBuffer { get; init; }
+    public required int ContourPixelWidth { get; init; }
+    public required int ContourPixelHeight { get; init; }
+    public BitmapSource? Thumbnail { get; init; }
+
+    public ImportedDesignPackage Clone() => new()
+    {
+        Design = Design.Clone(),
+        RenderAsset = RenderAsset.Clone(),
+        ContourPixelBuffer = (byte[])ContourPixelBuffer.Clone(),
+        ContourPixelWidth = ContourPixelWidth,
+        ContourPixelHeight = ContourPixelHeight,
+        Thumbnail = Thumbnail
+    };
+
+    public void Dispose()
+    {
+        RenderAsset.Dispose();
+    }
+}
+
+/// <summary>
+/// Imports customer artwork in PNG, JPG/JPEG/BMP, SVG, and PDF formats into ready-to-contour,
+/// ready-to-nest StickerDesign packages with high-res SkiaSharp render assets and fast working contour buffers.
+/// </summary>
+public static class DesignImportService
+{
+    private const int MaxContourBufferEdgePx = 1800;
+    private const double DefaultBitmapDpi = 300.0;
+
+    public static IReadOnlyList<ImportedDesignPackage> ImportFile(string filePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        if (!File.Exists(filePath))
+            throw new FileNotFoundException("Không tìm thấy file thiết kế.", filePath);
+
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        return ext switch
+        {
+            ".svg" => new[] { ImportSvg(filePath) },
+            ".pdf" => ImportPdf(filePath),
+            ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp" => new[] { ImportBitmapFile(filePath, ext.TrimStart('.').ToUpperInvariant()) },
+            _ => throw new NotSupportedException($"Định dạng '{ext}' chưa được hỗ trợ. Hỗ trợ: PNG, JPG, SVG, PDF.")
+        };
+    }
+
+    public static void RecomputeContours(ImportedDesignPackage package)
+    {
+        ArgumentNullException.ThrowIfNull(package);
+        var d = package.Design;
+        var opts = new AutoContourOptions(
+            OffsetMm: d.ContourOffsetMm,
+            Smoothness: d.ContourSmoothness,
+            BackgroundThreshold: d.BackgroundThreshold,
+            IncludeInnerHoles: d.IncludeInnerHoles,
+            ShapeMode: d.ShapeMode,
+            CornerRadiusMm: d.CornerRadiusMm);
+
+        var gen = AutoContourEngine.GenerateContoursWithInfo(
+            package.ContourPixelBuffer,
+            package.ContourPixelWidth,
+            package.ContourPixelHeight,
+            d.WidthMm,
+            d.HeightMm,
+            opts,
+            isBgra: true,
+            contourNamePrefix: d.Name);
+
+        d.CutContoursMm = gen.Contours;
+        d.DetectedShapeLabel = gen.ShapeLabel;
+
+        var (opaqueMask, maskW, maskH) = AutoContourEngine.BuildCompactOpaquePixelMask(
+            package.ContourPixelBuffer,
+            package.ContourPixelWidth,
+            package.ContourPixelHeight,
+            isBgra: true,
+            bgThreshold: d.BackgroundThreshold,
+            maxEdge: 160);
+        d.OpaquePixelMask = opaqueMask;
+        d.OpaquePixelMaskWidth = maskW;
+        d.OpaquePixelMaskHeight = maskH;
+    }
+
+    private static ImportedDesignPackage ImportBitmapFile(string filePath, string fileType)
+    {
+        using var decoded = SKBitmap.Decode(filePath)
+            ?? throw new InvalidOperationException($"Không thể giải mã ảnh '{Path.GetFileName(filePath)}'.");
+
+        var highRes = ConvertToStandardBgra(decoded);
+
+        // Preserve original JPEG bytes for zero-loss DCTDecode passthrough (including original CMYK JPEGs!)
+        byte[]? origJpegBytes = null;
+        bool origJpegIsCmyk = false;
+        if (string.Equals(fileType, "JPG", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileType, "JPEG", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                byte[] raw = File.ReadAllBytes(filePath);
+                var jpegInfo = IccColorConverter.InspectJpegHeader(raw);
+                if (jpegInfo.IsValidJpeg && jpegInfo.Width == highRes.Width && jpegInfo.Height == highRes.Height)
+                {
+                    origJpegBytes = raw;
+                    origJpegIsCmyk = jpegInfo.IsCmyk;
+                }
+            }
+            catch
+            {
+                // Non-fatal: fall back to decoded bitmap
+            }
+        }
+
+        // Compute sensible physical print size (default 300 DPI; clamp extreme pixel-only web images to 60mm)
+        double widthMm = Math.Round(highRes.Width * 25.4 / DefaultBitmapDpi, 1);
+        double heightMm = Math.Round(highRes.Height * 25.4 / DefaultBitmapDpi, 1);
+        NormalizeDefaultSizeIfExtreme(ref widthMm, ref heightMm, highRes.Width, highRes.Height);
+
+        var design = new StickerDesign
+        {
+            Name = Path.GetFileNameWithoutExtension(filePath),
+            SourceFilePath = filePath,
+            FileType = fileType,
+            WidthMm = widthMm,
+            HeightMm = heightMm,
+            NaturalAspectRatio = (double)highRes.Width / Math.Max(1, highRes.Height),
+            Quantity = 1
+        };
+
+        var renderAsset = new ArtworkRenderAsset
+        {
+            Bitmap = highRes,
+            OriginalJpegBytes = origJpegBytes,
+            OriginalJpegIsCmyk = origJpegIsCmyk
+        };
+
+        return FinalizePackage(design, renderAsset, highRes);
+    }
+
+    private static ImportedDesignPackage ImportSvg(string filePath)
+    {
+        byte[] svgBytes = File.ReadAllBytes(filePath);
+        using var svg = new SKSvg();
+        using var ms = new MemoryStream(svgBytes);
+        var loadedPic = svg.Load(ms)
+            ?? throw new InvalidOperationException($"Không thể đọc file SVG '{Path.GetFileName(filePath)}'.");
+
+        var cull = loadedPic.CullRect;
+        if (cull.Width <= 0 || cull.Height <= 0)
+            throw new InvalidOperationException("File SVG không có vùng vẽ hợp lệ (CullRect rỗng).");
+
+        // Record a detached SKPicture so disposing SKSvg never invalidates the render asset
+        using var recorder = new SKPictureRecorder();
+        var recordCanvas = recorder.BeginRecording(new SKRect(0, 0, cull.Width, cull.Height));
+        recordCanvas.Translate(-cull.Left, -cull.Top);
+        recordCanvas.DrawPicture(loadedPic);
+        var detachedPicture = recorder.EndRecording();
+
+        // Standard CSS SVG DPI is 96 px/inch -> mm
+        double widthMm = Math.Round(cull.Width * 25.4 / 96.0, 1);
+        double heightMm = Math.Round(cull.Height * 25.4 / 96.0, 1);
+        NormalizeDefaultSizeIfExtreme(ref widthMm, ref heightMm, cull.Width, cull.Height);
+
+        // Rasterize working bitmap at high resolution for contour extraction & thumbnail
+        double scale = Math.Min(1200.0 / Math.Max(cull.Width, cull.Height), 4.0);
+        int pxW = Math.Clamp((int)Math.Round(cull.Width * scale), 64, 1400);
+        int pxH = Math.Clamp((int)Math.Round(cull.Height * scale), 64, 1400);
+
+        var rasterBitmap = new SKBitmap(new SKImageInfo(pxW, pxH, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var canvas = new SKCanvas(rasterBitmap))
+        {
+            canvas.Clear(SKColors.Transparent);
+            canvas.Scale(pxW / cull.Width, pxH / cull.Height);
+            canvas.DrawPicture(detachedPicture);
+        }
+
+        var design = new StickerDesign
+        {
+            Name = Path.GetFileNameWithoutExtension(filePath),
+            SourceFilePath = filePath,
+            FileType = "SVG",
+            WidthMm = widthMm,
+            HeightMm = heightMm,
+            NaturalAspectRatio = cull.Width / Math.Max(0.01, cull.Height),
+            Quantity = 1
+        };
+
+        return FinalizePackage(design, new ArtworkRenderAsset { VectorPicture = detachedPicture, Bitmap = rasterBitmap, OriginalSvgBytes = svgBytes }, rasterBitmap);
+    }
+
+    private static IReadOnlyList<ImportedDesignPackage> ImportPdf(string filePath)
+    {
+        byte[] pdfBytes = File.ReadAllBytes(filePath);
+        int pageCount = Conversion.GetPageCount(pdfBytes);
+        if (pageCount <= 0)
+            throw new InvalidOperationException("File PDF không có trang nào.");
+
+        // Import up to 10 pages cleanly (most sticker PDFs are 1-4 pages)
+        int pagesToImport = Math.Min(pageCount, 10);
+        var results = new List<ImportedDesignPackage>(pagesToImport);
+        string baseName = Path.GetFileNameWithoutExtension(filePath);
+
+        for (int p = 0; p < pagesToImport; p++)
+        {
+            var pageSizePt = Conversion.GetPageSize(pdfBytes, page: p);
+            double widthMm = Math.Round(pageSizePt.Width * 25.4 / 72.0, 1);
+            double heightMm = Math.Round(pageSizePt.Height * 25.4 / 72.0, 1);
+
+            // Render sharp 400 DPI preview/contour bitmap (capped safely at 3600px) while keeping original PDF vector bytes intact for export!
+            double maxIn = Math.Max(pageSizePt.Width, pageSizePt.Height) / 72.0;
+            int previewDpi = Math.Clamp((int)Math.Floor(3600.0 / Math.Max(0.5, maxIn)), 300, 400);
+
+            using var rendered = Conversion.ToImage(
+                pdfBytes,
+                page: p,
+                options: new PDFtoImage.RenderOptions(Dpi: previewDpi, BackgroundColor: SKColors.Transparent));
+
+            var highRes = ConvertToStandardBgra(rendered);
+            string name = pagesToImport > 1 ? $"{baseName}_P{p + 1}" : baseName;
+
+            var design = new StickerDesign
+            {
+                Name = name,
+                SourceFilePath = filePath,
+                FileType = "PDF",
+                WidthMm = Math.Max(5.0, widthMm),
+                HeightMm = Math.Max(5.0, heightMm),
+                NaturalAspectRatio = Math.Max(0.01, pageSizePt.Width / Math.Max(0.01, pageSizePt.Height)),
+                Quantity = 1
+            };
+
+            var renderAsset = new ArtworkRenderAsset
+            {
+                Bitmap = highRes,
+                OriginalPdfBytes = pdfBytes,
+                OriginalPdfPageIndex = p,
+                OriginalPdfWidthPt = pageSizePt.Width,
+                OriginalPdfHeightPt = pageSizePt.Height
+            };
+
+            results.Add(FinalizePackage(design, renderAsset, highRes));
+        }
+
+        return results;
+    }
+
+    private static ImportedDesignPackage FinalizePackage(StickerDesign design, ArtworkRenderAsset asset, SKBitmap sourceBitmap)
+    {
+        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap);
+        var thumb = CreateWpfThumbnail(sourceBitmap, 52);
+
+        var package = new ImportedDesignPackage
+        {
+            Design = design,
+            RenderAsset = asset,
+            ContourPixelBuffer = buf,
+            ContourPixelWidth = cw,
+            ContourPixelHeight = ch,
+            Thumbnail = thumb
+        };
+
+        RecomputeContours(package);
+        return package;
+    }
+
+    /// <summary>
+    /// Reconstructs an <see cref="ImportedDesignPackage"/> from embedded lossless bytes inside a saved .pcs archive
+    /// WITHOUT overwriting <paramref name="savedDesign"/>'s exact frozen CutContoursMm!
+    /// </summary>
+    public static ImportedDesignPackage RestorePackageFromBytes(
+        StickerDesign savedDesign,
+        byte[] assetBytes,
+        string assetExtension,
+        int pdfPageIndex = 0)
+    {
+        ArgumentNullException.ThrowIfNull(savedDesign);
+        ArgumentNullException.ThrowIfNull(assetBytes);
+
+        string ext = assetExtension.Trim().ToLowerInvariant();
+        if (!ext.StartsWith('.'))
+            ext = "." + ext;
+
+        ArtworkRenderAsset asset;
+        SKBitmap sourceBitmap;
+
+        if (ext == ".pdf")
+        {
+            int pageCount = Conversion.GetPageCount(assetBytes);
+            int safePage = Math.Clamp(pdfPageIndex, 0, Math.Max(0, pageCount - 1));
+            var pageSizePt = Conversion.GetPageSize(assetBytes, page: safePage);
+            double maxIn = Math.Max(pageSizePt.Width, pageSizePt.Height) / 72.0;
+            int previewDpi = Math.Clamp((int)Math.Floor(3600.0 / Math.Max(0.5, maxIn)), 300, 400);
+
+            using var rendered = Conversion.ToImage(
+                assetBytes,
+                page: safePage,
+                options: new PDFtoImage.RenderOptions(Dpi: previewDpi, BackgroundColor: SKColors.Transparent));
+
+            sourceBitmap = ConvertToStandardBgra(rendered);
+            asset = new ArtworkRenderAsset
+            {
+                Bitmap = sourceBitmap,
+                OriginalPdfBytes = assetBytes,
+                OriginalPdfPageIndex = safePage,
+                OriginalPdfWidthPt = pageSizePt.Width,
+                OriginalPdfHeightPt = pageSizePt.Height
+            };
+        }
+        else if (ext == ".svg")
+        {
+            using var svg = new SKSvg();
+            using var ms = new MemoryStream(assetBytes);
+            var loadedPic = svg.Load(ms)
+                ?? throw new InvalidOperationException($"Không thể giải mã SVG cho tem '{savedDesign.Name}'.");
+            var cull = loadedPic.CullRect;
+            using var recorder = new SKPictureRecorder();
+            var recordCanvas = recorder.BeginRecording(new SKRect(0, 0, Math.Max(1, cull.Width), Math.Max(1, cull.Height)));
+            recordCanvas.Translate(-cull.Left, -cull.Top);
+            recordCanvas.DrawPicture(loadedPic);
+            var detachedPicture = recorder.EndRecording();
+
+            double scale = Math.Min(1200.0 / Math.Max(1f, Math.Max(cull.Width, cull.Height)), 4.0);
+            int pxW = Math.Clamp((int)Math.Round(cull.Width * scale), 64, 1400);
+            int pxH = Math.Clamp((int)Math.Round(cull.Height * scale), 64, 1400);
+            sourceBitmap = new SKBitmap(new SKImageInfo(pxW, pxH, SKColorType.Bgra8888, SKAlphaType.Premul));
+            using (var canvas = new SKCanvas(sourceBitmap))
+            {
+                canvas.Clear(SKColors.Transparent);
+                canvas.Scale(pxW / Math.Max(1f, cull.Width), pxH / Math.Max(1f, cull.Height));
+                canvas.DrawPicture(detachedPicture);
+            }
+
+            asset = new ArtworkRenderAsset
+            {
+                VectorPicture = detachedPicture,
+                Bitmap = sourceBitmap,
+                OriginalSvgBytes = assetBytes
+            };
+        }
+        else
+        {
+            using var decoded = SKBitmap.Decode(assetBytes)
+                ?? throw new InvalidOperationException($"Không thể giải mã ảnh cho tem '{savedDesign.Name}'.");
+            sourceBitmap = ConvertToStandardBgra(decoded);
+
+            byte[]? origJpeg = null;
+            bool origJpegCmyk = false;
+            if (ext is ".jpg" or ".jpeg")
+            {
+                var info = IccColorConverter.InspectJpegHeader(assetBytes);
+                if (info.IsValidJpeg && info.Width == sourceBitmap.Width && info.Height == sourceBitmap.Height)
+                {
+                    origJpeg = assetBytes;
+                    origJpegCmyk = info.IsCmyk;
+                }
+            }
+
+            asset = new ArtworkRenderAsset
+            {
+                Bitmap = sourceBitmap,
+                OriginalJpegBytes = origJpeg,
+                OriginalJpegIsCmyk = origJpegCmyk
+            };
+        }
+
+        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap);
+        var thumb = CreateWpfThumbnail(sourceBitmap, 52);
+
+        // Rebuild compact opaque pixel mask for mark avoidance if user later edits settings,
+        // while keeping savedDesign.CutContoursMm 100% untouched!
+        var (opaqueMask, maskW, maskH) = AutoContourEngine.BuildCompactOpaquePixelMask(
+            buf, cw, ch, isBgra: true, bgThreshold: savedDesign.BackgroundThreshold, maxEdge: 160);
+        savedDesign.OpaquePixelMask = opaqueMask;
+        savedDesign.OpaquePixelMaskWidth = maskW;
+        savedDesign.OpaquePixelMaskHeight = maskH;
+
+        return new ImportedDesignPackage
+        {
+            Design = savedDesign,
+            RenderAsset = asset,
+            ContourPixelBuffer = buf,
+            ContourPixelWidth = cw,
+            ContourPixelHeight = ch,
+            Thumbnail = thumb
+        };
+    }
+
+    public static byte[]? EncodeThumbnailPngBytes(SKBitmap? sourceBitmap, int maxEdge = 128)
+    {
+        if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
+            return null;
+
+        double scale = Math.Min(1.0, (double)maxEdge / Math.Max(sourceBitmap.Width, sourceBitmap.Height));
+        int tw = Math.Max(12, (int)Math.Round(sourceBitmap.Width * scale));
+        int th = Math.Max(12, (int)Math.Round(sourceBitmap.Height * scale));
+
+        using var resized = sourceBitmap.Resize(new SKImageInfo(tw, th, SKColorType.Bgra8888, SKAlphaType.Premul), SKFilterQuality.Medium);
+        using var img = SKImage.FromBitmap(resized ?? sourceBitmap);
+        using var data = img.Encode(SKEncodedImageFormat.Png, 90);
+        return data?.ToArray();
+    }
+
+    private static SKBitmap ConvertToStandardBgra(SKBitmap src)
+    {
+        var targetInfo = new SKImageInfo(src.Width, src.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var copy = new SKBitmap(targetInfo);
+        using var canvas = new SKCanvas(copy);
+        canvas.Clear(SKColors.Transparent);
+        canvas.DrawBitmap(src, 0, 0);
+        return copy;
+    }
+
+    private static (byte[] Buffer, int Width, int Height) BuildContourBuffer(SKBitmap src)
+    {
+        int w = src.Width;
+        int h = src.Height;
+        int maxEdge = Math.Max(w, h);
+
+        SKBitmap working;
+        bool disposeWorking = false;
+
+        if (maxEdge > MaxContourBufferEdgePx)
+        {
+            double scale = (double)MaxContourBufferEdgePx / maxEdge;
+            int nw = Math.Max(8, (int)Math.Round(w * scale));
+            int nh = Math.Max(8, (int)Math.Round(h * scale));
+            working = src.Resize(new SKImageInfo(nw, nh, SKColorType.Bgra8888, SKAlphaType.Unpremul), SKFilterQuality.High)
+                      ?? src;
+            disposeWorking = !ReferenceEquals(working, src);
+        }
+        else
+        {
+            working = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+            using var canvas = new SKCanvas(working);
+            canvas.Clear(SKColors.Transparent);
+            canvas.DrawBitmap(src, 0, 0);
+            disposeWorking = true;
+        }
+
+        try
+        {
+            int byteCount = working.Width * working.Height * 4;
+            var bytes = new byte[byteCount];
+            Marshal.Copy(working.GetPixels(), bytes, 0, byteCount);
+            return (bytes, working.Width, working.Height);
+        }
+        finally
+        {
+            if (disposeWorking)
+                working.Dispose();
+        }
+    }
+
+    private static BitmapSource? CreateWpfThumbnail(SKBitmap src, int maxSize)
+    {
+        try
+        {
+            double scale = Math.Min((double)maxSize / Math.Max(1, src.Width), (double)maxSize / Math.Max(1, src.Height));
+            int tw = Math.Max(8, (int)Math.Round(src.Width * scale));
+            int th = Math.Max(8, (int)Math.Round(src.Height * scale));
+
+            using var resized = src.Resize(new SKImageInfo(tw, th, SKColorType.Bgra8888, SKAlphaType.Premul), SKFilterQuality.Medium);
+            if (resized == null)
+                return null;
+
+            int stride = resized.Width * 4;
+            var pixels = new byte[stride * resized.Height];
+            Marshal.Copy(resized.GetPixels(), pixels, 0, pixels.Length);
+
+            var bmpSource = BitmapSource.Create(
+                resized.Width,
+                resized.Height,
+                96,
+                96,
+                PixelFormats.Pbgra32,
+                null,
+                pixels,
+                stride);
+            bmpSource.Freeze();
+            return bmpSource;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void NormalizeDefaultSizeIfExtreme(ref double widthMm, ref double heightMm, double rawW, double rawH)
+    {
+        double maxSide = Math.Max(widthMm, heightMm);
+        if (maxSide < 15.0 || maxSide > 220.0)
+        {
+            double targetMax = 60.0;
+            double ratio = rawW / Math.Max(0.01, rawH);
+            if (ratio >= 1.0)
+            {
+                widthMm = targetMax;
+                heightMm = Math.Round(targetMax / ratio, 1);
+            }
+            else
+            {
+                heightMm = targetMax;
+                widthMm = Math.Round(targetMax * ratio, 1);
+            }
+        }
+    }
+}

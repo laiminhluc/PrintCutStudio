@@ -1,0 +1,33 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <SolidColorBrush x:Key="WindowBg" Color="#181B20"/>
+    <SolidColorBrush x:Key="ToolbarBg" Color="#20242C"/>
+    <SolidColorBrush x:Key="PanelBg" Color="#1E222A"/>
+    <SolidColorBrush x:Key="CardBg" Color="#252A34"/>
+    <SolidColorBrush x:Key="PopupBg" Color="#242933"/>
+    <SolidColorBrush x:Key="InputBg" Color="#15181D"/>
+    <SolidColorBrush x:Key="DisabledBg" Color="#1B1F27"/>
+    <SolidColorBrush x:Key="StatusBarBg" Color="#14171C"/>
+    <SolidColorBrush x:Key="HoverBg" Color="#2E3542"/>
+    <SolidColorBrush x:Key="SelectedBg" Color="#264F78"/>
+    <SolidColorBrush x:Key="SelectedInactiveBg" Color="#2B3B4E"/>
+
+    <SolidColorBrush x:Key="BorderBrush" Color="#343B48"/>
+    <SolidColorBrush x:Key="SubtleBorderBrush" Color="#292F3A"/>
+    <SolidColorBrush x:Key="ScrollThumbBg" Color="#444E61"/>
+    <SolidColorBrush x:Key="ScrollThumbHoverBg" Color="#5B6880"/>
+
+    <SolidColorBrush x:Key="TextPrimary" Color="#EEF2F6"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#A6B0BF"/>
+    <SolidColorBrush x:Key="TextMuted" Color="#747F91"/>
+    <SolidColorBrush x:Key="TextDisabled" Color="#647082"/>
+
+    <SolidColorBrush x:Key="AccentBrush" Color="#3B82F6"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#2563EB"/>
+    <SolidColorBrush x:Key="SuccessBrush" Color="#22C55E"/>
+    <SolidColorBrush x:Key="WarningBrush" Color="#F59E0B"/>
+    <SolidColorBrush x:Key="WarningBannerBg" Color="#332713"/>
+    <SolidColorBrush x:Key="WarningBannerBorder" Color="#B45309"/>
+    <SolidColorBrush x:Key="DangerBrush" Color="#EF4444"/>
+    <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626"/>
+</ResourceDictionary>

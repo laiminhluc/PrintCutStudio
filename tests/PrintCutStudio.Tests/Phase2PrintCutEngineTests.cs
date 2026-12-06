@@ -1,0 +1,3095 @@
+using System.Text;
+using PrintCutStudio.Core.Models;
+using PrintCutStudio.Core.Services;
+using PrintCutStudio.Drivers.Export;
+using PrintCutStudio.Drivers.Generation;
+using PrintCutStudio.Drivers.Models;
+using PrintCutStudio.Drivers.Profiles;
+using SkiaSharp;
+using Xunit;
+
+namespace PrintCutStudio.Tests;
+
+public sealed class Phase2PrintCutEngineTests
+{
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+
+    public Phase2PrintCutEngineTests(Xunit.Abstractions.ITestOutputHelper output)
+    {
+        _output = output;
+    }
+    [Fact]
+    public void AutoContour_TransparentCircle_ProducesAccurateSizeAndOffsets()
+    {
+        // 200x200 px representing 50x50 mm (4 px/mm), centered circle diameter = 40mm (radius = 80 px)
+        const int sizePx = 200;
+        var pixels = new byte[sizePx * sizePx * 4];
+        for (int y = 0; y < sizePx; y++)
+        {
+            for (int x = 0; x < sizePx; x++)
+            {
+                double dx = x - 99.5;
+                double dy = y - 99.5;
+                if (dx * dx + dy * dy <= 80.0 * 80.0)
+                {
+                    int o = (y * sizePx + x) * 4;
+                    pixels[o] = 255;     // B
+                    pixels[o + 1] = 100; // G
+                    pixels[o + 2] = 50;  // R
+                    pixels[o + 3] = 255; // A
+                }
+            }
+        }
+
+        var zero = AutoContourEngine.GenerateContours(pixels, sizePx, sizePx, 50.0, 50.0, new AutoContourOptions(OffsetMm: 0.0, Smoothness: 25));
+        var plus2 = AutoContourEngine.GenerateContours(pixels, sizePx, sizePx, 50.0, 50.0, new AutoContourOptions(OffsetMm: 2.0, Smoothness: 25));
+        var minus2 = AutoContourEngine.GenerateContours(pixels, sizePx, sizePx, 50.0, 50.0, new AutoContourOptions(OffsetMm: -2.0, Smoothness: 25));
+
+        var (w0, h0) = Assert.Single(zero).GetBoundingSizeMm();
+        var (wp, hp) = Assert.Single(plus2).GetBoundingSizeMm();
+        var (wm, hm) = Assert.Single(minus2).GetBoundingSizeMm();
+
+        Assert.InRange(w0, 39.0, 41.0);
+        Assert.InRange(h0, 39.0, 41.0);
+        Assert.InRange(wp, 43.0, 45.0);
+        Assert.InRange(hp, 43.0, 45.0);
+        Assert.InRange(wm, 35.0, 37.0);
+        Assert.InRange(hm, 35.0, 37.0);
+    }
+
+    [Fact]
+    public void AutoContour_OpaqueWhiteJpgWithWhiteCenter_FloodFillKeepsInteriorWhite()
+    {
+        // Opaque 200x200 px (50x50mm): white background, red 30x30mm square (px 40..160) with white 10x10mm interior (px 80..120)
+        const int sizePx = 200;
+        var pixels = new byte[sizePx * sizePx * 4];
+        for (int y = 0; y < sizePx; y++)
+        {
+            for (int x = 0; x < sizePx; x++)
+            {
+                int o = (y * sizePx + x) * 4;
+                bool inRed = x is >= 40 and < 160 && y is >= 40 and < 160;
+                bool inInnerWhite = x is >= 80 and < 120 && y is >= 80 and < 120;
+
+                if (inRed && !inInnerWhite)
+                {
+                    pixels[o] = 20;
+                    pixels[o + 1] = 20;
+                    pixels[o + 2] = 230;
+                    pixels[o + 3] = 255;
+                }
+                else
+                {
+                    pixels[o] = 255;
+                    pixels[o + 1] = 255;
+                    pixels[o + 2] = 255;
+                    pixels[o + 3] = 255;
+                }
+            }
+        }
+
+        var contours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 20, BackgroundThreshold: 240, IncludeInnerHoles: false));
+
+        var outer = Assert.Single(contours);
+        var (w, h) = outer.GetBoundingSizeMm();
+        Assert.InRange(w, 29.0, 31.0);
+        Assert.InRange(h, 29.0, 31.0);
+    }
+
+    [Fact]
+    public void AutoNesting_RectangularMaxRects_SplitsAcrossMultipleSheetsCleanly()
+    {
+        var design = new StickerDesign
+        {
+            Name = "Square60",
+            WidthMm = 60,
+            HeightMm = 60,
+            Quantity = 20,
+            ContourOffsetMm = 0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(60, 60, 0, "Square60")
+        };
+
+        var paper = PaperSheet.CreateDefaultA4();
+        var marks = new RegistrationMarkSpec { MarginTopMm = 12, MarginBottomMm = 10, MarginLeftMm = 8, MarginRightMm = 10 };
+
+        var result = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.Orthogonal0Or90,
+            SpacingMm = 4.0,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        Assert.Equal(20, result.TotalPlacedCount);
+        Assert.Equal(0, result.UnplacedCount);
+        Assert.True(result.Sheets.Count >= 2);
+
+        foreach (var sheet in result.Sheets)
+        {
+            var markZones = sheet.RegistrationMarks.GetMarkKeepOutZonesOnSheet(sheet.Paper, 2.5);
+            foreach (var pl in sheet.Placements)
+            {
+                foreach (var pt in pl.CutPathsMm.SelectMany(p => p.Points))
+                {
+                    double sheetX = sheet.Paper.MarginLeftMm + pt.X;
+                    double sheetY = sheet.Paper.MarginBottomMm + pt.Y;
+                    Assert.InRange(sheetX, sheet.Paper.PrintMarginLeftMm - 0.05, sheet.Paper.WidthMm - sheet.Paper.PrintMarginRightMm + 0.05);
+                    Assert.InRange(sheetY, sheet.Paper.PrintMarginBottomMm - 0.05, sheet.Paper.HeightMm - sheet.Paper.PrintMarginTopMm + 0.05);
+                }
+
+                // Verify no placement bounding box covers any of the 4 corner registration marks
+                double pMinX = pl.CutPathsMm.SelectMany(c => c.Points).Min(p => sheet.Paper.MarginLeftMm + p.X);
+                double pMaxX = pl.CutPathsMm.SelectMany(c => c.Points).Max(p => sheet.Paper.MarginLeftMm + p.X);
+                double pMinY = pl.CutPathsMm.SelectMany(c => c.Points).Min(p => sheet.Paper.MarginBottomMm + p.Y);
+                double pMaxY = pl.CutPathsMm.SelectMany(c => c.Points).Max(p => sheet.Paper.MarginBottomMm + p.Y);
+
+                foreach (var mz in markZones)
+                {
+                    bool overlaps = pMinX < mz.MaxX - 0.05 && pMaxX > mz.MinX + 0.05 &&
+                                    pMinY < mz.MaxY - 0.05 && pMaxY > mz.MinY + 0.05;
+                    Assert.False(overlaps, $"Placement [{pMinX:F1}..{pMaxX:F1}, {pMinY:F1}..{pMaxY:F1}] covered mark zone [{mz.MinX:F1}..{mz.MaxX:F1}, {mz.MinY:F1}..{mz.MaxY:F1}]!");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void AutoNesting_TrueShapeSaving_InterlocksLShapesMoreTightlyThanMaxRects()
+    {
+        // Concave L-shape inside 60x60mm box (arm thickness 20mm): two rotated L-shapes interlock inside ~85x65mm instead of 120x60mm!
+        var lShape = new StickerDesign
+        {
+            Name = "LShape",
+            WidthMm = 60,
+            HeightMm = 60,
+            Quantity = 10,
+            ContourOffsetMm = 0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "L",
+                    IsClosed = true,
+                    Points = new List<PointMm>
+                    {
+                        new(0, 0), new(60, 0), new(60, 20), new(20, 20), new(20, 60), new(0, 60)
+                    }
+                }
+            }
+        };
+
+        var paper = new PaperSheet { WidthMm = 160, HeightMm = 160, MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10 };
+        var marks = new RegistrationMarkSpec { MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10 };
+
+        var rectRes = AutoNestingEngine.Nest(new[] { lShape }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 2.0,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var trueRes = AutoNestingEngine.Nest(new[] { lShape }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 2.0,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        Assert.Equal(10, trueRes.TotalPlacedCount);
+        Assert.Equal(0, trueRes.UnplacedCount);
+        // True-Shape nesting should fit strictly more L-shapes onto Sheet 1 than bounding-box MaxRects (4 max in 140x140mm box!)
+        Assert.True(trueRes.Sheets[0].Placements.Count > rectRes.Sheets[0].Placements.Count,
+            $"Expected TrueShape ({trueRes.Sheets[0].Placements.Count}) > MaxRects ({rectRes.Sheets[0].Placements.Count}) on Sheet 1.");
+    }
+
+    [Fact]
+    public void FourIndependentMargins_ComputesExactAsymmetricMarkCentersAndCutArea()
+    {
+        var paper = new PaperSheet
+        {
+            WidthMm = 320,
+            HeightMm = 450,
+            MarginTopMm = 15,
+            MarginBottomMm = 12,
+            MarginLeftMm = 8,
+            MarginRightMm = 10
+        };
+        var marks = new RegistrationMarkSpec
+        {
+            MarginTopMm = 15,
+            MarginBottomMm = 12,
+            MarginLeftMm = 8,
+            MarginRightMm = 10
+        };
+
+        Assert.Equal(302.0, paper.CutAreaWidthMm, 4);
+        Assert.Equal(423.0, paper.CutAreaHeightMm, 4);
+
+        var centers = marks.GetMarkCentersOnSheet(paper);
+        Assert.Equal(new PointMm(8, 12), centers[0]);
+        Assert.Equal(new PointMm(310, 12), centers[1]);
+        Assert.Equal(new PointMm(310, 435), centers[2]);
+        Assert.Equal(new PointMm(8, 435), centers[3]);
+    }
+
+    [Fact]
+    public void DualMarkProfile_SupportsCircleAndCornerLIndependentlyAndPreservesLegacyJson()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_DualMark_{Guid.NewGuid():N}");
+        try
+        {
+            var repo = new ProfileRepository(tempDir);
+            var profile = MachineProfile.CreateDefaultCcdA4Profile();
+            profile.ProfileName = "K8_Pro_DualMark";
+
+            Assert.True(profile.HasProtocolForMarkType(RegistrationMarkType.Circle));
+            Assert.False(profile.HasProtocolForMarkType(RegistrationMarkType.CornerL));
+
+            var generator = new ProfileCommandGenerator();
+            var lJob = TestPatternFactory.CreateSquare50x50Job();
+            lJob.RegistrationMarks.Type = RegistrationMarkType.CornerL;
+
+            // Missing Corner-L protocol must raise clear error
+            Assert.Throws<InvalidOperationException>(() => generator.Generate(lJob, profile));
+
+            // Add Corner-L protocol, save & reload
+            profile.SetProtocolForMarkType(RegistrationMarkType.CornerL, new ProtocolProfile
+            {
+                HeaderTemplate = "IN LMARK{cut_w},{cut_h} ",
+                PenUpCmd = "U{x},{y} ",
+                PenDownCmd = "D{x},{y} ",
+                FooterTemplate = "U{cut_w},0 @ "
+            });
+            repo.Save(profile);
+
+            var reloaded = Assert.Single(repo.LoadAll());
+            Assert.True(reloaded.HasProtocolForMarkType(RegistrationMarkType.Circle));
+            Assert.True(reloaded.HasProtocolForMarkType(RegistrationMarkType.CornerL));
+
+            var lPayload = generator.Generate(lJob, reloaded);
+            Assert.StartsWith("IN LMARK11080,7600 ", lPayload.CommandText);
+
+            var cJob = TestPatternFactory.CreateSquare50x50Job();
+            cJob.RegistrationMarks.Type = RegistrationMarkType.Circle;
+            var cPayload = generator.Generate(cJob, reloaded);
+            Assert.StartsWith("IN FSIZE11080,7600 ", cPayload.CommandText);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PaperPresetRepository_PreservesBuiltInsAndRoundTripsCustomPresets()
+    {
+        string tempFile = Path.Combine(Path.GetTempPath(), $"PaperPresets_{Guid.NewGuid():N}.json");
+        try
+        {
+            var repo = new PaperPresetRepository(tempFile);
+            var builtIns = repo.LoadAll();
+            Assert.Equal(2, builtIns.Count);
+            Assert.Contains(builtIns, p => p.Name == "A4" && p.IsBuiltIn);
+            Assert.Contains(builtIns, p => p.Name == "A3" && p.IsBuiltIn);
+
+            var saved = repo.SaveCustomPreset(new PaperPreset
+            {
+                Name = "Decal_33x48",
+                WidthMm = 330,
+                HeightMm = 480,
+                MarginTopMm = 12,
+                MarginBottomMm = 14,
+                MarginLeftMm = 8,
+                MarginRightMm = 9
+            });
+
+            var reloaded = repo.LoadAll();
+            Assert.Equal(3, reloaded.Count);
+            var custom = Assert.Single(reloaded, p => p.Name == "Decal_33x48");
+            Assert.False(custom.IsBuiltIn);
+            Assert.Equal(330, custom.WidthMm);
+            Assert.Equal(14, custom.MarginBottomMm);
+
+            Assert.True(repo.DeleteCustomPreset(saved.Id));
+            Assert.Equal(2, repo.LoadAll().Count);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+                File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void PrintPdfExporter_ExportsTrue1To1MultiPagePdfWithExactA4MediaBox()
+    {
+        var design = new StickerDesign
+        {
+            Name = "PdfSticker",
+            WidthMm = 50,
+            HeightMm = 50,
+            Quantity = 2,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(50, 50, 1.5, "PdfSticker")
+        };
+
+        using var bmp = new SKBitmap(100, 100, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (var c = new SKCanvas(bmp)) c.Clear(SKColors.DodgerBlue);
+        using var asset = new ArtworkRenderAsset { Bitmap = bmp };
+
+        var sheet1 = new NestedSheet
+        {
+            SheetIndex = 1,
+            Paper = PaperSheet.CreateDefaultA4(),
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0 },
+            Placements = new List<NestedPlacement>
+            {
+                new()
+                {
+                    DesignId = design.Id,
+                    DesignName = design.Name,
+                    ArtworkXMm = 20,
+                    ArtworkYMm = 20,
+                    ArtworkWidthMm = 50,
+                    ArtworkHeightMm = 50,
+                    RotationDegrees = 0,
+                    CutPathsMm = design.CutContoursMm
+                }
+            }
+        };
+
+        var sheet2 = new NestedSheet
+        {
+            SheetIndex = 2,
+            Paper = PaperSheet.CreateDefaultA4(),
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.CornerL },
+            Placements = new List<NestedPlacement>()
+        };
+
+        using var ms = new MemoryStream();
+        PrintPdfExporter.ExportToStream(
+            ms,
+            new[] { sheet1, sheet2 },
+            new Dictionary<Guid, ArtworkRenderAsset> { [design.Id] = asset },
+            includeRedCutLines: false);
+
+        byte[] pdfBytes = ms.ToArray();
+        Assert.True(pdfBytes.Length > 500);
+        string asciiHeader = Encoding.ASCII.GetString(pdfBytes, 0, Math.Min(pdfBytes.Length, 16));
+        Assert.StartsWith("%PDF-", asciiHeader);
+
+        // Verify true 1:1 A4 MediaBox dimensions (297mm = 841.89 pt, 210mm = 595.28 pt)
+        string pdfText = Encoding.Latin1.GetString(pdfBytes);
+        var mediaBoxMatches = System.Text.RegularExpressions.Regex.Matches(
+            pdfText,
+            @"/MediaBox\s*\[\s*0\s+0\s+([0-9.]+)\s+([0-9.]+)\s*\]");
+        Assert.Equal(2, mediaBoxMatches.Count); // 2 pages!
+        double pageWPt = double.Parse(mediaBoxMatches[0].Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        double pageHPt = double.Parse(mediaBoxMatches[0].Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(pageWPt, 841.80, 841.98);
+        Assert.InRange(pageHPt, 595.20, 595.36);
+    }
+
+    [Fact]
+    public void AutoNesting_SeparatePrintAndMarkMargins_AvoidsOnly4CornersWithoutDroppingWholeRows()
+    {
+        // Paper print margin = 5mm (default), Mark offset = 10mm (default, Ø5mm + 2.5mm clearance -> keep-out [5..15, 5..15] at BL etc.)
+        // Sticker 38x38mm on A4 (297x210mm): printable width = 287mm, height = 200mm -> 7x5 grid = 278x198mm (reaches sheetY = 6mm < 10mm!).
+        // Only the 4 corner stickers collide with the 4 marks and are omitted, while bottom row (sheetY = 6mm) between marks
+        // and middle rows along left/right edges (sheetX = 9.5mm) stay populated!
+        var sticker = new StickerDesign
+        {
+            Name = "Square38",
+            WidthMm = 38,
+            HeightMm = 38,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(38, 38, 0, "Square38")
+        };
+
+        var paper = PaperSheet.CreateDefaultA4(); // PrintMargin = 5mm, MarkMargin = 10mm
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10 };
+
+        var rectFill = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 2.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var trueFill = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 2.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        Assert.Single(rectFill.Sheets);
+        Assert.Single(trueFill.Sheets);
+        Assert.True(rectFill.TotalPlacedCount >= 20, $"Expected >=20 stickers in MaxRects with corner avoidance, got {rectFill.TotalPlacedCount}");
+        Assert.True(trueFill.TotalPlacedCount >= 20, $"Expected >=20 stickers in TrueShape with corner avoidance, got {trueFill.TotalPlacedCount}");
+
+        var markZones = marks.GetMarkKeepOutZonesOnSheet(paper, 2.5);
+
+        foreach (var result in new[] { rectFill, trueFill })
+        {
+            var sheet = result.Sheets[0];
+            bool hasBottomRowStickerBetweenMarks = false;
+            bool usesMarginBeyondMarkLine = false;
+
+            foreach (var pl in sheet.Placements)
+            {
+                double minX = pl.CutPathsMm.SelectMany(c => c.Points).Min(p => paper.MarginLeftMm + p.X);
+                double maxX = pl.CutPathsMm.SelectMany(c => c.Points).Max(p => paper.MarginLeftMm + p.X);
+                double minY = pl.CutPathsMm.SelectMany(c => c.Points).Min(p => paper.MarginBottomMm + p.Y);
+                double maxY = pl.CutPathsMm.SelectMany(c => c.Points).Max(p => paper.MarginBottomMm + p.Y);
+
+                // Strictly within 5mm paper print margin
+                Assert.InRange(minX, 4.9, paper.WidthMm - 4.9);
+                Assert.InRange(maxX, 4.9, paper.WidthMm - 4.9);
+                Assert.InRange(minY, 4.9, paper.HeightMm - 4.9);
+                Assert.InRange(maxY, 4.9, paper.HeightMm - 4.9);
+
+                if (minY < 10.0) hasBottomRowStickerBetweenMarks = true;
+                if (minX < 9.5 || minY < 9.5) usesMarginBeyondMarkLine = true;
+
+                // Strictly outside all 4 corner mark keep-out zones
+                foreach (var mz in markZones)
+                {
+                    bool overlaps = minX < mz.MaxX - 0.5 && maxX > mz.MinX + 0.5 &&
+                                    minY < mz.MaxY - 0.5 && maxY > mz.MinY + 0.5;
+                    Assert.False(overlaps, $"Sticker [{minX:F1}..{maxX:F1}, {minY:F1}..{maxY:F1}] covered corner mark [{mz.MinX:F1}..{mz.MaxX:F1}, {mz.MinY:F1}..{mz.MaxY:F1}]!");
+                }
+            }
+
+            Assert.True(hasBottomRowStickerBetweenMarks, "Bottom row between the 2 bottom marks must still be populated (must not drop whole row!).");
+            Assert.True(usesMarginBeyondMarkLine, "Stickers along the middle of edges should utilize the 5mm paper print margin.");
+        }
+    }
+
+    [Fact]
+    public void AutoNesting_UniformGridSingleSticker_ProducesCleanAlignedRowsAndColumnsWithoutPatchwork()
+    {
+        // Mirrors user screenshot: ~60x28mm sticker on 320x430mm sheet (PrintMargin=5mm, MarkMargin=8mm, Spacing=3mm)
+        var sticker = new StickerDesign
+        {
+            Name = "ChinMilkTea",
+            WidthMm = 60,
+            HeightMm = 28,
+            Quantity = 1,
+            ContourOffsetMm = 1.5,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(60, 28, 1.5, "ChinMilkTea")
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1",
+            WidthMm = 320,
+            HeightMm = 430,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 8,
+            MarginBottomMm = 8,
+            MarginLeftMm = 8,
+            MarginRightMm = 8
+        };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 8, MarginBottomMm = 8, MarginLeftMm = 8, MarginRightMm = 8 };
+
+        var res = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var sheet = Assert.Single(res.Sheets);
+        // 60x28mm + 1.5mm contour offset = 63x31mm with 3mm spacing -> 9x6 = 54 is the exact rectangular optimum in 310x420mm
+        Assert.True(sheet.Placements.Count >= 54, $"Expected >=54 cleanly aligned stickers, got {sheet.Placements.Count}");
+
+        // Verify all 0-deg items align to clean X columns and Y rows (no scattered random offsets!)
+        var mainGroup = sheet.Placements
+            .GroupBy(p => p.RotationDegrees)
+            .OrderByDescending(g => g.Count())
+            .First()
+            .ToList();
+
+        var distinctCols = mainGroup.Select(p => Math.Round(p.ArtworkXMm, 1)).Distinct().Count();
+        var distinctRows = mainGroup.Select(p => Math.Round(p.ArtworkYMm, 1)).Distinct().Count();
+        Assert.True(distinctCols * distinctRows <= mainGroup.Count + 4,
+            $"Main grid should be clean rows x cols with at most 4 corner omissions (got {distinctCols} cols x {distinctRows} rows = {distinctCols * distinctRows}, placed {mainGroup.Count}).");
+    }
+
+    [Fact]
+    public void AutoNesting_TrueShapeFill_StrictlyBeatsUniformGridOnCurvedLogoSticker()
+    {
+        // Mirrors CHIN milk tea curved silhouette (~57x25mm with heart bump on top and narrow milk-tea tab at bottom) on 320x430mm!
+        var curvedLogo = new StickerDesign
+        {
+            Name = "ChinCurvedLogo",
+            WidthMm = 57,
+            HeightMm = 25,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "LogoContour",
+                    IsClosed = true,
+                    Points = new List<PointMm>
+                    {
+                        new(15, 0), new(42, 0), new(45, 5), new(55, 8), new(57, 15),
+                        new(54, 21), new(42, 22), new(36, 25), new(30, 22), new(6, 21),
+                        new(0, 15), new(3, 8), new(12, 5)
+                    }
+                }
+            }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1",
+            WidthMm = 320,
+            HeightMm = 430,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 8,
+            MarginBottomMm = 8,
+            MarginLeftMm = 8,
+            MarginRightMm = 8
+        };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 8, MarginBottomMm = 8, MarginLeftMm = 8, MarginRightMm = 8 };
+
+        var gridRes = AutoNestingEngine.Nest(new[] { curvedLogo }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var trueRes = AutoNestingEngine.Nest(new[] { curvedLogo }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        _output.WriteLine($"[CHIN Curved Logo 57x25mm on 320x430mm] Rectangular Grid = {gridRes.TotalPlacedCount} vs True-Shape Saving = {trueRes.TotalPlacedCount} (+{trueRes.TotalPlacedCount - gridRes.TotalPlacedCount} stickers)");
+        Assert.True(trueRes.TotalPlacedCount > gridRes.TotalPlacedCount,
+            $"True-Shape paper-saving ({trueRes.TotalPlacedCount}) MUST strictly beat Rectangular Grid ({gridRes.TotalPlacedCount}) on curved logo!");
+    }
+
+    [Fact]
+    public void AutoNesting_TrueShapeFill_DiscoversHexagonalStaggerForCirclesAndBeatsUniformGrid()
+    {
+        // Round sticker Ø45mm on 320x430mm: hexagonal stagger should pack noticeably more circles than a square grid!
+        var pts = new List<PointMm>(36);
+        const double r = 22.5;
+        for (int i = 0; i < 36; i++)
+        {
+            double a = i * 2.0 * Math.PI / 36.0;
+            pts.Add(new PointMm(r + r * Math.Cos(a), r + r * Math.Sin(a)));
+        }
+
+        var circleSticker = new StickerDesign
+        {
+            Name = "Round45",
+            WidthMm = 45,
+            HeightMm = 45,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "Circle45", IsClosed = true, Points = pts }
+            }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1",
+            WidthMm = 320,
+            HeightMm = 430,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 8,
+            MarginBottomMm = 8,
+            MarginLeftMm = 8,
+            MarginRightMm = 8
+        };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 8, MarginBottomMm = 8, MarginLeftMm = 8, MarginRightMm = 8 };
+
+        var gridRes = AutoNestingEngine.Nest(new[] { circleSticker }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var trueRes = AutoNestingEngine.Nest(new[] { circleSticker }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        _output.WriteLine($"[Round Ø45mm on 320x430mm] Rectangular Grid = {gridRes.TotalPlacedCount} vs True-Shape Hex-Stagger = {trueRes.TotalPlacedCount} (+{trueRes.TotalPlacedCount - gridRes.TotalPlacedCount} stickers)");
+        Assert.True(trueRes.TotalPlacedCount > gridRes.TotalPlacedCount,
+            $"True-Shape hexagonal stagger ({trueRes.TotalPlacedCount}) MUST strictly beat Rectangular Grid ({gridRes.TotalPlacedCount}) on round stickers!");
+    }
+
+    [Fact]
+    public void AutoNesting_Tiny10x7MmStickerFullA3_CompletesFastWithoutFreezing()
+    {
+        // Exact user-reported stress test: tiny 10x7mm stickers filling an entire A3 (420x297mm) sheet!
+        var tinyOval = new List<PointMm>(24);
+        for (int i = 0; i < 24; i++)
+        {
+            double a = i * 2.0 * Math.PI / 24.0;
+            tinyOval.Add(new PointMm(5.0 + 5.0 * Math.Cos(a), 3.5 + 3.5 * Math.Sin(a)));
+        }
+
+        var sticker = new StickerDesign
+        {
+            Name = "Tiny10x7",
+            WidthMm = 10,
+            HeightMm = 7,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "Tiny10x7", IsClosed = true, Points = tinyOval }
+            }
+        };
+
+        var paper = PaperSheet.CreateDefaultA3(); // 420x297mm, print margin 5mm, mark margin 10mm
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10 };
+
+        var swGrid = System.Diagnostics.Stopwatch.StartNew();
+        var gridRes = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.5,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+        swGrid.Stop();
+
+        var swTrue = System.Diagnostics.Stopwatch.StartNew();
+        var trueRes = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.5,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+        swTrue.Stop();
+
+        _output.WriteLine($"[Tiny 10x7mm on A3] Grid = {gridRes.TotalPlacedCount} stickers in {swGrid.ElapsedMilliseconds} ms | True-Shape = {trueRes.TotalPlacedCount} stickers in {swTrue.ElapsedMilliseconds} ms");
+
+        Assert.True(gridRes.TotalPlacedCount >= 1000, $"Expected >=1000 tiny 10x7mm stickers on A3 in Grid mode, got {gridRes.TotalPlacedCount}");
+        Assert.True(trueRes.TotalPlacedCount >= gridRes.TotalPlacedCount,
+            $"True-Shape ({trueRes.TotalPlacedCount}) must never place fewer stickers than Grid ({gridRes.TotalPlacedCount})!");
+        Assert.True(swGrid.ElapsedMilliseconds < 1000, $"Grid nesting took too long: {swGrid.ElapsedMilliseconds} ms");
+        Assert.True(swTrue.ElapsedMilliseconds < 1500, $"True-Shape nesting on dense A3 took too long (freeze risk): {swTrue.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public void AutoNesting_PixelAndShapeMarkAvoidance_RemovesOnlyCoveredCornersAndKeepsTransparentCorners()
+    {
+        // Sticker 50x40mm on 212x174mm sheet (PrintMargin=5 -> Printable 202x164 -> exact 4 cols x 4 rows = 16 cells with 0 spacing? No, spacing=2 -> 4*49+3*2=202, 4*39.5+3*2=164):
+        // Let's use 49x39mm sticker, spacing=2mm, PrintMargin=5mm -> Printable 202x162mm -> exact 4x4 = 16 grid cells touching all 4 corners!
+        // Shape: LEFT corners (BL & TL) are solid ink/contour; RIGHT corners (BR & TR) are deeply cut away / transparent (triangle/arrow pointing right!).
+        // Therefore at all 4 corner marks (Margin=8mm, Circle Ø5mm, clearance=1.5mm -> R=4mm at (3,3),(199,3),(199,159),(3,159)):
+        // - BL & TL corner stickers ACTUALLY COVER the left marks -> MUST BE REMOVED (-2 stickers)
+        // - BR & TR corner stickers have TRANSPARENT corners around the right marks -> MUST BE KEPT!
+        // Total in Rectangular Grid = 16 - 2 = 14 stickers (NOT 16 - 4 = 12!).
+        const int maskW = 98, maskH = 78;
+        var pixelMask = new byte[maskW * maskH];
+        // Arrow/pentagon shape: solid on left x in [0..35mm], tapers to point (49, 19.5mm) on the right so BR and TR corners are 100% transparent!
+        for (int py = 0; py < maskH; py++)
+        {
+            double yMm = (1.0 - (py + 0.5) / maskH) * 39.0;
+            for (int px = 0; px < maskW; px++)
+            {
+                double xMm = (px + 0.5) / maskW * 49.0;
+                double maxHalfY = xMm <= 28.0 ? 19.5 : 19.5 * (49.0 - xMm) / (49.0 - 28.0);
+                if (Math.Abs(yMm - 19.5) <= maxHalfY)
+                    pixelMask[py * maskW + px] = 1;
+            }
+        }
+
+        var arrowContour = new List<CutPolyline>
+        {
+            new()
+            {
+                Name = "RightTaperSticker",
+                IsClosed = true,
+                Points = new List<PointMm>
+                {
+                    new(0, 0), new(28, 0), new(49, 19.5), new(28, 39), new(0, 39)
+                }
+            }
+        };
+
+        var sticker = new StickerDesign
+        {
+            Name = "TransparentRightCorners",
+            WidthMm = 49,
+            HeightMm = 39,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            OpaquePixelMask = pixelMask,
+            OpaquePixelMaskWidth = maskW,
+            OpaquePixelMaskHeight = maskH,
+            CutContoursMm = arrowContour
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Custom4x4",
+            WidthMm = 212,
+            HeightMm = 172,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 8,
+            MarginBottomMm = 8,
+            MarginLeftMm = 8,
+            MarginRightMm = 8
+        };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 8, MarginBottomMm = 8, MarginLeftMm = 8, MarginRightMm = 8 };
+
+        var gridRes = AutoNestingEngine.Nest(new[] { sticker }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 2.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 1.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        // Must remove ONLY the 2 covered left corners (BL & TL) and KEEP the 2 transparent right corners (BR & TR) -> 16 - 2 = 14!
+        _output.WriteLine($"[Pixel-Aware Mark Avoidance 4x4 Grid] Placed = {gridRes.TotalPlacedCount} / 16 (expected 14: only 2 covered corners omitted, 2 transparent corners kept!)");
+        Assert.Equal(14, gridRes.TotalPlacedCount);
+
+        // Now also verify opaque ink pixels alone catch a covered corner EVEN IF contour was shrunk away from the corner!
+        var shrunkContourOnly = new StickerDesign
+        {
+            Name = "PixelInkOnlyCover",
+            WidthMm = 49,
+            HeightMm = 39,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            OpaquePixelMask = Enumerable.Repeat((byte)1, maskW * maskH).ToArray(), // ALL pixels solid opaque!
+            OpaquePixelMaskWidth = maskW,
+            OpaquePixelMaskHeight = maskH,
+            CutContoursMm = new List<CutPolyline>
+            {
+                // Tiny inner contour far from edges — only OpaquePixelMask knows ink covers all 4 corners!
+                new() { Name = "InnerOnly", IsClosed = true, Points = new List<PointMm> { new(15, 12), new(34, 12), new(34, 27), new(15, 27) } }
+            }
+        };
+
+        var opaqueRes = AutoNestingEngine.Nest(new[] { shrunkContourOnly }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 2.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 1.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        _output.WriteLine($"[Opaque Pixel Ink Detection] Placed = {opaqueRes.TotalPlacedCount} / 16 (expected 12: all 4 ink-covered corners detected via pixel mask!)");
+        Assert.Equal(12, opaqueRes.TotalPlacedCount);
+    }
+
+    [Fact]
+    public void AutoNesting_TrueShapeFill_CentersLayoutSymmetricallyWithoutLopsidedTopGap()
+    {
+        // Mirrors user screenshot: 320x430mm, PrintMargin=5mm, MarkMargin=10mm, Spacing=1mm, AvoidRegistrationMarks=false
+        var curvedLogo = new StickerDesign
+        {
+            Name = "ChinCurvedLogo",
+            WidthMm = 57,
+            HeightMm = 25,
+            Quantity = 1,
+            ContourOffsetMm = 0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "LogoContour",
+                    IsClosed = true,
+                    Points = new List<PointMm>
+                    {
+                        new(15, 0), new(42, 0), new(45, 5), new(55, 8), new(57, 15),
+                        new(54, 21), new(42, 22), new(36, 25), new(30, 22), new(6, 21),
+                        new(0, 15), new(3, 8), new(12, 5)
+                    }
+                }
+            }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1",
+            WidthMm = 320,
+            HeightMm = 430,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0, MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10 };
+
+        var res = AutoNestingEngine.Nest(new[] { curvedLogo }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            MarkAvoidanceClearanceMm = 3.0,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var sheet = Assert.Single(res.Sheets);
+        Assert.True(sheet.Placements.Count >= 85, $"Expected >=85 stickers, got {sheet.Placements.Count}");
+
+        double minSheetX = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Min(pt => paper.MarginLeftMm + pt.X);
+        double maxSheetX = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Max(pt => paper.MarginLeftMm + pt.X);
+        double minSheetY = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Min(pt => paper.MarginBottomMm + pt.Y);
+        double maxSheetY = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Max(pt => paper.MarginBottomMm + pt.Y);
+
+        double leftGap = minSheetX;
+        double rightGap = paper.WidthMm - maxSheetX;
+        double bottomGap = minSheetY;
+        double topGap = paper.HeightMm - maxSheetY;
+
+        _output.WriteLine($"[Centered True-Shape 320x430mm] Placed={sheet.Placements.Count} | Left={leftGap:F1}mm Right={rightGap:F1}mm | Bottom={bottomGap:F1}mm Top={topGap:F1}mm");
+
+        Assert.InRange(Math.Abs(topGap - bottomGap), 0, 1.0);
+        Assert.InRange(Math.Abs(rightGap - leftGap), 0, 1.0);
+        Assert.DoesNotContain("tự né 4 bon", res.Summary);
+    }
+
+    [Fact]
+    public void AutoContour_AntiAliasedCircle_ProducesHighCircularityAndLeanNodes()
+    {
+        // Anti-aliased Ø40mm circle on 400x400px (50x50mm, 8 px/mm -> radius = 160 px)
+        const int sizePx = 400;
+        const double centerPx = 199.5;
+        const double radiusPx = 160.0;
+        var pixels = new byte[sizePx * sizePx * 4];
+
+        for (int y = 0; y < sizePx; y++)
+        {
+            for (int x = 0; x < sizePx; x++)
+            {
+                double dist = Math.Sqrt((x - centerPx) * (x - centerPx) + (y - centerPx) * (y - centerPx));
+                double coverage = Math.Clamp(radiusPx + 0.5 - dist, 0.0, 1.0);
+                byte alpha = (byte)Math.Round(coverage * 255.0);
+                if (alpha > 0)
+                {
+                    int o = (y * sizePx + x) * 4;
+                    pixels[o] = 60;
+                    pixels[o + 1] = 40;
+                    pixels[o + 2] = 220;
+                    pixels[o + 3] = alpha;
+                }
+            }
+        }
+
+        var contours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240));
+
+        var path = Assert.Single(contours);
+        double maxVertexRadialErr = 0;
+        double maxMidpointRadialErr = 0;
+
+        for (int i = 0; i < path.Points.Count; i++)
+        {
+            var a = path.Points[i];
+            var b = path.Points[(i + 1) % path.Points.Count];
+            double ra = Math.Sqrt((a.X - 25.0) * (a.X - 25.0) + (a.Y - 25.0) * (a.Y - 25.0));
+            maxVertexRadialErr = Math.Max(maxVertexRadialErr, Math.Abs(ra - 20.0));
+
+            double mx = (a.X + b.X) * 0.5;
+            double my = (a.Y + b.Y) * 0.5;
+            double rm = Math.Sqrt((mx - 25.0) * (mx - 25.0) + (my - 25.0) * (my - 25.0));
+            maxMidpointRadialErr = Math.Max(maxMidpointRadialErr, Math.Abs(rm - 20.0));
+        }
+
+        _output.WriteLine($"[Anti-Aliased Circle Ø40mm] BezierNodes={path.VectorNodeCount} | FlatPts={path.Points.Count} | MaxVertexErr={maxVertexRadialErr:F3}mm | MaxChordMidErr={maxMidpointRadialErr:F3}mm");
+        Assert.True(path.HasBezierCurve, "Expected native Cubic Bézier output from Potrace engine.");
+        Assert.True(path.VectorNodeCount <= 16, $"Expected <= 16 lean Bézier nodes on circle, got {path.VectorNodeCount}");
+        Assert.True(maxVertexRadialErr <= 0.15, $"Circle vertex radial error too large: {maxVertexRadialErr:F3} mm");
+        Assert.True(maxMidpointRadialErr <= 0.18, $"Circle chord midpoint error too large (faceted!): {maxMidpointRadialErr:F3} mm");
+    }
+
+    [Fact]
+    public void AutoContour_SharpSquare_PreservesCrisp90DegreeCornersWithMinimalNodes()
+    {
+        // Crisp 36x36mm square centered on 400x400px (50x50mm, x,y in [56..343] -> [7.0..43.0] mm)
+        const int sizePx = 400;
+        var pixels = new byte[sizePx * sizePx * 4];
+        for (int y = 56; y < 344; y++)
+        {
+            for (int x = 56; x < 344; x++)
+            {
+                int o = (y * sizePx + x) * 4;
+                pixels[o] = 30;
+                pixels[o + 1] = 180;
+                pixels[o + 2] = 240;
+                pixels[o + 3] = 255;
+            }
+        }
+
+        var contours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240));
+
+        var path = Assert.Single(contours);
+        var expectedCorners = new[]
+        {
+            new PointMm(7.0, 7.0),
+            new PointMm(43.0, 7.0),
+            new PointMm(43.0, 43.0),
+            new PointMm(7.0, 43.0)
+        };
+
+        double worstCornerDist = expectedCorners.Max(ec => path.Points.Min(p => p.DistanceTo(ec)));
+        _output.WriteLine($"[Sharp Square 36x36mm] Nodes={path.Points.Count} | WorstCornerError={worstCornerDist:F3}mm | Pts={string.Join(", ", path.Points.Select(p => $"({p.X:F2},{p.Y:F2})"))}");
+
+        Assert.True(path.Points.Count <= 8, $"Square should collapse to ~4 lean nodes, got {path.Points.Count}");
+        Assert.True(worstCornerDist <= 0.25, $"90-degree corners were blunted/skipped! Worst corner distance = {worstCornerDist:F3} mm");
+    }
+
+    [Fact]
+    public void AutoContour_TwoOverlappingCirclesLikeCHLogo_PreservesSharpConcaveVNotchAndRoundArcs()
+    {
+        // Models the C-H junction of CHIN logo: two overlapping Ø24mm circles (centers at x=16mm & x=34mm, y=25mm)
+        // Intersection V-notches lie at x=25mm, y = 25 ± sqrt(12² - 9²) = 25 ± 7.937mm -> top notch at (25, 32.94), bottom notch at (25, 17.06)
+        const int sizePx = 400;
+        var pixels = new byte[sizePx * sizePx * 4];
+        for (int y = 0; y < sizePx; y++)
+        {
+            double yMm = (1.0 - (y + 0.5) / sizePx) * 50.0;
+            for (int x = 0; x < sizePx; x++)
+            {
+                double xMm = (x + 0.5) / sizePx * 50.0;
+                double d1 = Math.Sqrt((xMm - 16.0) * (xMm - 16.0) + (yMm - 25.0) * (yMm - 25.0));
+                double d2 = Math.Sqrt((xMm - 34.0) * (xMm - 34.0) + (yMm - 25.0) * (yMm - 25.0));
+                double d = Math.Min(d1, d2);
+                double cov = Math.Clamp((12.0 - d) * 8.0 + 0.5, 0.0, 1.0);
+                byte alpha = (byte)Math.Round(cov * 255.0);
+                if (alpha > 0)
+                {
+                    int o = (y * sizePx + x) * 4;
+                    pixels[o] = 50;
+                    pixels[o + 1] = 200;
+                    pixels[o + 2] = 255;
+                    pixels[o + 3] = alpha;
+                }
+            }
+        }
+
+        var contours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240));
+
+        var path = Assert.Single(contours);
+        var topNotch = new PointMm(25.0, 25.0 + Math.Sqrt(144.0 - 81.0));
+        var botNotch = new PointMm(25.0, 25.0 - Math.Sqrt(144.0 - 81.0));
+
+        double topNotchErr = path.Points.Min(p => p.DistanceTo(topNotch));
+        double botNotchErr = path.Points.Min(p => p.DistanceTo(botNotch));
+
+        _output.WriteLine($"[Overlapping Circles C-H Notch] BezierNodes={path.VectorNodeCount} | FlatPts={path.Points.Count} | TopNotchErr={topNotchErr:F3}mm | BotNotchErr={botNotchErr:F3}mm");
+        Assert.True(path.HasBezierCurve, "Expected native Cubic Bézier segments.");
+        Assert.True(path.VectorNodeCount <= 28, $"Expected <= 28 lean Bézier nodes on C-H overlapping circles, got {path.VectorNodeCount}");
+        Assert.True(topNotchErr <= 0.30, $"Top concave V-notch was bridged/blunted! Error = {topNotchErr:F3} mm");
+        Assert.True(botNotchErr <= 0.30, $"Bottom concave V-notch was bridged/blunted! Error = {botNotchErr:F3} mm");
+    }
+
+    [Fact]
+    public void AutoContour_Large200MmCircle_ZeroWobbleMonotoneCurvatureAndCorelGradeBezierNodes()
+    {
+        // Giant 180mm diameter circle on 1000x1000px (200x200mm -> 5 px/mm): tests large decal smoothness & zero S-wobble!
+        const int sizePx = 1000;
+        const double centerPx = 499.5;
+        const double radiusPx = 450.0; // 90 mm radius -> 180 mm diameter
+        var pixels = new byte[sizePx * sizePx * 4];
+
+        for (int y = 0; y < sizePx; y++)
+        {
+            double dy = y - centerPx;
+            for (int x = 0; x < sizePx; x++)
+            {
+                double dx = x - centerPx;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                double cov = Math.Clamp(radiusPx + 0.5 - dist, 0.0, 1.0);
+                byte alpha = (byte)Math.Round(cov * 255.0);
+                if (alpha > 0)
+                {
+                    int o = (y * sizePx + x) * 4;
+                    pixels[o] = 60;
+                    pixels[o + 1] = 40;
+                    pixels[o + 2] = 220;
+                    pixels[o + 3] = alpha;
+                }
+            }
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var zeroContours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 200.0, 200.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240));
+        sw.Stop();
+
+        var offsetContours = AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 200.0, 200.0,
+            new AutoContourOptions(OffsetMm: 2.0, Smoothness: 35.0, BackgroundThreshold: 240));
+
+        var zeroPath = Assert.Single(zeroContours);
+        var offsetPath = Assert.Single(offsetContours);
+
+        // Verify ZERO S-wobble (strictly monotone CCW cross-product at every flattened point around the giant circle!)
+        int wobbleCount = 0;
+        double maxErrZero = 0;
+        int n = zeroPath.Points.Count;
+        for (int i = 0; i < n; i++)
+        {
+            var prev = zeroPath.Points[(i - 1 + n) % n];
+            var curr = zeroPath.Points[i];
+            var next = zeroPath.Points[(i + 1) % n];
+            double cross = (curr.X - prev.X) * (next.Y - curr.Y) - (curr.Y - prev.Y) * (next.X - curr.X);
+            if (cross < -1e-4)
+                wobbleCount++;
+
+            double r = Math.Sqrt((curr.X - 100.0) * (curr.X - 100.0) + (curr.Y - 100.0) * (curr.Y - 100.0));
+            maxErrZero = Math.Max(maxErrZero, Math.Abs(r - 90.0));
+        }
+
+        double maxErrOffset = 0;
+        foreach (var pt in offsetPath.Points)
+        {
+            double r = Math.Sqrt((pt.X - 100.0) * (pt.X - 100.0) + (pt.Y - 100.0) * (pt.Y - 100.0));
+            maxErrOffset = Math.Max(maxErrOffset, Math.Abs(r - 92.0));
+        }
+
+        _output.WriteLine($"[Giant Ø180mm Circle] Time={sw.ElapsedMilliseconds}ms | Zero: {zeroPath.VectorNodeCount} Bézier nodes, MaxErr={maxErrZero:F3}mm, Wobbles={wobbleCount} | Offset+2mm: {offsetPath.VectorNodeCount} Bézier nodes, MaxErr={maxErrOffset:F3}mm");
+
+        Assert.True(zeroPath.HasBezierCurve && offsetPath.HasBezierCurve);
+        Assert.Equal(0, wobbleCount);
+        Assert.True(zeroPath.VectorNodeCount <= 16, $"Expected <= 16 Bézier segments on Ø180mm circle, got {zeroPath.VectorNodeCount}");
+        Assert.True(offsetPath.VectorNodeCount <= 20, $"Expected <= 20 Bézier segments on +2mm offset Ø184mm circle, got {offsetPath.VectorNodeCount}");
+        Assert.True(maxErrZero <= 0.15, $"Ø180mm radial error too large: {maxErrZero:F3} mm");
+        Assert.True(maxErrOffset <= 0.18, $"Ø184mm (+2mm offset) radial error too large: {maxErrOffset:F3} mm");
+        Assert.True(sw.ElapsedMilliseconds < 250, $"Potrace on 1000x1000px took too long: {sw.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public void AutoContour_Large150MmSquare_Exact4NodesAtZeroOffsetAndCleanBezierCornersAtPositiveOffset()
+    {
+        const int sizePx = 750; // 150x150mm -> 5 px/mm
+        var pixels = new byte[sizePx * sizePx * 4];
+        for (int y = 75; y < 675; y++) // 15mm..135mm -> 120x120mm square
+        {
+            for (int x = 75; x < 675; x++)
+            {
+                int o = (y * sizePx + x) * 4;
+                pixels[o] = 40;
+                pixels[o + 1] = 210;
+                pixels[o + 2] = 250;
+                pixels[o + 3] = 255;
+            }
+        }
+
+        var zero = Assert.Single(AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 150.0, 150.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240)));
+
+        var pos2 = Assert.Single(AutoContourEngine.GenerateContours(
+            pixels, sizePx, sizePx, 150.0, 150.0,
+            new AutoContourOptions(OffsetMm: 2.0, Smoothness: 35.0, BackgroundThreshold: 240)));
+
+        var (zw, zh) = zero.GetBoundingSizeMm();
+        var (pw, ph) = pos2.GetBoundingSizeMm();
+        _output.WriteLine($"[120x120mm Square] Zero: {zero.VectorNodeCount} nodes ({zw:F2}x{zh:F2}mm) | Offset+2mm: {pos2.VectorNodeCount} Bézier segs ({pw:F2}x{ph:F2}mm)");
+
+        Assert.Equal(4, zero.VectorNodeCount);
+        Assert.InRange(zw, 119.8, 120.2);
+        Assert.InRange(zh, 119.8, 120.2);
+
+        Assert.True(pos2.HasBezierCurve);
+        Assert.True(pos2.VectorNodeCount <= 16, $"Expected lean <= 16 segments for +2mm rounded square, got {pos2.VectorNodeCount}");
+        Assert.InRange(pw, 123.7, 124.3);
+        Assert.InRange(ph, 123.7, 124.3);
+    }
+
+    [Fact]
+    public void PaperPresetRepository_DefaultPreset_PersistsAcrossReloadsAndMigratesLegacyArrayJson()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_DefaultPaper_{Guid.NewGuid():N}.json");
+        try
+        {
+            // 1. Simulate legacy top-level JSON array format (like existing user PaperPresets.json)
+            const string legacyJson = """
+            [
+              {
+                "Id": "legacy-kho1",
+                "Name": "Khổ 1",
+                "WidthMm": 320,
+                "HeightMm": 430,
+                "PrintMarginTopMm": 4,
+                "PrintMarginBottomMm": 6,
+                "PrintMarginLeftMm": 5,
+                "PrintMarginRightMm": 5,
+                "MarginTopMm": 8,
+                "MarginBottomMm": 9,
+                "MarginLeftMm": 10,
+                "MarginRightMm": 11
+              }
+            ]
+            """;
+            File.WriteAllText(tempPath, legacyJson);
+
+            var repo1 = new PaperPresetRepository(tempPath);
+            var initialAll = repo1.LoadAll();
+            Assert.Equal(3, initialAll.Count); // A4 + A3 + legacy Khổ 1
+            Assert.Equal(PaperPresetRepository.BuiltInA4Id, repo1.GetDefaultPresetId());
+            Assert.True(initialAll.Single(p => p.Id == PaperPresetRepository.BuiltInA4Id).IsDefault);
+
+            // 2. Set custom "Khổ 1" as startup default -> must persist across a fresh repository instance
+            Assert.True(repo1.SetDefaultPreset("legacy-kho1"));
+
+            var repo2 = new PaperPresetRepository(tempPath);
+            Assert.Equal("legacy-kho1", repo2.GetDefaultPresetId());
+            var reloadedAll = repo2.LoadAll();
+            var kho1 = reloadedAll.Single(p => p.Id == "legacy-kho1");
+            Assert.True(kho1.IsDefault);
+            Assert.Contains("[Mặc định]", kho1.ToString());
+            Assert.Equal(4.0, kho1.PrintMarginTopMm);
+            Assert.Equal(6.0, kho1.PrintMarginBottomMm);
+            Assert.Equal(8.0, kho1.MarginTopMm);
+            Assert.Equal(11.0, kho1.MarginRightMm);
+            Assert.False(reloadedAll.Single(p => p.Id == PaperPresetRepository.BuiltInA4Id).IsDefault);
+
+            // 3. Set built-in A3 as default -> must persist cleanly too
+            Assert.True(repo2.SetDefaultPreset(PaperPresetRepository.BuiltInA3Id));
+            var repo3 = new PaperPresetRepository(tempPath);
+            Assert.Equal(PaperPresetRepository.BuiltInA3Id, repo3.GetDefaultPresetId());
+            Assert.True(repo3.LoadAll().Single(p => p.Id == PaperPresetRepository.BuiltInA3Id).IsDefault);
+
+            // 4. Switch default back to custom Khổ 1, then delete Khổ 1 -> default must cleanly fall back to A4
+            Assert.True(repo3.SetDefaultPreset("legacy-kho1"));
+            Assert.True(repo3.DeleteCustomPreset("legacy-kho1"));
+            var repo4 = new PaperPresetRepository(tempPath);
+            Assert.Equal(PaperPresetRepository.BuiltInA4Id, repo4.GetDefaultPresetId());
+            Assert.True(repo4.LoadAll().Single(p => p.Id == PaperPresetRepository.BuiltInA4Id).IsDefault);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void AutoContour_HollowCapsuleWithInnerTextAndCap_OuterOnlyAndNoOffsetChord()
+    {
+        // Reproduces user's hollow PNG capsule frame + graduation cap + inner lines/letters on transparent background
+        const int w = 900, h = 1500;
+        const double wMm = 55.0, hMm = 92.0;
+        var px = new byte[w * h * 4];
+
+        void SetPx(int x, int y)
+        {
+            if ((uint)x >= w || (uint)y >= h) return;
+            int o = (y * w + x) * 4;
+            px[o] = 0; px[o + 1] = 0; px[o + 2] = 0; px[o + 3] = 255;
+        }
+
+        double cx = 400, r = 260, yTop = 550, yBot = 1150;
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                double cy = Math.Clamp((double)y, yTop, yBot);
+                double d = Math.Sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+                if (Math.Abs(d - r) <= 5.5) SetPx(x, y);
+
+                // Interior horizontal lines & mock text blobs inside transparent interior
+                if (x >= 300 && x <= 500 && (Math.Abs(y - 800) <= 3 || Math.Abs(y - 860) <= 3))
+                    SetPx(x, y);
+                if (x >= 260 && x <= 320 && y >= 470 && y <= 500)
+                    SetPx(x, y);
+
+                // Graduation cap at top-right overlapping capsule
+                double ux = (x - 520) * 0.94 + (y - 310) * 0.34;
+                double uy = -(x - 520) * 0.34 + (y - 310) * 0.94;
+                if (Math.Abs(ux) / 210.0 + Math.Abs(uy) / 95.0 <= 1.0) SetPx(x, y);
+                if (Math.Abs(ux) <= 105 && uy >= 0 && uy <= 110) SetPx(x, y);
+            }
+        }
+
+        double cxMm = cx * wMm / w;
+        double cyBotMm = (h - yBot) * hMm / h;
+        double baseRMm = (r + 5.5) * wMm / w;
+
+        // Sweep offsets -1.5 .. +3.5 mm (step 0.1 mm -> 51 offsets!)
+        var failures = new List<string>();
+        double worstIn = 0, worstOut = 0;
+        for (int step = -15; step <= 35; step++)
+        {
+            double off = Math.Round(step * 0.1, 1);
+            var contours = AutoContourEngine.GenerateContours(
+                px, w, h, wMm, hMm,
+                new AutoContourOptions(OffsetMm: off, Smoothness: 35.0, BackgroundThreshold: 240, IncludeInnerHoles: false));
+
+            if (contours.Count != 1)
+                failures.Add($"Offset {off:0.0}mm: expected 1 outer contour, got {contours.Count}");
+
+            var outer = contours.OrderByDescending(c => c.GetBoundingSizeMm().WidthMm * c.GetBoundingSizeMm().HeightMm).First();
+            double expectedR = baseRMm + off;
+            double maxInwardErr = 0, maxOutwardErr = 0;
+
+            foreach (var p in outer.Points)
+            {
+                if (p.Y < cyBotMm - 0.5)
+                {
+                    double err = Math.Sqrt((p.X - cxMm) * (p.X - cxMm) + (p.Y - cyBotMm) * (p.Y - cyBotMm)) - expectedR;
+                    if (-err > maxInwardErr) maxInwardErr = -err;
+                    if (err > maxOutwardErr) maxOutwardErr = err;
+                }
+            }
+
+            if (maxInwardErr > worstIn) worstIn = maxInwardErr;
+            if (maxOutwardErr > worstOut) worstOut = maxOutwardErr;
+
+            if (maxInwardErr > 0.18 || maxOutwardErr > 0.18)
+                failures.Add($"Offset {off:0.0}mm: bottom arc error in={maxInwardErr:F3}mm, out={maxOutwardErr:F3}mm");
+        }
+
+        // Also sweep smoothness 0%, 35%, 75%, 100% at critical offsets 0.0, 1.2, 2.7 mm
+        foreach (double smooth in new[] { 0.0, 35.0, 75.0, 100.0 })
+        {
+            foreach (double off in new[] { 0.0, 1.2, 2.7 })
+            {
+                var contours = AutoContourEngine.GenerateContours(
+                    px, w, h, wMm, hMm,
+                    new AutoContourOptions(OffsetMm: off, Smoothness: smooth, BackgroundThreshold: 240, IncludeInnerHoles: false));
+                if (contours.Count != 1)
+                    failures.Add($"Smooth={smooth} Offset={off:0.0}: expected 1 contour, got {contours.Count}");
+                var outer = contours[0];
+                double expectedR = baseRMm + off;
+                double maxErr = outer.Points
+                    .Where(p => p.Y < cyBotMm - 0.5)
+                    .Max(p => Math.Abs(Math.Sqrt((p.X - cxMm) * (p.X - cxMm) + (p.Y - cyBotMm) * (p.Y - cyBotMm)) - expectedR));
+                if (maxErr > 0.22)
+                    failures.Add($"Smooth={smooth} Offset={off:0.0}: bottom arc maxErr={maxErr:F3}mm");
+            }
+        }
+
+        _output.WriteLine($"[Hollow Capsule 51-Offset Sweep -1.5..+3.5mm] WorstInErr={worstIn:F3}mm, WorstOutErr={worstOut:F3}mm");
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [Fact]
+    public void AutoContour_TwoHollowRingsWithNestedIsland_SeparatesDistinctShapesAndRespectsInnerHoleOption()
+    {
+        const int w = 600, h = 300;
+        var px = new byte[w * h * 4];
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                // Ring 1 at (150, 150): outer r=100, inner r=70, plus nested solid logo dot r=25 at center!
+                double d1 = Math.Sqrt((x - 150) * (x - 150) + (y - 150) * (y - 150));
+                bool inRing1 = (d1 <= 100 && d1 >= 70) || d1 <= 25;
+
+                // Ring 2 at (450, 150): outer r=100, inner r=70 (separate sticker beside Ring 1)
+                double d2 = Math.Sqrt((x - 450) * (x - 450) + (y - 150) * (y - 150));
+                bool inRing2 = d2 <= 100 && d2 >= 70;
+
+                if (inRing1 || inRing2)
+                {
+                    int o = (y * w + x) * 4;
+                    px[o] = 20; px[o + 1] = 20; px[o + 2] = 20; px[o + 3] = 255;
+                }
+            }
+        }
+
+        // IncludeInnerHoles = false -> EXACTLY 2 outer contours (separate rings kept distinct; holes & inner dot excluded!)
+        var outerZero = AutoContourEngine.GenerateContours(
+            px, w, h, 120.0, 60.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240, IncludeInnerHoles: false));
+        var outerPos = AutoContourEngine.GenerateContours(
+            px, w, h, 120.0, 60.0,
+            new AutoContourOptions(OffsetMm: 1.5, Smoothness: 35.0, BackgroundThreshold: 240, IncludeInnerHoles: false));
+
+        Assert.Equal(2, outerZero.Count);
+        Assert.Equal(2, outerPos.Count);
+
+        // IncludeInnerHoles = true -> 5 contours (Ring1 outer + Ring1 hole + inner dot + Ring2 outer + Ring2 hole)
+        var withHoles = AutoContourEngine.GenerateContours(
+            px, w, h, 120.0, 60.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240, IncludeInnerHoles: true));
+        Assert.Equal(5, withHoles.Count);
+    }
+
+    [Fact]
+    public void AutoContour_SharpStarSpikesAndExtremeNegativeOffset_NeverChopsTipsOrInvertsFallback()
+    {
+        // 1. Sharp 5-point star (narrow tips test forward-only collinear merging)
+        const int sz = 500;
+        var starPx = new byte[sz * sz * 4];
+        var starVerts = new PointMm[10];
+        for (int i = 0; i < 10; i++)
+        {
+            double ang = -Math.PI / 2.0 + i * Math.PI / 5.0;
+            double rad = (i % 2 == 0) ? 210.0 : 72.0;
+            starVerts[i] = new PointMm(250 + rad * Math.Cos(ang), 250 + rad * Math.Sin(ang));
+        }
+
+        for (int y = 0; y < sz; y++)
+        {
+            for (int x = 0; x < sz; x++)
+            {
+                bool inside = false;
+                for (int i = 0, j = 9; i < 10; j = i++)
+                {
+                    if (((starVerts[i].Y > y) != (starVerts[j].Y > y)) &&
+                        (x < (starVerts[j].X - starVerts[i].X) * (y - starVerts[i].Y) / (starVerts[j].Y - starVerts[i].Y) + starVerts[i].X))
+                        inside = !inside;
+                }
+                if (inside)
+                {
+                    int o = (y * sz + x) * 4;
+                    starPx[o] = 0; starPx[o + 1] = 180; starPx[o + 2] = 255; starPx[o + 3] = 255;
+                }
+            }
+        }
+
+        var starZero = Assert.Single(AutoContourEngine.GenerateContours(
+            starPx, sz, sz, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, Smoothness: 35.0, BackgroundThreshold: 240)));
+        var (sw0, sh0) = starZero.GetBoundingSizeMm();
+        // Top tip at y=40px (46mm), bottom tips at y=420px (8mm) -> height ~38mm; width ~40mm
+        Assert.InRange(sw0, 38.5, 41.0);
+        Assert.InRange(sh0, 36.8, 39.2);
+
+        // 2. Extreme negative offset on small shape -> fallback rectangle must never invert
+        var fallback = Assert.Single(AutoContourEngine.CreateFallbackRectangle(6.0, 6.0, -5.0, "Tiny"));
+        var (fw, fh) = fallback.GetBoundingSizeMm();
+        Assert.True(fw >= 0.5 && fh >= 0.5, $"Fallback rectangle inverted or collapsed: {fw:F2}x{fh:F2}mm");
+        Assert.True(fallback.Points[1].X > fallback.Points[0].X);
+        Assert.True(fallback.Points[2].Y > fallback.Points[1].Y);
+    }
+
+    [Fact]
+    public void MultiCutter_SamePaperSheet_EnforcesPaperMarginsAcrossDifferentMachineProfiles()
+    {
+        // Single printed paper sheet: 320x430mm with PrintMargin=5mm and MarkMargin=12/10/8/14mm (to circle center)
+        // CutArea = (320 - 8 - 14) x (430 - 12 - 10) = 298 x 408 mm
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1",
+            WidthMm = 320.0,
+            HeightMm = 430.0,
+            PrintMarginTopMm = 5.0,
+            PrintMarginBottomMm = 5.0,
+            PrintMarginLeftMm = 5.0,
+            PrintMarginRightMm = 5.0,
+            MarginTopMm = 12.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 8.0,
+            MarginRightMm = 14.0
+        };
+        var marks = new RegistrationMarkSpec
+        {
+            Type = RegistrationMarkType.Circle,
+            DiameterMm = 5.0,
+            MarginTopMm = 12.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 8.0,
+            MarginRightMm = 14.0
+        };
+        var job = TestPatternFactory.CreateSquare50x50Job(paper, marks, originXMm: 25.0, originYMm: 30.0, sizeMm: 50.0);
+
+        // Machine 1: K8 Pro (Plain, 40 u/mm) whose legacy profile stored DIFFERENT margins (20mm)
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.ProfileName = "K8_Pro";
+        k8.OvercutMm = 0.0;
+        k8.RegistrationMarks.MarginTopMm = 20.0;
+        k8.RegistrationMarks.MarginBottomMm = 20.0;
+        k8.RegistrationMarks.MarginLeftMm = 20.0;
+        k8.RegistrationMarks.MarginRightMm = 20.0;
+
+        // Machine 2: B13 Plus (SWFXR XOR-08, 40 u/mm) whose legacy profile stored DIFFERENT margins (15mm)
+        var b13 = new MachineProfile
+        {
+            ProfileName = "B13_Plus",
+            UnitsPerMm = 40.0,
+            Origin = "BottomLeft",
+            OvercutMm = 0.0,
+            RegistrationMarks = new RegistrationMarksProfile
+            {
+                Type = "Circle",
+                MarginXMm = 15.0,
+                MarginYMm = 15.0
+            },
+            Protocol = new ProtocolProfile
+            {
+                HeaderTemplate = "{paper_w} {paper_h} U0,0 D0,{cut_h},{cut_w},{cut_h},{cut_w},0,0,0 ",
+                PenUpCmd = "U{x},{y} ",
+                PenDownCmd = "D{x},{y} ",
+                FooterTemplate = "U0,0 ",
+                PayloadEncoding = PrintCutStudio.Drivers.Utilities.SwfxrCipher.EncodingId,
+                CipherKey = 0x08,
+                MagicPrefix = PrintCutStudio.Drivers.Utilities.SwfxrCipher.MagicHeader,
+                MultiPointPenDown = true
+            }
+        };
+
+        // Machine 3: Generic 20 u/mm HPGL plotter with legacy 18mm margins
+        var hpgl = new MachineProfile
+        {
+            ProfileName = "HPGL_20u",
+            UnitsPerMm = 20.0,
+            Origin = "BottomLeft",
+            OvercutMm = 0.0,
+            RegistrationMarks = new RegistrationMarksProfile { MarginXMm = 18.0, MarginYMm = 18.0 },
+            Protocol = new ProtocolProfile
+            {
+                HeaderTemplate = "IN;PS{paper_w},{paper_h};CS{cut_w},{cut_h};",
+                PenUpCmd = "PU{x},{y};",
+                PenDownCmd = "PD{x},{y};",
+                FooterTemplate = "PU0,0;"
+            }
+        };
+
+        var gen = new ProfileCommandGenerator();
+        var outK8 = gen.Generate(job, k8);
+        var outB13 = gen.Generate(job, b13);
+        var outHpgl = gen.Generate(job, hpgl);
+
+        // K8 Pro must receive exact sheet dimensions & margins (NOT its own 20mm!):
+        // paper: 320*40=12800, 430*40=17200 | cut: 298*40=11920, 408*40=16320 | margin_x=320, margin_y=400
+        Assert.Contains("FSIZE11920,16320", outK8.CommandText);
+        Assert.Contains("CMD:32,12800,17200,320,400;", outK8.CommandText);
+        Assert.Contains("U1000,1200 D3000,1200 D3000,3200 D1000,3200 D1000,1200", outK8.CommandText);
+
+        // B13 Plus decoded SWFXR must receive exact SAME 12800x17200 paper, 11920x16320 CCD frame & 1000,1200..3000,3200 cut!
+        string decodedB13 = PrintCutStudio.Drivers.Utilities.SwfxrCipher.DecodeBody(outB13.RawBytes.AsSpan(5));
+        Assert.StartsWith("12800 17200 U0,0 D0,16320,11920,16320,11920,0,0,0 ", decodedB13);
+        Assert.Contains("U1000,1200 D3000,1200,3000,3200,1000,3200,1000,1200 ", decodedB13);
+
+        // 20 u/mm HPGL must receive exact SAME physical dimensions scaled to 20 u/mm (6400x8600, 5960x8160, PU500,600..1500,1600)
+        Assert.Contains("PS6400,8600;CS5960,8160;", outHpgl.CommandText);
+        Assert.Contains("PU500,600;PD1500,600;PD1500,1600;PD500,1600;PD500,600;", outHpgl.CommandText);
+    }
+
+    [Fact]
+    public void AutoNesting_MixedDesignsAndAsymmetricMarkMargins_CentersStrictlyInPrintAreaNotMarkFrame()
+    {
+        // Reproduces user screenshot: 2 large designs + 4 medium designs on 320x430mm paper
+        // with PrintMargin = 5/5/5/5 mm, while MarkMargins are deliberately ASYMMETRIC (Top=25, Bottom=10, Left=8, Right=18)
+        // to prove centering targets the Print Area [5..315] x [5..425], NEVER the Mark Frame!
+        var paper = new PaperSheet
+        {
+            Name = "Kho 1 Asymmetric Marks",
+            WidthMm = 320.0,
+            HeightMm = 430.0,
+            PrintMarginTopMm = 5.0,
+            PrintMarginBottomMm = 5.0,
+            PrintMarginLeftMm = 5.0,
+            PrintMarginRightMm = 5.0,
+            MarginTopMm = 25.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 8.0,
+            MarginRightMm = 18.0
+        };
+        var marks = new RegistrationMarkSpec
+        {
+            Type = RegistrationMarkType.Circle,
+            DiameterMm = 5.0,
+            MarginTopMm = 25.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 8.0,
+            MarginRightMm = 18.0
+        };
+
+        var large = new StickerDesign
+        {
+            Name = "LuaBauKien",
+            WidthMm = 135.0,
+            HeightMm = 175.0,
+            Quantity = 2,
+            ContourOffsetMm = 0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(135.0, 175.0, 0, "LuaBauKien")
+        };
+        var medium = new StickerDesign
+        {
+            Name = "Chin",
+            WidthMm = 58.0,
+            HeightMm = 135.0,
+            Quantity = 4,
+            ContourOffsetMm = 0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(58.0, 135.0, 0, "Chin")
+        };
+
+        foreach (var mode in new[] { NestingMode.RectangularMaxRects, NestingMode.TrueShapeSaving })
+        {
+            var res = AutoNestingEngine.Nest(
+                new[] { large, medium },
+                new NestingOptions
+                {
+                    Mode = mode,
+                    RotationMode = NestingRotationMode.FourWay0_90_180_270,
+                    SpacingMm = 3.0,
+                    FillSingleSheet = false,
+                    AvoidRegistrationMarks = true,
+                    MarkAvoidanceClearanceMm = 2.0,
+                    Paper = paper,
+                    RegistrationMarks = marks
+                });
+
+            Assert.Equal(6, res.TotalPlacedCount);
+            var sheet = Assert.Single(res.Sheets);
+
+            // Compute actual placed bounding box in SHEET coordinates (mm from paper bottom-left edge)
+            double minSheetX = double.MaxValue, maxSheetX = double.MinValue;
+            double minSheetY = double.MaxValue, maxSheetY = double.MinValue;
+            foreach (var pl in sheet.Placements)
+            {
+                foreach (var cp in pl.CutPathsMm)
+                {
+                    foreach (var pt in cp.Points)
+                    {
+                        double sx = sheet.Paper.MarginLeftMm + pt.X;
+                        double sy = sheet.Paper.MarginBottomMm + pt.Y;
+                        if (sx < minSheetX) minSheetX = sx;
+                        if (sx > maxSheetX) maxSheetX = sx;
+                        if (sy < minSheetY) minSheetY = sy;
+                        if (sy > maxSheetY) maxSheetY = sy;
+                    }
+                }
+            }
+
+            // Gaps relative to PRINT AREA [PrintMarginLeft..Width-PrintMarginRight] x [PrintMarginBottom..Height-PrintMarginTop]
+            double printLeftGap = minSheetX - paper.PrintMarginLeftMm;
+            double printRightGap = (paper.WidthMm - paper.PrintMarginRightMm) - maxSheetX;
+            double printBottomGap = minSheetY - paper.PrintMarginBottomMm;
+            double printTopGap = (paper.HeightMm - paper.PrintMarginTopMm) - maxSheetY;
+
+            _output.WriteLine($"[CenterPrintArea {mode}] L={printLeftGap:F2} R={printRightGap:F2} | B={printBottomGap:F2} T={printTopGap:F2}");
+
+            Assert.True(printLeftGap >= -0.05 && printRightGap >= -0.05);
+            Assert.True(printBottomGap >= -0.05 && printTopGap >= -0.05);
+            Assert.True(Math.Abs(printLeftGap - printRightGap) <= 0.15,
+                $"{mode}: Not centered horizontally in Print Area! L={printLeftGap:F2}mm, R={printRightGap:F2}mm");
+            Assert.True(Math.Abs(printBottomGap - printTopGap) <= 0.15,
+                $"{mode}: Not centered vertically in Print Area! B={printBottomGap:F2}mm, T={printTopGap:F2}mm");
+        }
+    }
+
+    [Fact]
+    public void AutoNesting_PartialLastSheet_CentersCleanlyInPrintArea()
+    {
+        var paper = new PaperSheet
+        {
+            Name = "A4",
+            WidthMm = 297.0,
+            HeightMm = 210.0,
+            PrintMarginTopMm = 5.0,
+            PrintMarginBottomMm = 5.0,
+            PrintMarginLeftMm = 5.0,
+            PrintMarginRightMm = 5.0,
+            MarginTopMm = 15.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 10.0
+        };
+        var marks = new RegistrationMarkSpec
+        {
+            Type = RegistrationMarkType.Circle,
+            DiameterMm = 5.0,
+            MarginTopMm = 15.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 10.0
+        };
+        var sticker = new StickerDesign
+        {
+            Name = "SmallLabel",
+            WidthMm = 45.0,
+            HeightMm = 45.0,
+            Quantity = 3, // Only 3 stickers -> partial sheet!
+            ContourOffsetMm = 0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(45.0, 45.0, 0, "SmallLabel")
+        };
+
+        foreach (var mode in new[] { NestingMode.RectangularMaxRects, NestingMode.TrueShapeSaving })
+        {
+            var res = AutoNestingEngine.Nest(
+                new[] { sticker },
+                new NestingOptions
+                {
+                    Mode = mode,
+                    RotationMode = NestingRotationMode.Fixed0,
+                    SpacingMm = 4.0,
+                    FillSingleSheet = false,
+                    AvoidRegistrationMarks = true,
+                    Paper = paper,
+                    RegistrationMarks = marks
+                });
+
+            var sheet = Assert.Single(res.Sheets);
+            Assert.Equal(3, sheet.Placements.Count);
+
+            double minX = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Min(pt => sheet.Paper.MarginLeftMm + pt.X);
+            double maxX = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Max(pt => sheet.Paper.MarginLeftMm + pt.X);
+            double minY = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Min(pt => sheet.Paper.MarginBottomMm + pt.Y);
+            double maxY = sheet.Placements.SelectMany(p => p.CutPathsMm).SelectMany(c => c.Points).Max(pt => sheet.Paper.MarginBottomMm + pt.Y);
+
+            double leftGap = minX - paper.PrintMarginLeftMm;
+            double rightGap = (paper.WidthMm - paper.PrintMarginRightMm) - maxX;
+            double bottomGap = minY - paper.PrintMarginBottomMm;
+            double topGap = (paper.HeightMm - paper.PrintMarginTopMm) - maxY;
+
+            Assert.True(Math.Abs(leftGap - rightGap) <= 0.15, $"{mode} partial sheet X not centered: L={leftGap:F2}, R={rightGap:F2}");
+            Assert.True(Math.Abs(bottomGap - topGap) <= 0.15, $"{mode} partial sheet Y not centered: B={bottomGap:F2}, T={topGap:F2}");
+        }
+    }
+
+    [Fact]
+    public void PrintPdfExporter_PdfX4_CmykIcc_SpotCutContour_ValidatesInPdfiumAndContainsRequiredPdfXTokens()
+    {
+        var paper = PaperSheet.CreateDefaultA4(); // 297x210 mm
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0 };
+        var designId = Guid.NewGuid();
+
+        using var bmp = new SKBitmap(new SKImageInfo(300, 300, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = new SKColor(220, 40, 60, 255), IsAntialias = true };
+            c.DrawCircle(150, 150, 120, p);
+        }
+
+        var cutPaths = AutoContourEngine.CreateFallbackRectangle(50, 50, 0, "Sticker");
+        var sheet = new NestedSheet
+        {
+            SheetIndex = 1,
+            Paper = paper,
+            RegistrationMarks = marks,
+            Placements = new List<NestedPlacement>
+            {
+                new()
+                {
+                    DesignId = designId,
+                    DesignName = "Sticker",
+                    ArtworkXMm = 20,
+                    ArtworkYMm = 20,
+                    ArtworkWidthMm = 50,
+                    ArtworkHeightMm = 50,
+                    RotationDegrees = 0,
+                    CutPathsMm = cutPaths
+                }
+            }
+        };
+
+        using var lookupAsset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+        var lookup = new Dictionary<Guid, ArtworkRenderAsset> { [designId] = lookupAsset };
+
+        var opts = new PdfExportOptions
+        {
+            Standard = PdfStandard.PdfX4,
+            ColorSpace = PdfColorSpace.CmykIcc,
+            Dpi = 300,
+            IncludeRegistrationMarks = true,
+            CutLineMode = PdfCutLineMode.SpotCutContour
+        };
+
+        using var ms = new MemoryStream();
+        PrintPdfExporter.ExportToStream(ms, new[] { sheet }, lookup, opts);
+        byte[] pdfBytes = ms.ToArray();
+        string latin = System.Text.Encoding.Latin1.GetString(pdfBytes);
+
+        Assert.Contains("/GTS_PDFXVersion (PDF/X-4)", latin);
+        Assert.Contains("/OutputIntents", latin);
+        Assert.Contains("/DeviceCMYK", latin);
+        Assert.Contains("/Separation /CutContour /DeviceCMYK", latin);
+        Assert.Contains("/TrimBox", latin);
+        Assert.Contains("/BleedBox", latin);
+
+        // Validate real PDF parsing & exact 1:1 MediaBox via Chromium PDFium
+        Assert.Equal(1, PDFtoImage.Conversion.GetPageCount(pdfBytes));
+        var sz = PDFtoImage.Conversion.GetPageSize(pdfBytes, page: 0);
+        Assert.InRange(sz.Width * 25.4 / 72.0, 296.8, 297.2);
+        Assert.InRange(sz.Height * 25.4 / 72.0, 209.8, 210.2);
+    }
+
+    [Fact]
+    public void PrintPdfExporter_PdfX1a_FlattensTransparencyToPureDeviceCmykAndValidatesInPdfium()
+    {
+        var paper = PaperSheet.CreateDefaultA4();
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.CornerL, CornerLLengthMm = 8.0 };
+        var designId = Guid.NewGuid();
+
+        using var bmp = new SKBitmap(new SKImageInfo(240, 240, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = new SKColor(30, 140, 230, 200), IsAntialias = true };
+            c.DrawRoundRect(20, 20, 200, 200, 30, 30, p);
+        }
+
+        var sheet = new NestedSheet
+        {
+            SheetIndex = 1,
+            Paper = paper,
+            RegistrationMarks = marks,
+            Placements = new List<NestedPlacement>
+            {
+                new()
+                {
+                    DesignId = designId,
+                    DesignName = "AlphaSticker",
+                    ArtworkXMm = 40,
+                    ArtworkYMm = 40,
+                    ArtworkWidthMm = 40,
+                    ArtworkHeightMm = 40,
+                    RotationDegrees = 90,
+                    CutPathsMm = AutoContourEngine.CreateFallbackRectangle(40, 40, 0, "Alpha")
+                }
+            }
+        };
+
+        using var lookupAsset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+        var lookup = new Dictionary<Guid, ArtworkRenderAsset> { [designId] = lookupAsset };
+
+        var opts = new PdfExportOptions
+        {
+            Standard = PdfStandard.PdfX1a,
+            ColorSpace = PdfColorSpace.Srgb, // PDF/X-1a must strictly override to CMYK!
+            Dpi = 300,
+            IncludeRegistrationMarks = true,
+            CutLineMode = PdfCutLineMode.RedProof
+        };
+
+        using var ms = new MemoryStream();
+        PrintPdfExporter.ExportToStream(ms, new[] { sheet }, lookup, opts);
+        byte[] pdfBytes = ms.ToArray();
+        string latin = System.Text.Encoding.Latin1.GetString(pdfBytes);
+
+        Assert.Contains("/GTS_PDFXVersion (PDF/X-1a:2001)", latin);
+        Assert.Contains("/DeviceCMYK", latin);
+        Assert.DoesNotContain("/SMask", latin); // Strictly zero transparency masks in PDF/X-1a!
+        Assert.Equal(1, PDFtoImage.Conversion.GetPageCount(pdfBytes));
+    }
+
+    [Fact]
+    public void PrintPdfExporter_XObjectDeduplication_100IdenticalStickersBarelyGrowFileSize()
+    {
+        var paper = PaperSheet.CreateDefaultA4();
+        var marks = new RegistrationMarkSpec();
+        var designId = Guid.NewGuid();
+
+        // Rich noisy-gradient 400x400 bitmap (~300 KB compressed)
+        using var bmp = new SKBitmap(new SKImageInfo(400, 400, SKColorType.Bgra8888, SKAlphaType.Premul));
+        var rng = new Random(42);
+        for (int y = 0; y < 400; y++)
+            for (int x = 0; x < 400; x++)
+                bmp.SetPixel(x, y, new SKColor((byte)rng.Next(256), (byte)rng.Next(256), (byte)rng.Next(256), 255));
+
+        using var asset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+        var lookup = new Dictionary<Guid, ArtworkRenderAsset> { [designId] = asset };
+
+        List<NestedPlacement> BuildPlacements(int count)
+        {
+            var list = new List<NestedPlacement>(count);
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(new NestedPlacement
+                {
+                    DesignId = designId,
+                    DesignName = "Noisy",
+                    ArtworkXMm = (i % 10) * 22,
+                    ArtworkYMm = (i / 10) * 16,
+                    ArtworkWidthMm = 20,
+                    ArtworkHeightMm = 14,
+                    RotationDegrees = (i % 4) * 90,
+                    CutPathsMm = new List<CutPolyline>()
+                });
+            }
+            return list;
+        }
+
+        var opts = new PdfExportOptions { Standard = PdfStandard.Pdf14, ColorSpace = PdfColorSpace.Srgb, CutLineMode = PdfCutLineMode.None };
+
+        using var ms1 = new MemoryStream();
+        PrintPdfExporter.ExportToStream(ms1, new[] { new NestedSheet { Paper = paper, RegistrationMarks = marks, Placements = BuildPlacements(1) } }, lookup, opts);
+
+        using var ms100 = new MemoryStream();
+        PrintPdfExporter.ExportToStream(ms100, new[] { new NestedSheet { Paper = paper, RegistrationMarks = marks, Placements = BuildPlacements(100) } }, lookup, opts);
+
+        _output.WriteLine($"[XObject Dedup] 1 sticker = {ms1.Length / 1024.0:F1} KB | 100 stickers = {ms100.Length / 1024.0:F1} KB");
+        // 100 identical stickers must reuse 1 single Image XObject -> total file size < 1.15x of 1 sticker!
+        Assert.True(ms100.Length < ms1.Length * 1.15 + 4096,
+            $"Expected shared XObject deduplication, but 100 stickers grew from {ms1.Length} B to {ms100.Length} B!");
+    }
+
+    [Fact]
+    public void PrintPdfExporter_VectorPdfInput_ImposesViaPdfiumFormXObjectAcrossAll4RotationsWithSpotCutContour()
+    {
+        // 1. Synthesize a crisp 1-page vector customer PDF (50x30 mm) via SkiaSharp
+        const float wPt = (float)(50.0 * 72.0 / 25.4);
+        const float hPt = (float)(30.0 * 72.0 / 25.4);
+        byte[] customerPdfBytes;
+        using (var srcMs = new MemoryStream())
+        {
+            using (var doc = SKDocument.CreatePdf(srcMs))
+            {
+                using var c = doc.BeginPage(wPt, hPt);
+                using var fill = new SKPaint { Color = SKColors.Crimson, Style = SKPaintStyle.Fill };
+                c.DrawRoundRect(5, 5, wPt - 10, hPt - 10, 8, 8, fill);
+                doc.EndPage();
+                doc.Close();
+            }
+            customerPdfBytes = srcMs.ToArray();
+        }
+
+        // 2. Nest 4 rotated copies (0°, 90°, 180°, 270°) onto an A4 sheet and export as PDF/X-4 + Spot CutContour
+        var paper = PaperSheet.CreateDefaultA4();
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0 };
+        var designId = Guid.NewGuid();
+
+        using var asset = new ArtworkRenderAsset
+        {
+            OriginalPdfBytes = customerPdfBytes,
+            OriginalPdfPageIndex = 0,
+            OriginalPdfWidthPt = wPt,
+            OriginalPdfHeightPt = hPt
+        };
+        var lookup = new Dictionary<Guid, ArtworkRenderAsset> { [designId] = asset };
+
+        var placements = new List<NestedPlacement>
+        {
+            new() { DesignId = designId, DesignName = "VecPdf", ArtworkXMm = 10, ArtworkYMm = 10, ArtworkWidthMm = 50, ArtworkHeightMm = 30, RotationDegrees = 0, CutPathsMm = AutoContourEngine.CreateFallbackRectangle(50, 30, 0, "V0") },
+            new() { DesignId = designId, DesignName = "VecPdf", ArtworkXMm = 80, ArtworkYMm = 10, ArtworkWidthMm = 50, ArtworkHeightMm = 30, RotationDegrees = 90, CutPathsMm = AutoContourEngine.CreateFallbackRectangle(30, 50, 0, "V90") },
+            new() { DesignId = designId, DesignName = "VecPdf", ArtworkXMm = 140, ArtworkYMm = 10, ArtworkWidthMm = 50, ArtworkHeightMm = 30, RotationDegrees = 180, CutPathsMm = AutoContourEngine.CreateFallbackRectangle(50, 30, 0, "V180") },
+            new() { DesignId = designId, DesignName = "VecPdf", ArtworkXMm = 210, ArtworkYMm = 10, ArtworkWidthMm = 50, ArtworkHeightMm = 30, RotationDegrees = 270, CutPathsMm = AutoContourEngine.CreateFallbackRectangle(30, 50, 0, "V270") }
+        };
+
+        var sheet = new NestedSheet { SheetIndex = 1, Paper = paper, RegistrationMarks = marks, Placements = placements };
+        var opts = new PdfExportOptions
+        {
+            Standard = PdfStandard.PdfX4,
+            ColorSpace = PdfColorSpace.KeepOriginal,
+            Dpi = 300,
+            IncludeRegistrationMarks = true,
+            CutLineMode = PdfCutLineMode.SpotCutContour
+        };
+
+        using var outMs = new MemoryStream();
+        PrintPdfExporter.ExportToStream(outMs, new[] { sheet }, lookup, opts);
+        byte[] exported = outMs.ToArray();
+        string latin = System.Text.Encoding.Latin1.GetString(exported);
+
+        Assert.Matches(@"/Subtype\s*/Form", latin); // True vector Form XObject (zero rasterization!)
+        Assert.Contains("/GTS_PDFXVersion (PDF/X-4)", latin);
+        Assert.Contains("/OutputIntents", latin);
+        Assert.Contains("/Separation /CutContour /DeviceCMYK", latin);
+
+        // Verify Chromium PDFium parses and renders the resulting imposed PDF/X-4 cleanly at exact A4 dimensions
+        Assert.Equal(1, PDFtoImage.Conversion.GetPageCount(exported));
+        var sz = PDFtoImage.Conversion.GetPageSize(exported, page: 0);
+        Assert.InRange(sz.Width * 25.4 / 72.0, 296.8, 297.2);
+        Assert.InRange(sz.Height * 25.4 / 72.0, 209.8, 210.2);
+
+        using var renderedCheck = PDFtoImage.Conversion.ToImage(exported, page: 0, options: new PDFtoImage.RenderOptions(Dpi: 72));
+        Assert.True(renderedCheck.Width > 700 && renderedCheck.Height > 500);
+    }
+
+    [Fact]
+    public void PdfExportSettingsRepository_RoundTripsAllCommercialOptions()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_PdfOpts_{Guid.NewGuid():N}.json");
+        try
+        {
+            var repo = new PdfExportSettingsRepository(tempPath);
+            var def = repo.Load();
+            Assert.Equal(PdfStandard.PdfX4, def.Standard);
+            Assert.Equal(PdfColorSpace.KeepOriginal, def.ColorSpace);
+            Assert.Equal(300, def.Dpi);
+
+            var custom = new PdfExportOptions
+            {
+                Standard = PdfStandard.PdfX1a,
+                ColorSpace = PdfColorSpace.CmykIcc,
+                Dpi = 600,
+                KeepOriginalImageResolution = false,
+                ImageCompression = PdfImageCompression.JpegHigh95,
+                PageRange = PdfPageRange.CurrentSheetOnly,
+                IncludeRegistrationMarks = false,
+                CutLineMode = PdfCutLineMode.SpotCutContour,
+                CustomCmykIccProfilePath = @"C:\Profiles\ShopCMYK.icc"
+            };
+            repo.Save(custom);
+
+            var reloaded = new PdfExportSettingsRepository(tempPath).Load();
+            Assert.Equal(PdfStandard.PdfX1a, reloaded.Standard);
+            Assert.Equal(PdfColorSpace.CmykIcc, reloaded.ColorSpace);
+            Assert.Equal(600, reloaded.Dpi);
+            Assert.False(reloaded.KeepOriginalImageResolution);
+            Assert.Equal(PdfImageCompression.JpegHigh95, reloaded.ImageCompression);
+            Assert.Equal(PdfPageRange.CurrentSheetOnly, reloaded.PageRange);
+            Assert.False(reloaded.IncludeRegistrationMarks);
+            Assert.Equal(PdfCutLineMode.SpotCutContour, reloaded.CutLineMode);
+            Assert.Equal(@"C:\Profiles\ShopCMYK.icc", reloaded.CustomCmykIccProfilePath);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    // ==================== BASIC-SHAPE NORMALIZATION & SHARED-EDGE GRID CUT TESTS ====================
+
+    [Fact]
+    public void PrimitiveShapeFitter_NoisyShadowedJpgCircle_AutoSnapsTo4BezierNodesAndOffsetsAccurately()
+    {
+        // Simulate a 60x60 mm round JPG sticker (like Yến Sào Nhất Nga) with opaque white background
+        // plus one-sided soft shadow/smudge along the top-right edge (~3% radial bulge)
+        int sizePx = 600;
+        using var bmp = new SKBitmap(new SKImageInfo(sizePx, sizePx, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.White);
+            // One-sided light grey JPG halo smudge along top-right (~10% arc, +6px bulge)
+            using (var shadow = new SKPaint { Color = new SKColor(195, 190, 185), IsAntialias = true })
+                c.DrawCircle(306f, 294f, 235f, shadow);
+            // True red circular sticker (radius 240 px = 24.0 mm on 60 mm canvas -> 48.0 mm diameter)
+            using (var main = new SKPaint { Color = new SKColor(180, 20, 15), IsAntialias = true })
+                c.DrawCircle(300f, 300f, 240f, main);
+        }
+
+        byte[] pixels = new byte[sizePx * sizePx * 4];
+        System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), pixels, 0, pixels.Length);
+
+        var resZero = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, sizePx, sizePx, 60.0, 60.0,
+            new AutoContourOptions(OffsetMm: 0.0, BackgroundThreshold: 240, ShapeMode: ContourShapeMode.AutoDetect));
+
+        Assert.Equal(ContourShapeMode.Circle, resZero.DetectedShape);
+        var contour0 = Assert.Single(resZero.Contours);
+        Assert.True(contour0.HasBezierCurve);
+        Assert.Equal(4, contour0.VectorNodeCount); // Pure 4-node compass circle!
+        var (w0, h0) = contour0.GetBoundingSizeMm();
+        Assert.InRange(w0, 47.4, 48.8);
+        Assert.InRange(h0, 47.4, 48.8);
+
+        // Positive offset +1.5 mm -> diameter increases by exact +3.0 mm
+        var resPlus = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, sizePx, sizePx, 60.0, 60.0,
+            new AutoContourOptions(OffsetMm: 1.5, BackgroundThreshold: 240, ShapeMode: ContourShapeMode.AutoDetect));
+        Assert.Equal(ContourShapeMode.Circle, resPlus.DetectedShape);
+        var (wP, hP) = Assert.Single(resPlus.Contours).GetBoundingSizeMm();
+        Assert.InRange(wP - w0, 2.95, 3.05);
+        Assert.InRange(hP - h0, 2.95, 3.05);
+
+        // Negative offset -0.5 mm -> diameter shrinks by exact -1.0 mm
+        var resMinus = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, sizePx, sizePx, 60.0, 60.0,
+            new AutoContourOptions(OffsetMm: -0.5, BackgroundThreshold: 240, ShapeMode: ContourShapeMode.AutoDetect));
+        Assert.Equal(ContourShapeMode.Circle, resMinus.DetectedShape);
+        var (wM, hM) = Assert.Single(resMinus.Contours).GetBoundingSizeMm();
+        Assert.InRange(w0 - wM, 0.95, 1.05);
+        Assert.InRange(h0 - hM, 0.95, 1.05);
+    }
+
+    [Fact]
+    public void PrimitiveShapeFitter_CircleWithProtrudingEarOrCap_AutoDetectStaysFreeformWithoutClipping()
+    {
+        // Round character sticker with a protruding ear/cap extending ~18% beyond the circle radius
+        int sizePx = 500;
+        using var bmp = new SKBitmap(new SKImageInfo(sizePx, sizePx, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = SKColors.DeepSkyBlue, IsAntialias = true };
+            c.DrawCircle(250f, 265f, 175f, p);
+            // Protruding top cap/ear sticking out by ~45 px (> 25% of R)
+            c.DrawCircle(250f, 75f, 42f, p);
+        }
+
+        byte[] pixels = new byte[sizePx * sizePx * 4];
+        System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), pixels, 0, pixels.Length);
+
+        var res = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, sizePx, sizePx, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.AutoDetect));
+
+        // Strict guard MUST reject primitive snap so the protruding ear/cap is NOT chopped off!
+        Assert.Equal(ContourShapeMode.Freeform, res.DetectedShape);
+        var contour = Assert.Single(res.Contours);
+        double maxY = contour.Points.Max(pt => pt.Y);
+        Assert.True(maxY >= 45.5, $"Protruding top detail should be preserved (maxY={maxY:F2} mm).");
+    }
+
+    [Fact]
+    public void PrimitiveShapeFitter_AutoDetectsAll5BasicShapesAndSupportsManualCornerRadius()
+    {
+        static byte[] RenderToBgra(int w, int h, Action<SKCanvas> draw)
+        {
+            using var bmp = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+            using (var c = new SKCanvas(bmp))
+            {
+                c.Clear(SKColors.Transparent);
+                draw(c);
+            }
+            var bytes = new byte[w * h * 4];
+            System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), bytes, 0, bytes.Length);
+            return bytes;
+        }
+
+        // 1. Sharp Rectangle -> 4 nodes
+        var rectPx = RenderToBgra(500, 350, c =>
+        {
+            using var p = new SKPaint { Color = SKColors.Orange, IsAntialias = true };
+            c.DrawRect(40, 40, 420, 270, p);
+        });
+        var rectRes = AutoContourEngine.GenerateContoursWithInfo(rectPx, 500, 350, 50.0, 35.0, new AutoContourOptions());
+        Assert.Equal(ContourShapeMode.Rectangle, rectRes.DetectedShape);
+        Assert.Equal(4, Assert.Single(rectRes.Contours).VectorNodeCount);
+
+        // 2. Rounded Rectangle -> 8 nodes (4 straight + 4 arcs) with detected radius ~5 mm
+        var rrectPx = RenderToBgra(500, 350, c =>
+        {
+            using var p = new SKPaint { Color = SKColors.Green, IsAntialias = true };
+            c.DrawRoundRect(40, 40, 420, 270, 50, 50, p);
+        });
+        var rrectRes = AutoContourEngine.GenerateContoursWithInfo(rrectPx, 500, 350, 50.0, 35.0, new AutoContourOptions());
+        Assert.Equal(ContourShapeMode.Rectangle, rrectRes.DetectedShape);
+        Assert.Equal(8, Assert.Single(rrectRes.Contours).VectorNodeCount);
+        Assert.InRange(rrectRes.DetectedCornerRadiusMm, 4.2, 5.8);
+
+        // 3. Ellipse -> 4 Bézier nodes
+        var ellipsePx = RenderToBgra(500, 350, c =>
+        {
+            using var p = new SKPaint { Color = SKColors.Purple, IsAntialias = true };
+            c.DrawOval(250, 175, 210, 130, p);
+        });
+        var ellipseRes = AutoContourEngine.GenerateContoursWithInfo(ellipsePx, 500, 350, 50.0, 35.0, new AutoContourOptions());
+        Assert.Equal(ContourShapeMode.Ellipse, ellipseRes.DetectedShape);
+        Assert.Equal(4, Assert.Single(ellipseRes.Contours).VectorNodeCount);
+
+        // 4. Triangle -> 3 nodes
+        var triPx = RenderToBgra(500, 500, c =>
+        {
+            using var p = new SKPaint { Color = SKColors.Crimson, IsAntialias = true };
+            using var path = new SKPath();
+            path.MoveTo(250, 45);
+            path.LineTo(455, 445);
+            path.LineTo(45, 445);
+            path.Close();
+            c.DrawPath(path, p);
+        });
+        var triRes = AutoContourEngine.GenerateContoursWithInfo(triPx, 500, 500, 50.0, 50.0, new AutoContourOptions());
+        Assert.Equal(ContourShapeMode.Triangle, triRes.DetectedShape);
+        Assert.Equal(3, Assert.Single(triRes.Contours).VectorNodeCount);
+
+        // 5. Regular Hexagon -> 6 nodes
+        var hexPx = RenderToBgra(500, 500, c =>
+        {
+            using var p = new SKPaint { Color = SKColors.Teal, IsAntialias = true };
+            using var path = new SKPath();
+            for (int i = 0; i < 6; i++)
+            {
+                double a = i * Math.PI / 3.0;
+                float x = 250f + (float)(200.0 * Math.Cos(a));
+                float y = 250f + (float)(200.0 * Math.Sin(a));
+                if (i == 0) path.MoveTo(x, y);
+                else path.LineTo(x, y);
+            }
+            path.Close();
+            c.DrawPath(path, p);
+        });
+        var hexRes = AutoContourEngine.GenerateContoursWithInfo(hexPx, 500, 500, 50.0, 50.0, new AutoContourOptions());
+        Assert.Equal(ContourShapeMode.Hexagon, hexRes.DetectedShape);
+        Assert.Equal(6, Assert.Single(hexRes.Contours).VectorNodeCount);
+
+        // 6. Manual override: force Rectangle with 4.0 mm CornerRadius onto the Hexagon artwork -> 8 nodes!
+        var manualRes = AutoContourEngine.GenerateContoursWithInfo(
+            hexPx, 500, 500, 50.0, 50.0,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.Rectangle, CornerRadiusMm: 4.0));
+        Assert.Equal(ContourShapeMode.Rectangle, manualRes.DetectedShape);
+        Assert.Equal(8, Assert.Single(manualRes.Contours).VectorNodeCount);
+        Assert.Equal(4.0, manualRes.DetectedCornerRadiusMm);
+    }
+
+    [Fact]
+    public void AutoNesting_GridSharedCut_4x5TouchGrid_ProducesExact11ZigZagOpenLinesWith1MmExtend()
+    {
+        // Sheet sized so exactly 4x5 = 20 stickers of 50x30 mm fit cleanly with Spacing = 0 mm
+        var paper = new PaperSheet
+        {
+            Name = "GridTest",
+            WidthMm = 230.0,
+            HeightMm = 180.0,
+            PrintMarginTopMm = 10.0,
+            PrintMarginBottomMm = 10.0,
+            PrintMarginLeftMm = 10.0,
+            PrintMarginRightMm = 10.0,
+            MarginTopMm = 10.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 10.0
+        };
+
+        var sticker = new StickerDesign
+        {
+            Name = "Rect50x30",
+            WidthMm = 50.0,
+            HeightMm = 30.0,
+            Quantity = 20,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(50.0, 30.0, 0.0, "Rect50x30")
+        };
+
+        var options = new NestingOptions
+        {
+            Mode = NestingMode.GridSharedCut,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            GridCutExtendMm = 1.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = paper,
+            RegistrationMarks = new RegistrationMarkSpec { IsVisible = false }
+        };
+
+        var result = AutoNestingEngine.Nest(new[] { sticker }, options);
+        var sheet = Assert.Single(result.Sheets);
+        Assert.Equal(20, sheet.Placements.Count);
+
+        var shared = sheet.SharedCutPathsMm;
+        Assert.NotNull(shared);
+        // 4 columns -> 5 vertical lines; 5 rows -> 6 horizontal lines; total = 11 open lines (zero double cuts!)
+        Assert.Equal(11, shared!.Count);
+        Assert.All(shared, p =>
+        {
+            Assert.False(p.IsClosed);
+            Assert.Equal(2, p.Points.Count);
+        });
+
+        var vLines = shared.Where(p => Math.Abs(p.Points[0].X - p.Points[1].X) < 0.01).ToList();
+        var hLines = shared.Where(p => Math.Abs(p.Points[0].Y - p.Points[1].Y) < 0.01).ToList();
+        Assert.Equal(5, vLines.Count);
+        Assert.Equal(6, hLines.Count);
+
+        // Total grid height = 5*30 = 150 mm -> with +1.0 mm Extend on both ends, every vertical line is 152.0 mm!
+        foreach (var v in vLines)
+        {
+            double len = Math.Abs(v.Points[1].Y - v.Points[0].Y);
+            Assert.InRange(len, 151.95, 152.05);
+        }
+
+        // Total grid width = 4*50 = 200 mm -> with +1.0 mm Extend on both ends, every horizontal line is 202.0 mm!
+        foreach (var h in hLines)
+        {
+            double len = Math.Abs(h.Points[1].X - h.Points[0].X);
+            Assert.InRange(len, 201.95, 202.05);
+        }
+
+        // Verify bidirectional zig-zag on vertical lines (alternating Up / Down)
+        Assert.True(vLines[0].Points[1].Y > vLines[0].Points[0].Y);
+        Assert.True(vLines[1].Points[1].Y < vLines[1].Points[0].Y);
+        Assert.True(vLines[2].Points[1].Y > vLines[2].Points[0].Y);
+
+        // Verify CutJob uses SharedCutPathsMm directly
+        var cutJob = sheet.ToCutJob();
+        Assert.Equal(11, cutJob.CutPaths.Count);
+    }
+
+    [Fact]
+    public void AutoNesting_GridSharedCut_Rotated90StripAndCornerMarks_NeverStabsAdjacentStickersAndExportsSpotPdfAndPlt()
+    {
+        // A4 landscape (297x210 mm, 5 mm print margin -> 287x200 mm printable) with 80x45 mm rectangular sticker:
+        // Upright 0° fits 3 cols (240 mm) x 4 rows (180 mm) = 12, PLUS 1 residual right strip rotated 90° (45x80 mm)
+        // adding 2 stickers -> 14 stickers with internal T-junctions between 0° and 90° regions + 4 corner marks!
+        var paper = PaperSheet.CreateDefaultA4();
+        var marks = new RegistrationMarkSpec
+        {
+            Type = RegistrationMarkType.Circle,
+            DiameterMm = 5.0,
+            MarginTopMm = 10.0,
+            MarginBottomMm = 10.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 10.0,
+            IsVisible = true
+        };
+
+        var sticker = new StickerDesign
+        {
+            Name = "Label80x45",
+            WidthMm = 80.0,
+            HeightMm = 45.0,
+            Quantity = 1,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(80.0, 45.0, 0.0, "Label80x45")
+        };
+
+        // Test both Spacing = 0 mm (touching T-junctions!) and Spacing = 2 mm (bleed gutter!)
+        foreach (double spacing in new[] { 0.0, 2.0 })
+        {
+            var options = new NestingOptions
+            {
+                Mode = NestingMode.GridSharedCut,
+                RotationMode = NestingRotationMode.Orthogonal0Or90,
+                SpacingMm = spacing,
+                GridCutExtendMm = 1.5,
+                FillSingleSheet = true,
+                AvoidRegistrationMarks = true,
+                MarkAvoidanceClearanceMm = 2.5,
+                Paper = paper,
+                RegistrationMarks = marks
+            };
+
+            var result = AutoNestingEngine.Nest(new[] { sticker }, options);
+            var sheet = Assert.Single(result.Sheets);
+            Assert.NotNull(sheet.SharedCutPathsMm);
+            Assert.NotEmpty(sheet.SharedCutPathsMm!);
+
+            // CRITICAL INVARIANT: NO straight cut line may EVER penetrate the interior of ANY placed sticker!
+            // (Locks internal T-junctions between 0° grid and 90° residual strip to 0.0 mm penetration.)
+            const double eps = 0.15;
+            foreach (var line in sheet.SharedCutPathsMm!)
+            {
+                Assert.False(line.IsClosed);
+                var p0 = line.Points[0];
+                var p1 = line.Points[1];
+                bool isVert = Math.Abs(p0.X - p1.X) < 0.01;
+                double minX = Math.Min(p0.X, p1.X), maxX = Math.Max(p0.X, p1.X);
+                double minY = Math.Min(p0.Y, p1.Y), maxY = Math.Max(p0.Y, p1.Y);
+
+                foreach (var pl in sheet.Placements)
+                {
+                    var (rw, rh) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
+                    double rx0 = pl.ArtworkXMm, ry0 = pl.ArtworkYMm;
+                    double rx1 = rx0 + rw, ry1 = ry0 + rh;
+
+                    if (isVert)
+                    {
+                        bool xStrictlyInside = p0.X > rx0 + eps && p0.X < rx1 - eps;
+                        bool yOverlapsInterior = maxY > ry0 + eps && minY < ry1 - eps;
+                        Assert.False(xStrictlyInside && yOverlapsInterior,
+                            $"Vertical grid cut at X={p0.X:F2} [{minY:F2}..{maxY:F2}] stabbed into sticker [{rx0:F2}..{rx1:F2}]x[{ry0:F2}..{ry1:F2}] (spacing={spacing}).");
+                    }
+                    else
+                    {
+                        bool yStrictlyInside = p0.Y > ry0 + eps && p0.Y < ry1 - eps;
+                        bool xOverlapsInterior = maxX > rx0 + eps && minX < rx1 - eps;
+                        Assert.False(yStrictlyInside && xOverlapsInterior,
+                            $"Horizontal grid cut at Y={p0.Y:F2} [{minX:F2}..{maxX:F2}] stabbed into sticker [{rx0:F2}..{rx1:F2}]x[{ry0:F2}..{ry1:F2}] (spacing={spacing}).");
+                    }
+                }
+            }
+
+            // Export to PDF with Spot CutContour and verify PDFium validity + /Separation /CutContour
+            using var bmp = new SKBitmap(new SKImageInfo(80, 45, SKColorType.Bgra8888, SKAlphaType.Premul));
+            bmp.Erase(SKColors.SkyBlue);
+            using var asset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+            var lookup = new Dictionary<Guid, ArtworkRenderAsset> { [sticker.Id] = asset };
+
+            using var ms = new MemoryStream();
+            PrintPdfExporter.ExportToStream(ms, new[] { sheet }, lookup, new PdfExportOptions
+            {
+                Standard = PdfStandard.PdfX4,
+                ColorSpace = PdfColorSpace.CmykIcc,
+                IncludeRegistrationMarks = true,
+                CutLineMode = PdfCutLineMode.SpotCutContour
+            });
+            byte[] pdfBytes = ms.ToArray();
+            string latin = System.Text.Encoding.Latin1.GetString(pdfBytes);
+            Assert.Contains("/Separation /CutContour /DeviceCMYK", latin);
+            Assert.Equal(1, PDFtoImage.Conversion.GetPageCount(pdfBytes));
+
+            // Generate PLT cutter payload from sheet.ToCutJob() and verify every shared open line produces 1 U + 1 D move
+            var profile = MachineProfile.CreateDefaultCcdA4Profile();
+            var payload = new ProfileCommandGenerator().Generate(sheet.ToCutJob(), profile);
+            Assert.NotEmpty(payload.RawBytes);
+            int penDownCount = System.Text.RegularExpressions.Regex.Matches(payload.CommandText, @"\bD-?\d+,-?\d+").Count;
+            Assert.Equal(sheet.SharedCutPathsMm!.Count, penDownCount);
+        }
+    }
+
+    [Fact]
+    public void AutoContour_FullBleedColoredJpgPoster_KeepsSolidRectangleAndAutoSnapsTo4Nodes()
+    {
+        // Simulate an opaque full-bleed dark-red Menu JPG poster with bright yellow/white frames, clouds & text inside
+        int wPx = 400, hPx = 500;
+        using var bmp = new SKBitmap(new SKImageInfo(wPx, hPx, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(new SKColor(125, 10, 14)); // Full-bleed dark red poster background
+            using var gold = new SKPaint { Color = new SKColor(235, 185, 75), IsAntialias = true };
+            using var white = new SKPaint { Color = SKColors.White, IsAntialias = true };
+            // Interior decorative elements (dishes, title, clouds touching edges)
+            c.DrawRoundRect(30, 120, 155, 140, 18, 18, gold);
+            c.DrawRoundRect(215, 120, 155, 140, 18, 18, white);
+            c.DrawRoundRect(30, 300, 155, 140, 18, 18, gold);
+            c.DrawRoundRect(215, 300, 155, 140, 18, 18, gold);
+            c.DrawCircle(380, 480, 28, gold); // Cloud near corner
+        }
+
+        byte[] pixels = new byte[wPx * hPx * 4];
+        System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), pixels, 0, pixels.Length);
+
+        var res = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, wPx, hPx, 80.0, 100.0,
+            new AutoContourOptions(OffsetMm: 0.0, BackgroundThreshold: 240, ShapeMode: ContourShapeMode.AutoDetect));
+
+        // Must NOT flood-fill away the dark red background; must produce 1 clean 4-node outer rectangle!
+        Assert.Equal(ContourShapeMode.Rectangle, res.DetectedShape);
+        var contour = Assert.Single(res.Contours);
+        Assert.Equal(4, contour.VectorNodeCount);
+        var (bw, bh) = contour.GetBoundingSizeMm();
+        Assert.InRange(bw, 79.5, 80.5);
+        Assert.InRange(bh, 99.5, 100.5);
+    }
+
+    [Fact]
+    public void PrimitiveShapeFitter_EllipticalEndCapsuleLikeHanTea_FitsTightlyWithoutSideBulge()
+    {
+        // Simulate Tem Han.Tea: 90 x 65 mm sticker with flat top/bottom and elliptical curved left/right ends
+        // (rx = 18 mm, ry = 32.5 mm = H/2 — stretched capsule where rx != ry!)
+        int wPx = 900, hPx = 650;
+        double wMm = 90.0, hMm = 65.0;
+        double marginMm = 4.0;
+        double shapeW = wMm - 2 * marginMm;   // 82 mm (halfW = 41 mm)
+        double shapeH = hMm - 2 * marginMm;   // 57 mm (halfH = 28.5 mm)
+        double rxMm = 17.0, ryMm = shapeH * 0.5; // Elliptical end: rx=17, ry=28.5!
+
+        using var bmp = new SKBitmap(new SKImageInfo(wPx, hPx, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = new SKColor(245, 235, 210), IsAntialias = true };
+            float x0 = (float)(marginMm * 10.0), y0 = (float)(marginMm * 10.0);
+            float sw = (float)(shapeW * 10.0), sh = (float)(shapeH * 10.0);
+            c.DrawRoundRect(new SKRect(x0, y0, x0 + sw, y0 + sh), (float)(rxMm * 10.0), (float)(ryMm * 10.0), p);
+        }
+
+        byte[] pixels = new byte[wPx * hPx * 4];
+        System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), pixels, 0, pixels.Length);
+
+        var res = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, wPx, hPx, wMm, hMm,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.AutoDetect));
+
+        _output.WriteLine($"HanTea fit: shape={res.DetectedShape}, label={res.ShapeLabel}, r={res.DetectedCornerRadiusMm}, start={res.Contours[0].BezierStart}, segs={string.Join(" | ", res.Contours[0].BezierSegments!.Select(s => $"{(s.IsCubic ? "C" : "L")}:{s.End}"))}");
+        Assert.Equal(ContourShapeMode.Rectangle, res.DetectedShape);
+        var contour = Assert.Single(res.Contours);
+        Assert.Equal(6, contour.VectorNodeCount); // 2 straight horizontal edges + 4 smooth elliptical quarter arcs!
+
+        static double DistToClosedPolyline(PointMm p, List<PointMm> poly)
+        {
+            double bestSq = double.MaxValue;
+            int count = poly.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var a = poly[i];
+                var b = poly[(i + 1) % count];
+                double abx = b.X - a.X, aby = b.Y - a.Y;
+                double lenSq = abx * abx + aby * aby;
+                double t = lenSq > 1e-12 ? Math.Clamp(((p.X - a.X) * abx + (p.Y - a.Y) * aby) / lenSq, 0.0, 1.0) : 0.0;
+                double dx = p.X - (a.X + t * abx);
+                double dy = p.Y - (a.Y + t * aby);
+                double dSq = dx * dx + dy * dy;
+                if (dSq < bestSq) bestSq = dSq;
+            }
+            return Math.Sqrt(bestSq);
+        }
+
+        // CRITICAL: verify ZERO side bulge along the curved shoulders!
+        // Sample along the elliptical end (-90°..+90°) and verify contour hugs true boundary within 0.25 mm!
+        double cx = wMm * 0.5, cy = hMm * 0.5;
+        double sx = shapeW * 0.5 - rxMm; // 24 mm
+        for (int deg = -90; deg <= 90; deg += 10)
+        {
+            double rad = deg * Math.PI / 180.0;
+            var truePt = new PointMm(cx + sx + rxMm * Math.Cos(rad), cy + ryMm * Math.Sin(rad));
+            double minDist = DistToClosedPolyline(truePt, contour.Points);
+            Assert.True(minDist <= 0.25, $"Contour bulged off elliptical shoulder at {deg}° by {minDist:F2} mm!");
+        }
+
+        // Also test positive offset +1.5 mm -> stays 6 smooth nodes & expands cleanly
+        var resPlus = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, wPx, hPx, wMm, hMm,
+            new AutoContourOptions(OffsetMm: 1.5, ShapeMode: ContourShapeMode.AutoDetect));
+        Assert.Equal(ContourShapeMode.Rectangle, resPlus.DetectedShape);
+        var contourPlus = Assert.Single(resPlus.Contours);
+        Assert.Equal(6, contourPlus.VectorNodeCount);
+        var (w0, h0) = contour.GetBoundingSizeMm();
+        var (wP, hP) = contourPlus.GetBoundingSizeMm();
+        Assert.InRange(wP - w0, 2.9, 3.1);
+        Assert.InRange(hP - h0, 2.9, 3.1);
+    }
+
+    [Fact]
+    public void PrimitiveShapeFitter_IrregularSuperellipseOrCushion_StrictGuardRejectsDeformedFitAndStaysFreeform()
+    {
+        // Draw a wavy/pinched-waist barrel label that resembles a capsule at first glance (~2.5 mm waist pinch)
+        // AutoDetect MUST reject primitive snapping and preserve exact boundary via Potrace (< 0.30 mm error)!
+        int wPx = 600, hPx = 450;
+        double wMm = 90.0, hMm = 67.5;
+        double a = 38.0, b = 27.0;
+
+        static (double X, double Y) SamplePinchedLabel(double t, double cx, double cy, double a, double b)
+        {
+            double ct = Math.Cos(t), st = Math.Sin(t);
+            // Superellipse base with a 3 mm concave waist pinch on top & bottom
+            double sx = a * Math.Sign(ct) * Math.Pow(Math.Abs(ct), 0.72);
+            double sy = b * Math.Sign(st) * Math.Pow(Math.Abs(st), 0.72);
+            double pinch = 1.0 - 0.12 * Math.Exp(-Math.Pow(ct / 0.35, 2));
+            return (cx + sx, cy + sy * pinch);
+        }
+
+        using var bmp = new SKBitmap(new SKImageInfo(wPx, hPx, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(bmp))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = SKColors.DarkRed, IsAntialias = true };
+            using var path = new SKPath();
+            for (int i = 0; i < 360; i++)
+            {
+                double t = i * 2.0 * Math.PI / 360.0;
+                var (xm, ym) = SamplePinchedLabel(t, wMm * 0.5, hMm * 0.5, a, b);
+                float px = (float)(xm / wMm * wPx);
+                float py = (float)((hMm - ym) / hMm * hPx);
+                if (i == 0) path.MoveTo(px, py);
+                else path.LineTo(px, py);
+            }
+            path.Close();
+            c.DrawPath(path, p);
+        }
+
+        byte[] pixels = new byte[wPx * hPx * 4];
+        System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), pixels, 0, pixels.Length);
+
+        var res = AutoContourEngine.GenerateContoursWithInfo(
+            pixels, wPx, hPx, wMm, hMm,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.AutoDetect));
+
+        Assert.Equal(ContourShapeMode.Freeform, res.DetectedShape);
+        var contour = Assert.Single(res.Contours);
+
+        double worstErr = 0;
+        for (int i = 0; i < 72; i++)
+        {
+            double t = i * 2.0 * Math.PI / 72.0;
+            var (xm, ym) = SamplePinchedLabel(t, wMm * 0.5, hMm * 0.5, a, b);
+            var target = new PointMm(xm, ym);
+            double bestSq = double.MaxValue;
+            for (int k = 0; k < contour.Points.Count; k++)
+            {
+                var p0 = contour.Points[k];
+                var p1 = contour.Points[(k + 1) % contour.Points.Count];
+                double abx = p1.X - p0.X, aby = p1.Y - p0.Y;
+                double lenSq = abx * abx + aby * aby;
+                double proj = lenSq > 1e-12 ? Math.Clamp(((target.X - p0.X) * abx + (target.Y - p0.Y) * aby) / lenSq, 0.0, 1.0) : 0.0;
+                double dx = target.X - (p0.X + proj * abx);
+                double dy = target.Y - (p0.Y + proj * aby);
+                double dSq = dx * dx + dy * dy;
+                if (dSq < bestSq) bestSq = dSq;
+            }
+            double d = Math.Sqrt(bestSq);
+            if (d > worstErr) worstErr = d;
+        }
+        Assert.True(worstErr <= 0.35, $"Pinched label contour deviated by {worstErr:F2} mm (detected={res.DetectedShape}, label={res.ShapeLabel})!");
+    }
+
+    [Fact]
+    public void ProfileCommandGenerator_PortraitSheetWithAutoRotateFeed_RotatesHeaderMarginsAndCutPathsWithoutMutatingSheet()
+    {
+        // Portrait 320x420 mm sheet with asymmetric mark margins: Top=20, Bottom=15, Left=10, Right=12
+        // Portrait CutArea: W = 320 - 10 - 12 = 298 mm, H = 420 - 20 - 15 = 385 mm
+        var paper = new PaperSheet
+        {
+            Name = "Custom_320x420",
+            WidthMm = 320.0,
+            HeightMm = 420.0,
+            MarginTopMm = 20.0,
+            MarginBottomMm = 15.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 12.0
+        };
+
+        var job = new CutJob
+        {
+            Name = "PortraitTest",
+            Paper = paper,
+            RegistrationMarks = new RegistrationMarkSpec
+            {
+                Type = RegistrationMarkType.Circle,
+                MarginTopMm = 20.0,
+                MarginBottomMm = 15.0,
+                MarginLeftMm = 10.0,
+                MarginRightMm = 12.0
+            },
+            CutPaths = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "AsymL",
+                    IsClosed = false,
+                    IsVisible = true,
+                    Points = new List<PointMm> { new(20.0, 50.0), new(70.0, 50.0), new(70.0, 150.0) }
+                }
+            }
+        };
+
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.OvercutMm = 0.0;
+        var gen = new ProfileCommandGenerator();
+
+        // 1. Rotate90CCW (Top edge enters feeder first: X' = oldCutH - y, Y' = x)
+        k8.PortraitFeedMode = "Rotate90CCW";
+        var ccw = gen.Generate(job, k8);
+        // Rotated paper = 420x320 (16800x12800), rotated cut = 385x298 (15400x11920), margin_x=Top(20->800), margin_y=Left(10->400)
+        Assert.Contains("FSIZE15400,11920", ccw.CommandText);
+        Assert.Contains("CMD:32,16800,12800,800,400;", ccw.CommandText);
+        Assert.Contains("TB26,15400,11920", ccw.CommandText);
+        Assert.Contains("U15400,0 @ @ ", ccw.CommandText);
+        // Points: (20,50)->(335,20)=(13400,800), (70,50)->(335,70)=(13400,2800), (70,150)->(235,70)=(9400,2800)
+        Assert.Contains("U13400,800 D13400,2800 D9400,2800 ", ccw.CommandText);
+
+        // 2. Rotate90CW (Bottom edge enters feeder first: X' = y, Y' = oldCutW - x)
+        k8.PortraitFeedMode = "Rotate90CW";
+        var cw = gen.Generate(job, k8);
+        // margin_x=Bottom(15->600), margin_y=Right(12->480)
+        Assert.Contains("FSIZE15400,11920", cw.CommandText);
+        Assert.Contains("CMD:32,16800,12800,600,480;", cw.CommandText);
+        // Points: (20,50)->(50,278)=(2000,11120), (70,50)->(50,228)=(2000,9120), (70,150)->(150,228)=(6000,9120)
+        Assert.Contains("U2000,11120 D2000,9120 D6000,9120 ", cw.CommandText);
+
+        // 3. Original Portrait CutJob / PaperSheet MUST remain 100% unmutated!
+        Assert.Equal(320.0, job.Paper.WidthMm);
+        Assert.Equal(420.0, job.Paper.HeightMm);
+        Assert.Equal(new PointMm(20.0, 50.0), job.CutPaths[0].Points[0]);
+    }
+
+    [Fact]
+    public void ProjectArchiveService_SaveListLoad_PreservesLosslessArtworkExactFrozenPositionsAndZeroDriftCutJob()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_ProjTest_{Guid.NewGuid():N}");
+        string customProjectsDir = Path.Combine(tempRoot, "MyProjects");
+        string settingsPath = Path.Combine(tempRoot, "ProjectLibrarySettings.json");
+        try
+        {
+            var service = new PrintCutStudio.Drivers.Projects.ProjectArchiveService(settingsPath);
+            service.SetProjectsDirectory(customProjectsDir);
+            Assert.Equal(customProjectsDir, service.GetProjectsDirectory());
+
+            var paper = new PaperSheet
+            {
+                Name = "Kho_320x420",
+                WidthMm = 320.0,
+                HeightMm = 420.0,
+                PrintMarginTopMm = 5.0,
+                PrintMarginBottomMm = 6.0,
+                PrintMarginLeftMm = 5.0,
+                PrintMarginRightMm = 5.0,
+                MarginTopMm = 12.0,
+                MarginBottomMm = 10.0,
+                MarginLeftMm = 10.0,
+                MarginRightMm = 10.0
+            };
+            var marks = new RegistrationMarkSpec
+            {
+                Type = RegistrationMarkType.Circle,
+                DiameterMm = 5.0,
+                MarginTopMm = 12.0,
+                MarginBottomMm = 10.0,
+                MarginLeftMm = 10.0,
+                MarginRightMm = 10.0
+            };
+
+            var design = new StickerDesign
+            {
+                Name = "TemVuong_Test",
+                FileType = "PNG",
+                WidthMm = 50.0,
+                HeightMm = 30.0,
+                Quantity = 12,
+                ContourOffsetMm = 0.8,
+                ContourSmoothness = 40.0,
+                BackgroundThreshold = 235,
+                ShapeMode = ContourShapeMode.Rectangle,
+                CornerRadiusMm = 3.5,
+                DetectedShapeLabel = "Hình chữ nhật bo góc (R3.5mm) · 8 node",
+                CutContoursMm = AutoContourEngine.CreateFallbackRectangle(50.0, 30.0, 0.8, "TemVuong_Test")
+            };
+
+            var nestOpts = new NestingOptions
+            {
+                Mode = NestingMode.GridSharedCut,
+                RotationMode = NestingRotationMode.Orthogonal0Or90,
+                SpacingMm = 0.0,
+                GridCutExtendMm = 1.2,
+                FillSingleSheet = false,
+                AvoidRegistrationMarks = true,
+                MarkAvoidanceClearanceMm = 2.5,
+                Paper = paper,
+                RegistrationMarks = marks
+            };
+            var nested = AutoNestingEngine.Nest(new[] { design }, nestOpts);
+            var originalSheet = Assert.Single(nested.Sheets);
+
+            var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+            k8.PortraitFeedMode = "Rotate90CCW";
+            byte[] pltBefore = new ProfileCommandGenerator().Generate(originalSheet.ToCutJob(), k8).RawBytes;
+
+            using var bmp = new SKBitmap(new SKImageInfo(200, 120, SKColorType.Bgra8888, SKAlphaType.Premul));
+            bmp.Erase(SKColors.Coral);
+            using var asset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+            var assets = new Dictionary<Guid, ArtworkRenderAsset> { [design.Id] = asset };
+
+            var doc = new ProjectDocument
+            {
+                ProjectId = "proj001",
+                Name = "TemVuong_320x420",
+                Paper = paper,
+                RegistrationMarks = marks,
+                NestMode = NestingMode.GridSharedCut,
+                RotationMode = NestingRotationMode.Orthogonal0Or90,
+                SpacingMm = 0.0,
+                GridCutExtendMm = 1.2,
+                FillSingleSheet = false,
+                AvoidRegistrationMarks = true,
+                MarkAvoidanceClearanceMm = 2.5,
+                Stickers = new List<ProjectStickerEntry> { new() { Design = design, LockAspectRatio = true } },
+                Sheets = nested.Sheets,
+                ActiveSheetIndex = 0,
+                NestingSummaryText = nested.Summary
+            };
+
+            string savedPath = service.SaveProject(doc, assets);
+            Assert.True(File.Exists(savedPath));
+
+            // 1. Browse library: must return 1 item with single-sticker thumb.png
+            var list = service.ListSavedProjects();
+            var header = Assert.Single(list);
+            Assert.Equal("TemVuong_320x420", header.Summary.Name);
+            Assert.Equal("320×420 mm", header.Summary.PaperSummary);
+            Assert.Equal(12, header.Summary.TotalPlacedCount);
+            Assert.Equal(1, header.Summary.SheetCount);
+            Assert.NotNull(header.ThumbnailPngBytes);
+            Assert.True(header.ThumbnailPngBytes!.Length > 100);
+
+            // 2. Reload full project & verify 0.00 mm zero-drift reproduction + byte-for-byte identical PLT!
+            var loaded = service.LoadProjectRaw(savedPath);
+            var loadedDoc = loaded.Document;
+            Assert.Equal(NestingMode.GridSharedCut, loadedDoc.NestMode);
+            Assert.Equal(1.2, loadedDoc.GridCutExtendMm);
+            Assert.Equal(12.0, loadedDoc.RegistrationMarks.MarginTopMm);
+            Assert.Equal(ContourShapeMode.Rectangle, loadedDoc.Stickers[0].Design.ShapeMode);
+            Assert.Equal(3.5, loadedDoc.Stickers[0].Design.CornerRadiusMm);
+            Assert.Equal(0.8, loadedDoc.Stickers[0].Design.ContourOffsetMm);
+
+            string assetKey = loadedDoc.Stickers[0].AssetFileName;
+            Assert.True(loaded.AssetsByFileName.TryGetValue(assetKey, out var reloadedAssetBytes));
+            using var decodedBmp = SKBitmap.Decode(reloadedAssetBytes);
+            Assert.NotNull(decodedBmp);
+            Assert.Equal(200, decodedBmp!.Width);
+            Assert.Equal(120, decodedBmp.Height);
+
+            var reloadedSheet = Assert.Single(loadedDoc.Sheets);
+            Assert.Equal(originalSheet.Placements.Count, reloadedSheet.Placements.Count);
+            Assert.NotNull(reloadedSheet.SharedCutPathsMm);
+            Assert.Equal(originalSheet.SharedCutPathsMm!.Count, reloadedSheet.SharedCutPathsMm!.Count);
+
+            byte[] pltAfter = new ProfileCommandGenerator().Generate(reloadedSheet.ToCutJob(), k8).RawBytes;
+            Assert.Equal(pltBefore, pltAfter); // Exact byte-for-byte identical cutter output!
+
+            // 3. Delete cleanly
+            Assert.True(service.DeleteProject(savedPath));
+            Assert.Empty(service.ListSavedProjects());
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    // ==================== CUT ORDER OPTIMIZER & MULTI-PASS TESTS ====================
+
+    [Fact]
+    public void CutPathOptimizer_Portrait320x420RotatedForK8_StartsFromLeadingEdgeAndBeatsNoneOnFeedBacktrackAndTravel()
+    {
+        var paper = new PaperSheet
+        {
+            Name = "Kho_320x420",
+            WidthMm = 320.0,
+            HeightMm = 420.0,
+            PrintMarginTopMm = 5, PrintMarginBottomMm = 5, PrintMarginLeftMm = 5, PrintMarginRightMm = 5,
+            MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10
+        };
+        var design = new StickerDesign
+        {
+            Name = "Square55",
+            WidthMm = 55.0,
+            HeightMm = 55.0,
+            Quantity = 1,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(55.0, 55.0, 0.0, "Square55")
+        };
+
+        var nested = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 4.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            Paper = paper,
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var job = Assert.Single(nested.Sheets).ToCutJob();
+        Assert.True(job.CutPaths.Count >= 20);
+
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.PortraitFeedMode = "Rotate90CW";
+
+        // 1. Mode "None" (unidirectional row scan from Bottom-Right LeadingHome X=0, Y=0)
+        var (_, noneRes, rotated) = ProfileCommandGenerator.PrepareMachineSpacePreview(
+            job, k8, new CutOrderOptions { Mode = CutOrderMode.None, StartCorner = CutStartCorner.LeadingHome });
+        Assert.True(rotated);
+        static double MinXOf(CutPolyline p) => p.Points.Min(pt => pt.X);
+        static double MinYOf(CutPolyline p) => p.Points.Min(pt => pt.Y);
+        double minRow0X = noneRes.OrderedPaths.Min(MinXOf);
+        var row0Paths = noneRes.OrderedPaths.Where(p => MinXOf(p) <= minRow0X + 20.0).ToList();
+        Assert.Equal(row0Paths.Min(MinYOf), MinYOf(noneRes.OrderedPaths[0]), 3);
+        Assert.True(MinXOf(noneRes.OrderedPaths[0]) < 80.0 && MinYOf(noneRes.OrderedPaths[0]) < 80.0,
+            $"Mode None must start at the right-most leading-row sticker (got MinX={MinXOf(noneRes.OrderedPaths[0]):F1}, MinY={MinYOf(noneRes.OrderedPaths[0]):F1}).");
+
+        // Verify unidirectional scan on row 0 -> row 1: row 1 restarts at the right-most sticker (min Y) rather than zig-zagging
+        var row1Paths = noneRes.OrderedPaths.Where(p => MinXOf(p) > minRow0X + 30.0 && MinXOf(p) < minRow0X + 90.0).ToList();
+        var row1First = noneRes.OrderedPaths.First(p => MinXOf(p) > minRow0X + 30.0);
+        Assert.Equal(row1Paths.Min(MinYOf), MinYOf(row1First), 3);
+
+        // 2. ReduceFeed, StripMode (80 mm), ReduceTravel: ALL must start near Bottom-Right LeadingHome & beat None on travel!
+        var modes = new[] { CutOrderMode.ReduceFeed, CutOrderMode.StripMode, CutOrderMode.ReduceTravel };
+        var gen = new ProfileCommandGenerator();
+        var nonePlt = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.None });
+
+        foreach (var mode in modes)
+        {
+            var opts = new CutOrderOptions
+            {
+                Mode = mode,
+                StartCorner = CutStartCorner.LeadingHome,
+                StripWidthMm = 80.0,
+                CutInnerHolesFirst = true,
+                OptimizeClosedStartPoint = true,
+                CutPasses = 1
+            };
+
+            var (_, optRes, _) = ProfileCommandGenerator.PrepareMachineSpacePreview(job, k8, opts);
+            Assert.Equal(noneRes.OrderedPaths.Count, optRes.OrderedPaths.Count);
+            Assert.True(MinXOf(optRes.OrderedPaths[0]) < 80.0 && MinYOf(optRes.OrderedPaths[0]) < 80.0,
+                $"Mode {mode} must start at Bottom-Right LeadingHome (got MinX={MinXOf(optRes.OrderedPaths[0]):F1}, MinY={MinYOf(optRes.OrderedPaths[0]):F1}).");
+
+            Assert.True(optRes.Metrics.TotalPenUpTravelMm < noneRes.Metrics.TotalPenUpTravelMm,
+                $"Mode {mode} should beat unidirectional None on pen-up travel (opt={optRes.Metrics.TotalPenUpTravelMm:F0} vs none={noneRes.Metrics.TotalPenUpTravelMm:F0}).");
+
+            // Header & footer must stay 100% byte-identical (0.00 mm registration preservation!)
+            var optPlt = gen.Generate(job, k8, opts);
+            Assert.Contains("IN FSIZE16000,12000 CMD:32,16800,12800,400,400;CMD:18,1;CMD:103,5;CMD:35,2,1,0;TB26,16000,12000 ", optPlt.CommandText);
+            Assert.EndsWith("U16000,0 @ @ ", optPlt.CommandText);
+            Assert.Equal(nonePlt.CommandText[..85], optPlt.CommandText[..85]);
+        }
+    }
+
+    [Fact]
+    public void CutPathOptimizer_InnerHolesFirst_AlwaysCutsInnerLoopBeforeOuterLoopAcrossAllModes()
+    {
+        var outer = new CutPolyline
+        {
+            Name = "OuterFrame",
+            IsClosed = true,
+            Points = new List<PointMm> { new(10, 10), new(60, 10), new(60, 60), new(10, 60) }
+        };
+        var inner = new CutPolyline
+        {
+            Name = "InnerHole",
+            IsClosed = true,
+            Points = new List<PointMm> { new(25, 25), new(45, 25), new(45, 45), new(25, 45) }
+        };
+
+        // Intentionally put Outer BEFORE Inner in the input!
+        var input = new List<CutPolyline> { outer, inner };
+
+        foreach (var mode in new[] { CutOrderMode.None, CutOrderMode.ReduceFeed, CutOrderMode.StripMode, CutOrderMode.ReduceTravel })
+        {
+            var res = CutPathOptimizer.Optimize(input, 200, 200, new CutOrderOptions
+            {
+                Mode = mode,
+                StartCorner = CutStartCorner.LeadingHome,
+                CutInnerHolesFirst = true,
+                OptimizeClosedStartPoint = true
+            });
+
+            Assert.Equal(2, res.OrderedPaths.Count);
+            Assert.Equal("InnerHole", res.OrderedPaths[0].Name);
+            Assert.Equal("OuterFrame", res.OrderedPaths[1].Name);
+        }
+    }
+
+    [Fact]
+    public void CutPathOptimizer_MultiPass2x_EmitsExactDoublePathsInSinglePltForBothK8AndB13()
+    {
+        var job = new CutJob
+        {
+            Name = "ThickCardstock",
+            Paper = PaperSheet.CreateDefaultA4(),
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle },
+            CutPaths = new List<CutPolyline>
+            {
+                new() { Name = "Card1", IsClosed = true, Points = new List<PointMm> { new(20, 20), new(70, 20), new(70, 70), new(20, 70) } },
+                new() { Name = "Card2", IsClosed = true, Points = new List<PointMm> { new(90, 20), new(140, 20), new(140, 70), new(90, 70) } }
+            }
+        };
+
+        var gen = new ProfileCommandGenerator();
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.OvercutMm = 0.0;
+
+        var pass1 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.ReduceFeed, CutPasses = 1 });
+        var pass2 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.ReduceFeed, CutPasses = 2 });
+
+        // Exactly 1 header (FSIZE) & 1 footer (@ @), and exact 2x cut path PenUp commands (excluding trailing eject U11080,0)!
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(pass2.CommandText, @"FSIZE"));
+        int uCount1 = System.Text.RegularExpressions.Regex.Matches(pass1.CommandText, @"\bU\d+,\d+").Count - 1;
+        int uCount2 = System.Text.RegularExpressions.Regex.Matches(pass2.CommandText, @"\bU\d+,\d+").Count - 1;
+        Assert.Equal(2, uCount1);
+        Assert.Equal(4, uCount2);
+
+        // Also verify on B13 Plus (SWFXR XOR-08 encoded)
+        var b13 = new MachineProfile
+        {
+            ProfileName = "B13",
+            UnitsPerMm = 40.0,
+            OvercutMm = 0.0,
+            Protocol = new ProtocolProfile
+            {
+                HeaderTemplate = "{paper_w} {paper_h} U0,0 D0,{cut_h},{cut_w},{cut_h},{cut_w},0,0,0 ",
+                PenUpCmd = "U{x},{y} ",
+                PenDownCmd = "D{x},{y} ",
+                FooterTemplate = "U{cut_w},0 @ ",
+                PayloadEncoding = PrintCutStudio.Drivers.Utilities.SwfxrCipher.EncodingId,
+                CipherKey = 0x08,
+                MagicPrefix = PrintCutStudio.Drivers.Utilities.SwfxrCipher.MagicHeader,
+                MultiPointPenDown = true
+            }
+        };
+        var b13Pass2 = gen.Generate(job, b13, new CutOrderOptions { Mode = CutOrderMode.ReduceFeed, CutPasses = 2 });
+        string decodedB13 = PrintCutStudio.Drivers.Utilities.SwfxrCipher.DecodeBody(b13Pass2.RawBytes.AsSpan(5));
+        // 1 CCD frame U0,0 + 4 pass paths + 1 eject U11080,0 = 6 U commands
+        Assert.Equal(6, System.Text.RegularExpressions.Regex.Matches(decodedB13, @"\bU\d+,\d+").Count);
+    }
+
+    [Fact]
+    public void CutOrderSettingsRepository_RoundTripsAllPreferences()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_CutOrder_{Guid.NewGuid():N}.json");
+        try
+        {
+            var repo = new CutOrderSettingsRepository(tempPath);
+            var def = repo.Load();
+            Assert.Equal(CutOrderMode.ReduceFeed, def.Mode);
+            Assert.Equal(CutStartCorner.LeadingHome, def.StartCorner);
+            Assert.Equal(1, def.CutPasses);
+
+            repo.Save(new CutOrderOptions
+            {
+                Mode = CutOrderMode.StripMode,
+                StartCorner = CutStartCorner.LeadingFar,
+                StripWidthMm = 65.0,
+                CutInnerHolesFirst = false,
+                OptimizeClosedStartPoint = false,
+                CutPasses = 2,
+                SkipPreviewDialogOnCut = true
+            });
+
+            var reloaded = new CutOrderSettingsRepository(tempPath).Load();
+            Assert.Equal(CutOrderMode.StripMode, reloaded.Mode);
+            Assert.Equal(CutStartCorner.LeadingFar, reloaded.StartCorner);
+            Assert.Equal(65.0, reloaded.StripWidthMm);
+            Assert.False(reloaded.CutInnerHolesFirst);
+            Assert.False(reloaded.OptimizeClosedStartPoint);
+            Assert.Equal(2, reloaded.CutPasses);
+            Assert.True(reloaded.SkipPreviewDialogOnCut);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    // ==================== MULTI-TAB DEEP-CLONE & ASSET ISOLATION TESTS ====================
+
+    [Fact]
+    public void MultiTab_DeepCloneSheetAndRenderAsset_IsByteIdenticalAndDisposalIndependent()
+    {
+        var paper = new PaperSheet
+        {
+            Name = "Kho_320x420",
+            WidthMm = 320.0,
+            HeightMm = 420.0,
+            PrintMarginTopMm = 5, PrintMarginBottomMm = 5, PrintMarginLeftMm = 5, PrintMarginRightMm = 5,
+            MarginTopMm = 10, MarginBottomMm = 10, MarginLeftMm = 10, MarginRightMm = 10
+        };
+        var design = new StickerDesign
+        {
+            Name = "TabSticker",
+            WidthMm = 50.0,
+            HeightMm = 35.0,
+            Quantity = 8,
+            ContourOffsetMm = 0.5,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(50.0, 35.0, 0.5, "TabSticker"),
+            OpaquePixelMask = new byte[] { 1, 1, 0, 1 },
+            OpaquePixelMaskWidth = 2,
+            OpaquePixelMaskHeight = 2
+        };
+
+        var nested = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+        {
+            Mode = NestingMode.GridSharedCut,
+            RotationMode = NestingRotationMode.Orthogonal0Or90,
+            SpacingMm = 0.0,
+            GridCutExtendMm = 1.0,
+            FillSingleSheet = false,
+            Paper = paper,
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var originalSheet = Assert.Single(nested.Sheets);
+        var clonedSheet = originalSheet.Clone();
+        var clonedDesign = design.Clone();
+
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.PortraitFeedMode = "Rotate90CW";
+        var gen = new ProfileCommandGenerator();
+
+        byte[] origPltBefore = gen.Generate(originalSheet.ToCutJob(), k8).RawBytes;
+        byte[] clonePltBefore = gen.Generate(clonedSheet.ToCutJob(), k8).RawBytes;
+        Assert.Equal(origPltBefore, clonePltBefore); // Exact 0.00 mm identical clone
+
+        // Mutate cloned sheet & cloned design — original sheet & PLT MUST remain completely untouched!
+        clonedSheet.Paper.WidthMm = 210.0;
+        clonedSheet.SharedCutPathsMm![0].Points[0] = new PointMm(999.0, 999.0);
+        clonedDesign.CutContoursMm[0].Points[0] = new PointMm(777.0, 777.0);
+        clonedDesign.OpaquePixelMask![0] = 0;
+
+        byte[] origPltAfter = gen.Generate(originalSheet.ToCutJob(), k8).RawBytes;
+        Assert.Equal(origPltBefore, origPltAfter);
+        Assert.Equal(320.0, originalSheet.Paper.WidthMm);
+        Assert.Equal(1, design.OpaquePixelMask[0]);
+
+        // Verify ArtworkRenderAsset.Clone() owns independent unmanaged SKBitmap & SKPicture handles
+        var bmp = new SKBitmap(new SKImageInfo(64, 48, SKColorType.Bgra8888, SKAlphaType.Premul));
+        bmp.Erase(SKColors.DeepSkyBlue);
+        using var rec = new SKPictureRecorder();
+        var recCanvas = rec.BeginRecording(new SKRect(0, 0, 64, 48));
+        using (var p = new SKPaint { Color = SKColors.Crimson })
+            recCanvas.DrawRect(4, 4, 56, 40, p);
+        var pic = rec.EndRecording();
+
+        using var origAsset = new ArtworkRenderAsset { Bitmap = bmp, VectorPicture = pic };
+        var clonedAsset = origAsset.Clone();
+        clonedAsset.Dispose();
+
+        // After disposing the duplicated tab's asset, original tab's SKBitmap & SKPicture must stay valid!
+        Assert.NotNull(origAsset.Bitmap);
+        Assert.Equal(64, origAsset.Bitmap!.Width);
+        Assert.Equal(SKColors.DeepSkyBlue, origAsset.Bitmap.GetPixel(10, 10));
+        Assert.NotNull(origAsset.VectorPicture);
+        Assert.Equal(64f, origAsset.VectorPicture!.CullRect.Width);
+    }
+}

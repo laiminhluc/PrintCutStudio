@@ -1,0 +1,222 @@
+<Window x:Class="PrintCutStudio.App.Views.ImportProfileFromPltWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Thêm máy cắt mới từ file .PLT mẫu"
+        Width="620"
+        SizeToContent="Height"
+        MinWidth="560" MaxHeight="720"
+        ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource WindowBg}"
+        Foreground="{DynamicResource TextPrimary}">
+
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+    </Window.Resources>
+
+    <DockPanel Margin="16">
+
+        <!-- Bottom Action Bar -->
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+            <CheckBox Content="Hiển thị file .PLT mẫu lên Canvas"
+                      IsChecked="{Binding LoadPltPreviewToCanvas}"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Lưu &amp; Chọn máy này"
+                        Command="{Binding SaveAndUseProfileCommand}"
+                        IsEnabled="{Binding CanSave}"
+                        Style="{StaticResource PrimaryButton}"
+                        Margin="0,0,8,0"
+                        MinWidth="150"/>
+                <Button Content="Hủy" Click="OnCancelClicked" MinWidth="76"/>
+            </StackPanel>
+        </DockPanel>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+
+                <!-- Step 1: Tier 1 Single Customer .PLT File -->
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock Text="Bước 1: Chọn file .PLT mẫu của máy cắt" Style="{StaticResource SectionHeader}" Margin="0"/>
+                            <Button DockPanel.Dock="Right"
+                                    Content="Học máy lạ (2 file mẫu)"
+                                    Command="{Binding ToggleTwoFileModeCommand}"
+                                    Padding="7,2"
+                                    FontSize="11"/>
+                        </DockPanel>
+
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0"
+                                     Text="{Binding SourcePltPath, Mode=OneWay}"
+                                     IsReadOnly="True"
+                                     FontFamily="Consolas"/>
+                            <Button Grid.Column="2"
+                                    Content="Chọn file .PLT..."
+                                    Command="{Binding BrowsePltFileCommand}"
+                                    Style="{StaticResource PrimaryButton}"/>
+                        </Grid>
+
+                        <Border Background="{DynamicResource PanelBg}"
+                                BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="5"
+                                Padding="8,6">
+                            <TextBlock Text="{Binding AnalysisSummary}"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       TextWrapping="Wrap"
+                                       FontSize="12"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Tier 2: Auto-Shown Two-File Calibration Panel for Unfamiliar Cutters -->
+                <Border Background="{DynamicResource WarningBannerBg}"
+                        BorderBrush="{DynamicResource WarningBannerBorder}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10"
+                        Margin="0,0,0,8"
+                        Visibility="{Binding ShowTwoFileCalibration, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <TextBlock Text="Học máy cắt lạ bằng 2 file mẫu chuẩn (50×50mm &amp; 100×100mm)"
+                                   Foreground="{DynamicResource WarningBrush}"
+                                   FontWeight="Bold"
+                                   FontSize="12.5"
+                                   Margin="0,0,0,4"/>
+                        <TextBlock Text="{Binding TwoFileGuidanceText}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   FontSize="11.5"
+                                   Margin="0,0,0,8"/>
+
+                        <TextBlock Text="File 1: Hình vuông 50 × 50 mm (xuất từ phần mềm hãng)" Style="{StaticResource FieldLabel}"/>
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding Square50PltPath, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas"/>
+                            <Button Grid.Column="2" Content="Chọn 50×50mm..." Command="{Binding BrowseSquare50FileCommand}"/>
+                        </Grid>
+
+                        <TextBlock Text="File 2: Hình vuông 100 × 100 mm (cùng khổ giấy với File 1)" Style="{StaticResource FieldLabel}"/>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding Square100PltPath, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas"/>
+                            <Button Grid.Column="2" Content="Chọn 100×100mm..." Command="{Binding BrowseSquare100FileCommand}"/>
+                        </Grid>
+
+                        <Button Content="Đối chiếu &amp; Tự học cấu hình từ 2 file mẫu"
+                                Command="{Binding RunTwoFileCalibrationCommand}"
+                                IsEnabled="{Binding CanRunTwoFileCalibration}"
+                                Style="{StaticResource PrimaryButton}"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Step 2: Machine Name & IP / Connection -->
+                <Border Style="{StaticResource CardBorder}" Margin="0">
+                    <StackPanel>
+                        <TextBlock Text="Bước 2: Đặt tên máy &amp; Địa chỉ kết nối (tự lưu theo máy)" Style="{StaticResource SectionHeader}"/>
+
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.8*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Tên máy cắt" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding ProfileName, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Kiểu kết nối" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox ItemsSource="{Binding ConnectionTypeOptions}" SelectedItem="{Binding ConnectionType}"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- TCP IP + Port -->
+                        <Grid Margin="0,0,0,6" Visibility="{Binding IsTcpSelected, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Địa chỉ IP máy cắt" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding IpAddress, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Port" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Text="{Binding Port, UpdateSourceTrigger=PropertyChanged}"/>
+                            </StackPanel>
+                            <Button Grid.Column="4"
+                                    Content="Test kết nối"
+                                    Command="{Binding TestConnectionCommand}"
+                                    VerticalAlignment="Bottom"/>
+                        </Grid>
+
+                        <!-- USB-COM -->
+                        <Grid Margin="0,0,0,6" Visibility="{Binding IsComSelected, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Cổng USB-COM" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox ItemsSource="{Binding AvailableComPorts}" Text="{Binding ComPort}" IsEditable="True"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Baud Rate" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox ItemsSource="{Binding BaudRateOptions}" SelectedItem="{Binding BaudRate}" IsEditable="True"/>
+                            </StackPanel>
+                            <Button Grid.Column="4"
+                                    Content="Test cổng COM"
+                                    Command="{Binding TestConnectionCommand}"
+                                    VerticalAlignment="Bottom"/>
+                        </Grid>
+
+                        <!-- Windows RAW Printer -->
+                        <Grid Margin="0,0,0,6" Visibility="{Binding IsRawPrinterSelected, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Máy in USB (Windows RAW Printer)" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox ItemsSource="{Binding AvailablePrinters}" Text="{Binding WindowsPrinterName}" IsEditable="True"/>
+                            </StackPanel>
+                            <Button Grid.Column="2"
+                                    Content="Test máy in"
+                                    Command="{Binding TestConnectionCommand}"
+                                    VerticalAlignment="Bottom"/>
+                        </Grid>
+
+                        <TextBlock Text="{Binding ConnectionTestStatus}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   FontSize="11.5"
+                                   Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>

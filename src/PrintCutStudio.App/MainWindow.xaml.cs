@@ -1,0 +1,73 @@
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using PrintCutStudio.App.Models;
+using PrintCutStudio.App.ViewModels;
+
+namespace PrintCutStudio.App;
+
+public partial class MainWindow : Window
+{
+    private readonly MainViewModel _viewModel;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _viewModel = new MainViewModel();
+        DataContext = _viewModel;
+
+        _viewModel.CanvasRefreshRequested += (_, _) => CanvasControl.InvalidateCanvas();
+        _viewModel.CanvasFitRequested += (_, _) => CanvasControl.FitToPage();
+        Loaded += (_, _) => CanvasControl.FitToPage();
+        Closing += OnMainWindowClosing;
+        Closed += (_, _) => _viewModel.Dispose();
+    }
+
+    private void OnMainWindowClosing(object? sender, CancelEventArgs e)
+    {
+        CommitFocusedTextBox();
+        if (!_viewModel.ConfirmCloseAllTabs())
+            e.Cancel = true;
+    }
+
+    private void OnDocumentTabMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is WorkspaceDocumentTab tab)
+        {
+            CommitFocusedTextBox();
+            _viewModel.SelectTabCommand.Execute(tab);
+        }
+    }
+
+    private void OnDocumentTabClosePreviewMouseDown(object sender, MouseButtonEventArgs e)
+        => CommitFocusedTextBox();
+
+    private void OnDocumentTabsPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is ScrollViewer sv)
+        {
+            sv.ScrollToHorizontalOffset(sv.HorizontalOffset - e.Delta * 0.6);
+            e.Handled = true;
+        }
+    }
+
+    private static void CommitFocusedTextBox()
+    {
+        if (Keyboard.FocusedElement is TextBox tb)
+            BindingOperations.GetBindingExpression(tb, TextBox.TextProperty)?.UpdateSource();
+    }
+
+    private void OnFitCanvasClick(object sender, RoutedEventArgs e)
+        => CanvasControl.FitToPage();
+
+    private void OnZoomInClick(object sender, RoutedEventArgs e)
+        => CanvasControl.ZoomBy(1.25);
+
+    private void OnZoomOutClick(object sender, RoutedEventArgs e)
+        => CanvasControl.ZoomBy(0.8);
+
+    private void OnExitMenuClick(object sender, RoutedEventArgs e)
+        => Close();
+}
