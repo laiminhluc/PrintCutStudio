@@ -30,7 +30,8 @@ public sealed class ProfileCommandGenerator : ICommandGenerator
         var protocol = profile.GetProtocolForMarkType(job.RegistrationMarks.Type);
 
         double unitsPerMm = profile.UnitsPerMm > 0 ? profile.UnitsPerMm : 40.0;
-        var (paper, cutPaths) = NormalizeJobForFeedAxis(job.Paper, job.CutPaths, profile.PortraitFeedMode);
+        int extraCwDeg = cutOrderOptions?.FeedRotationCwDegrees ?? 0;
+        var (paper, cutPaths) = TransformJobForMachineFeed(job.Paper, job.CutPaths, profile.PortraitFeedMode, extraCwDeg);
 
         if (cutOrderOptions != null)
         {
@@ -257,48 +258,114 @@ public sealed class ProfileCommandGenerator : ICommandGenerator
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(options);
 
-        var (machinePaper, machinePaths) = NormalizeJobForFeedAxis(job.Paper, job.CutPaths, profile.PortraitFeedMode);
+        var (machinePaper, machinePaths) = TransformJobForMachineFeed(
+            job.Paper,
+            job.CutPaths,
+            profile.PortraitFeedMode,
+            options.FeedRotationCwDegrees);
         bool rotated = !ReferenceEquals(machinePaper, job.Paper);
         var optimized = CutPathOptimizer.Optimize(machinePaths, machinePaper.CutAreaWidthMm, machinePaper.CutAreaHeightMm, options);
         return (machinePaper, optimized, rotated);
     }
 
-    private static (PaperSheet Paper, IReadOnlyList<CutPolyline> CutPaths) NormalizeJobForFeedAxis(
+    /// <summary>
+    /// Computes the total rigid counter-clockwise 90° rotation steps (0, 1, 2, 3) from source design space
+    /// into physical machine-axis space (X = feed, Y = carriage), combining Profile.PortraitFeedMode and
+    /// any transient user FeedRotationCwDegrees (0 / 90 / 180 / 270).
+    /// </summary>
+    public static int ComputeTotalCcwSteps(PaperSheet sourcePaper, string? portraitFeedMode, int feedRotationCwDegrees)
+    {
+        int baseCcw = 0;
+        if (sourcePaper.HeightMm > sourcePaper.WidthMm + 0.01 && !string.IsNullOrWhiteSpace(portraitFeedMode))
+        {
+            if (portraitFeedMode.Equals("Rotate90CCW", StringComparison.OrdinalIgnoreCase))
+                baseCcw = 1;
+            else if (portraitFeedMode.Equals("Rotate90CW", StringComparison.OrdinalIgnoreCase))
+                baseCcw = 3;
+        }
+
+        int normalizedCw = ((feedRotationCwDegrees % 360) + 360) % 360;
+        int extraCcw = normalizedCw switch
+        {
+            90 => 3,
+            180 => 2,
+            270 => 1,
+            _ => 0
+        };
+
+        return (baseCcw + extraCcw) % 4;
+    }
+
+    private static (PaperSheet Paper, IReadOnlyList<CutPolyline> CutPaths) TransformJobForMachineFeed(
         PaperSheet sourcePaper,
         IReadOnlyList<CutPolyline> sourcePaths,
-        string? portraitFeedMode)
+        string? portraitFeedMode,
+        int feedRotationCwDegrees)
     {
-        if (sourcePaper.HeightMm <= sourcePaper.WidthMm + 0.01 || string.IsNullOrWhiteSpace(portraitFeedMode))
-            return (sourcePaper, sourcePaths);
-
-        bool rotateCcw = portraitFeedMode.Equals("Rotate90CCW", StringComparison.OrdinalIgnoreCase);
-        bool rotateCw = !rotateCcw && portraitFeedMode.Equals("Rotate90CW", StringComparison.OrdinalIgnoreCase);
-        if (!rotateCcw && !rotateCw)
+        int ccwSteps = ComputeTotalCcwSteps(sourcePaper, portraitFeedMode, feedRotationCwDegrees);
+        if (ccwSteps == 0)
             return (sourcePaper, sourcePaths);
 
         double oldCutW = sourcePaper.CutAreaWidthMm;
         double oldCutH = sourcePaper.CutAreaHeightMm;
 
-        // Rigid +90° (CCW: Top edge becomes Left/Leading X=0) or -90° (CW: Bottom edge becomes Left/Leading X=0)
-        // Jacobian det = +1 -> strictly non-mirrored physical rotation matching how the printed sheet enters the feeder!
-        var rotatedPaper = new PaperSheet
+        // Rigid C4 rotation group (det = +1, strictly non-mirrored) rotating PaperSheet + all 4 margins + CutPaths together
+        // without mutating the source CutJob, Main Canvas, or Print PDF.
+        PaperSheet rotatedPaper = ccwSteps switch
         {
-            Name = sourcePaper.Name,
-            WidthMm = sourcePaper.HeightMm,
-            HeightMm = sourcePaper.WidthMm,
-            PrintMarginLeftMm = rotateCcw ? sourcePaper.PrintMarginTopMm : sourcePaper.PrintMarginBottomMm,
-            PrintMarginRightMm = rotateCcw ? sourcePaper.PrintMarginBottomMm : sourcePaper.PrintMarginTopMm,
-            PrintMarginBottomMm = rotateCcw ? sourcePaper.PrintMarginLeftMm : sourcePaper.PrintMarginRightMm,
-            PrintMarginTopMm = rotateCcw ? sourcePaper.PrintMarginRightMm : sourcePaper.PrintMarginLeftMm,
-            MarginLeftMm = rotateCcw ? sourcePaper.MarginTopMm : sourcePaper.MarginBottomMm,
-            MarginRightMm = rotateCcw ? sourcePaper.MarginBottomMm : sourcePaper.MarginTopMm,
-            MarginBottomMm = rotateCcw ? sourcePaper.MarginLeftMm : sourcePaper.MarginRightMm,
-            MarginTopMm = rotateCcw ? sourcePaper.MarginRightMm : sourcePaper.MarginLeftMm
+            // 90° CCW: old Top edge -> Leading Left (X=0), old Top-Left -> Home (0,0)
+            1 => new PaperSheet
+            {
+                Name = sourcePaper.Name,
+                WidthMm = sourcePaper.HeightMm,
+                HeightMm = sourcePaper.WidthMm,
+                PrintMarginLeftMm = sourcePaper.PrintMarginTopMm,
+                PrintMarginRightMm = sourcePaper.PrintMarginBottomMm,
+                PrintMarginBottomMm = sourcePaper.PrintMarginLeftMm,
+                PrintMarginTopMm = sourcePaper.PrintMarginRightMm,
+                MarginLeftMm = sourcePaper.MarginTopMm,
+                MarginRightMm = sourcePaper.MarginBottomMm,
+                MarginBottomMm = sourcePaper.MarginLeftMm,
+                MarginTopMm = sourcePaper.MarginRightMm
+            },
+            // 180°: old Right edge -> Leading Left (X=0), old Top-Right -> Home (0,0)
+            2 => new PaperSheet
+            {
+                Name = sourcePaper.Name,
+                WidthMm = sourcePaper.WidthMm,
+                HeightMm = sourcePaper.HeightMm,
+                PrintMarginLeftMm = sourcePaper.PrintMarginRightMm,
+                PrintMarginRightMm = sourcePaper.PrintMarginLeftMm,
+                PrintMarginBottomMm = sourcePaper.PrintMarginTopMm,
+                PrintMarginTopMm = sourcePaper.PrintMarginBottomMm,
+                MarginLeftMm = sourcePaper.MarginRightMm,
+                MarginRightMm = sourcePaper.MarginLeftMm,
+                MarginBottomMm = sourcePaper.MarginTopMm,
+                MarginTopMm = sourcePaper.MarginBottomMm
+            },
+            // 270° CCW (90° CW): old Bottom edge -> Leading Left (X=0), old Bottom-Right -> Home (0,0)
+            _ => new PaperSheet
+            {
+                Name = sourcePaper.Name,
+                WidthMm = sourcePaper.HeightMm,
+                HeightMm = sourcePaper.WidthMm,
+                PrintMarginLeftMm = sourcePaper.PrintMarginBottomMm,
+                PrintMarginRightMm = sourcePaper.PrintMarginTopMm,
+                PrintMarginBottomMm = sourcePaper.PrintMarginRightMm,
+                PrintMarginTopMm = sourcePaper.PrintMarginLeftMm,
+                MarginLeftMm = sourcePaper.MarginBottomMm,
+                MarginRightMm = sourcePaper.MarginTopMm,
+                MarginBottomMm = sourcePaper.MarginRightMm,
+                MarginTopMm = sourcePaper.MarginLeftMm
+            }
         };
 
-        PointMm RotatePt(PointMm p) => rotateCcw
-            ? new PointMm(oldCutH - p.Y, p.X)
-            : new PointMm(p.Y, oldCutW - p.X);
+        PointMm RotatePt(PointMm p) => ccwSteps switch
+        {
+            1 => new PointMm(oldCutH - p.Y, p.X),
+            2 => new PointMm(oldCutW - p.X, oldCutH - p.Y),
+            _ => new PointMm(p.Y, oldCutW - p.X)
+        };
 
         var rotatedPaths = new List<CutPolyline>(sourcePaths.Count);
         foreach (var path in sourcePaths)

@@ -51,6 +51,7 @@ public partial class ProfileManagerViewModel : ObservableObject
     [ObservableProperty] private int _baudRate = 9600;
     [ObservableProperty] private string _windowsPrinterName = string.Empty;
     [ObservableProperty] private string _portraitFeedMode = "None";
+    [ObservableProperty] private double _maxCarriageWidthMm = 0.0;
 
     [ObservableProperty] private string _circleMarkStatusText = "Chưa có cấu hình";
     [ObservableProperty] private string _cornerLMarkStatusText = "Chưa có cấu hình";
@@ -135,6 +136,7 @@ public partial class ProfileManagerViewModel : ObservableObject
         BaudRate = value.Connection.BaudRate;
         WindowsPrinterName = value.Connection.WindowsPrinterName;
         PortraitFeedMode = string.IsNullOrWhiteSpace(value.PortraitFeedMode) ? "None" : value.PortraitFeedMode;
+        MaxCarriageWidthMm = Math.Max(0.0, value.MaxCarriageWidthMm);
 
         RefreshMarkStatusTexts();
         OnPropertyChanged(nameof(CanSetDefaultSelected));
@@ -156,7 +158,8 @@ public partial class ProfileManagerViewModel : ObservableObject
                !string.Equals(SelectedProfile.Connection.ComPort, conn.ComPort, StringComparison.Ordinal) ||
                SelectedProfile.Connection.BaudRate != conn.BaudRate ||
                !string.Equals(SelectedProfile.Connection.WindowsPrinterName, conn.WindowsPrinterName, StringComparison.Ordinal) ||
-               !string.Equals(SelectedProfile.PortraitFeedMode ?? "None", PortraitFeedMode ?? "None", StringComparison.OrdinalIgnoreCase);
+               !string.Equals(SelectedProfile.PortraitFeedMode ?? "None", PortraitFeedMode ?? "None", StringComparison.OrdinalIgnoreCase) ||
+               Math.Abs(SelectedProfile.MaxCarriageWidthMm - Math.Max(0.0, MaxCarriageWidthMm)) > 0.01;
     }
 
     [RelayCommand]
@@ -263,6 +266,7 @@ public partial class ProfileManagerViewModel : ObservableObject
             _workingProfile.ProfileName = ProfileName.Trim();
             _workingProfile.Connection = BuildConnection();
             _workingProfile.PortraitFeedMode = string.IsNullOrWhiteSpace(PortraitFeedMode) ? "None" : PortraitFeedMode;
+            _workingProfile.MaxCarriageWidthMm = Math.Max(0.0, MaxCarriageWidthMm);
             _repository.Save(_workingProfile);
 
             HasChangesSaved = true;
@@ -314,6 +318,7 @@ public partial class ProfileManagerViewModel : ObservableObject
             draft.ProfileName = ProfileName.Trim();
             draft.Connection = BuildConnection();
             draft.PortraitFeedMode = string.IsNullOrWhiteSpace(PortraitFeedMode) ? "None" : PortraitFeedMode;
+            draft.MaxCarriageWidthMm = Math.Max(0.0, MaxCarriageWidthMm);
 
             if (!string.IsNullOrWhiteSpace(_originalProfileName) &&
                 !string.Equals(_originalProfileName, draft.ProfileName, StringComparison.OrdinalIgnoreCase))

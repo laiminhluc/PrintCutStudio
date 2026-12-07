@@ -145,16 +145,29 @@
                                FontSize="11.5"
                                Margin="0,0,0,8"/>
 
-                    <!-- Portrait Sheet Feed Orientation (auto-rotates PLT without changing Canvas or Print PDF) -->
-                    <StackPanel>
-                        <TextBlock Text="Chiều nạp khổ dọc (khi Cao &gt; Rộng, vd: 320×420 mm)"
-                                   Style="{StaticResource FieldLabel}"
-                                   ToolTip="Với máy kéo tờ ngang như K8 Pro / B13 Plus (cạnh dài trục X, cạnh ngắn trục Y), tùy chọn này tự xoay lệnh cắt 90° để giữ nguyên bố cục trên Canvas và file in PDF."/>
-                        <ComboBox ItemsSource="{Binding PortraitFeedModeOptions}"
-                                  DisplayMemberPath="Label"
-                                  SelectedValuePath="Value"
-                                  SelectedValue="{Binding PortraitFeedMode}"/>
-                    </StackPanel>
+                    <!-- Portrait Sheet Feed Orientation & Carriage Width Limit -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="150"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Chiều nạp khổ dọc (khi Cao &gt; Rộng, vd: 320×420 mm)"
+                                       Style="{StaticResource FieldLabel}"
+                                       ToolTip="Với máy kéo tờ ngang như K8 Pro / B13 Plus (cạnh dài trục X, cạnh ngắn trục Y), tùy chọn này tự xoay lệnh cắt 270° để giữ nguyên bố cục trên Canvas và file in PDF."/>
+                            <ComboBox ItemsSource="{Binding PortraitFeedModeOptions}"
+                                      DisplayMemberPath="Label"
+                                      SelectedValuePath="Value"
+                                      SelectedValue="{Binding PortraitFeedMode}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Khổ thanh dao tối đa (mm)"
+                                       Style="{StaticResource FieldLabel}"
+                                       ToolTip="Giới hạn chiều ngang trục Y của máy (vd: 330 mm cho K8 Pro / B13 Plus; nhập 0 để không giới hạn). Dùng để cảnh báo khi xoay ngang tờ lớn."/>
+                            <TextBox Text="{Binding MaxCarriageWidthMm, UpdateSourceTrigger=LostFocus}"/>
+                        </StackPanel>
+                    </Grid>
                 </StackPanel>
             </Border>
 

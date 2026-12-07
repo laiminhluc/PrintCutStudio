@@ -7,6 +7,7 @@
   "InvertY": false,
   "OvercutMm": 1.5,
   "PortraitFeedMode": "Rotate90CW",
+  "MaxCarriageWidthMm": 330,
   "RegistrationMarks": {
     "Type": "Circle",
     "DiameterMm": 5,

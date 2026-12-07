@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Win32;
 using PrintCutStudio.Core.Models;
+using PrintCutStudio.Drivers.Export;
 using PrintCutStudio.Drivers.Generation;
 using PrintCutStudio.Drivers.Models;
 using PrintCutStudio.Drivers.Profiles;
@@ -21,6 +22,11 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     private readonly MachineProfile _profile;
     private readonly ProfileCommandGenerator _generator = new();
 
+    public NestedSheet? SourceSheet { get; }
+    public IReadOnlyDictionary<Guid, ArtworkRenderAsset>? ArtworkAssets { get; }
+    public PaperSheet SourcePaper => _sourceJob.Paper;
+    public RegistrationMarkSpec SourceMarks => _sourceJob.RegistrationMarks;
+
     public IReadOnlyList<ModeOption> ModeOptions { get; } = new[]
     {
         new ModeOption(CutOrderMode.ReduceFeed, "Giảm kéo giấy (Reduce Feed — Khuyên dùng)"),
@@ -29,7 +35,13 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         new ModeOption(CutOrderMode.None, "Không tối ưu (None — Hàng 1 chiều từ đầu tờ)")
     };
 
-    public IReadOnlyList<CornerOption> CornerOptions { get; }
+    public IReadOnlyList<CornerOption> CornerOptions { get; } = new[]
+    {
+        new CornerOption(CutStartCorner.LeadingHome, "Dưới - Phải · Đầu tờ / Home (X=0, Y=0)"),
+        new CornerOption(CutStartCorner.LeadingFar, "Dưới - Trái · Đầu tờ (X=0, Y=max)"),
+        new CornerOption(CutStartCorner.TrailingHome, "Trên - Phải · Cuối tờ (X=max, Y=0)"),
+        new CornerOption(CutStartCorner.TrailingFar, "Trên - Trái · Cuối tờ (X=max, Y=max)")
+    };
 
     public IReadOnlyList<PassOption> PassOptions { get; } = new[]
     {
@@ -61,6 +73,16 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [ObservableProperty] private int _cutPasses;
     [ObservableProperty] private bool _skipPreviewDialogOnCut;
 
+    // Transient per-cut feed rotation (0 / 90 / 180 / 270 CW) — always starts at 0° on dialog open!
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRotation0))]
+    [NotifyPropertyChangedFor(nameof(IsRotation90))]
+    [NotifyPropertyChangedFor(nameof(IsRotation180))]
+    [NotifyPropertyChangedFor(nameof(IsRotation270))]
+    [NotifyPropertyChangedFor(nameof(IsCustomRotationActive))]
+    [NotifyPropertyChangedFor(nameof(RotationWarningBannerText))]
+    private int _feedRotationCwDegrees;
+
     [ObservableProperty] private double _selectedSpeedMultiplier = 1.0;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PlayPauseButtonLabel))]
@@ -81,24 +103,49 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [ObservableProperty] private string _feedBacktrackText = "0.00 m";
     [ObservableProperty] private string _statusBannerText = string.Empty;
 
+    // Right-pane Placement Guide readout & carriage-width warning
+    [ObservableProperty] private string _placementEdgeInstruction = string.Empty;
+    [ObservableProperty] private string _placementSizeSummary = string.Empty;
+    [ObservableProperty] private bool _isExceedingCarriageWidth;
+    [ObservableProperty] private string _carriageWidthWarningText = string.Empty;
+
     public bool IsStripModeSelected => SelectedMode == CutOrderMode.StripMode;
+    public bool IsRotation0 => FeedRotationCwDegrees == 0;
+    public bool IsRotation90 => FeedRotationCwDegrees == 90;
+    public bool IsRotation180 => FeedRotationCwDegrees == 180;
+    public bool IsRotation270 => FeedRotationCwDegrees == 270;
+    public bool IsCustomRotationActive => FeedRotationCwDegrees != 0;
+
+    public string RotationWarningBannerText => FeedRotationCwDegrees == 0
+        ? string.Empty
+        : $"⚠ Đang xoay lệnh cắt {FeedRotationCwDegrees}° (chỉ áp dụng lần cắt này, không đổi Canvas) — Đặt tờ in khớp hình bên phải trước khi cắt!";
+
     public string PlayPauseButtonLabel => IsPlaying ? "⏸ Tạm dừng" : "▶ Phát";
     public string StepProgressLabel => $"{CurrentStep} / {TotalSteps}";
 
-    public PaperSheet DisplayPaper => _sourceJob.Paper;
     public PaperSheet MachinePaper { get; private set; }
     public CutOrderOptimizationResult OptimizationResult { get; private set; }
-    public bool WasAutoRotated { get; private set; }
-    public bool RotatedCcw => WasAutoRotated && string.Equals(_profile.PortraitFeedMode, "Rotate90CCW", StringComparison.OrdinalIgnoreCase);
-    public bool RotatedCw => WasAutoRotated && string.Equals(_profile.PortraitFeedMode, "Rotate90CW", StringComparison.OrdinalIgnoreCase);
+    public int TotalCcwSteps { get; private set; }
+    /// <summary>Clockwise rotation (0 / 90 / 180 / 270) to apply to the original printed sheet artwork so it aligns 1:1 with Physical Feed View.</summary>
+    public int VisualSheetCwDegrees { get; private set; }
+    public double MaxCarriageWidthMm => _profile.MaxCarriageWidthMm;
+    public string ProfileName => _profile.ProfileName;
 
     public event EventHandler? SimulationRenderRequested;
     public event EventHandler? PlaybackStateChanged;
 
-    public CutOrderPreviewViewModel(CutJob sourceJob, MachineProfile profile, CutOrderOptions initialOptions)
+    public CutOrderPreviewViewModel(
+        CutJob sourceJob,
+        MachineProfile profile,
+        CutOrderOptions initialOptions,
+        NestedSheet? sourceSheet = null,
+        IReadOnlyDictionary<Guid, ArtworkRenderAsset>? artworkAssets = null)
     {
         _sourceJob = sourceJob ?? throw new ArgumentNullException(nameof(sourceJob));
         _profile = profile ?? throw new ArgumentNullException(nameof(profile));
+        SourceSheet = sourceSheet;
+        ArtworkAssets = artworkAssets;
+
         var opts = (initialOptions ?? new CutOrderOptions()).Clone();
 
         string endpoint = profile.Connection.Type.ToUpperInvariant() switch
@@ -109,33 +156,6 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         };
         MachineHeaderText = $"{profile.ToolbarDisplayName} · {endpoint}";
 
-        bool willRotatePortrait = sourceJob.Paper.HeightMm > sourceJob.Paper.WidthMm + 0.01;
-        bool isCw = willRotatePortrait && string.Equals(profile.PortraitFeedMode, "Rotate90CW", StringComparison.OrdinalIgnoreCase);
-        bool isCcw = willRotatePortrait && string.Equals(profile.PortraitFeedMode, "Rotate90CCW", StringComparison.OrdinalIgnoreCase);
-        CornerOptions = isCw
-            ? new[]
-            {
-                new CornerOption(CutStartCorner.LeadingHome, "Dưới - Phải · Đầu tờ / Home (X=0, Y=0)"),
-                new CornerOption(CutStartCorner.LeadingFar, "Dưới - Trái · Đầu tờ (X=0, Y=max)"),
-                new CornerOption(CutStartCorner.TrailingHome, "Trên - Phải · Cuối tờ (X=max, Y=0)"),
-                new CornerOption(CutStartCorner.TrailingFar, "Trên - Trái · Cuối tờ (X=max, Y=max)")
-            }
-            : isCcw
-                ? new[]
-                {
-                    new CornerOption(CutStartCorner.LeadingHome, "Trên - Trái · Đầu tờ / Home (X=0, Y=0)"),
-                    new CornerOption(CutStartCorner.LeadingFar, "Trên - Phải · Đầu tờ (X=0, Y=max)"),
-                    new CornerOption(CutStartCorner.TrailingHome, "Dưới - Trái · Cuối tờ (X=max, Y=0)"),
-                    new CornerOption(CutStartCorner.TrailingFar, "Dưới - Phải · Cuối tờ (X=max, Y=max)")
-                }
-                : new[]
-                {
-                    new CornerOption(CutStartCorner.LeadingHome, "Đầu tờ · Gần Home (X=0, Y=0)"),
-                    new CornerOption(CutStartCorner.LeadingFar, "Đầu tờ · Phía xa (X=0, Y=max)"),
-                    new CornerOption(CutStartCorner.TrailingHome, "Cuối tờ · Gần Home (X=max, Y=0)"),
-                    new CornerOption(CutStartCorner.TrailingFar, "Cuối tờ · Phía xa (X=max, Y=max)")
-                };
-
         _selectedMode = opts.Mode;
         _selectedStartCorner = opts.StartCorner;
         _stripWidthMm = Math.Clamp(opts.StripWidthMm, 20.0, 250.0);
@@ -143,6 +163,8 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         _optimizeClosedStartPoint = opts.OptimizeClosedStartPoint;
         _cutPasses = Math.Clamp(opts.CutPasses, 1, 3);
         _skipPreviewDialogOnCut = opts.SkipPreviewDialogOnCut;
+        // Always start at 0° on every new preview dialog open so a previous emergency rotation never leaks into the next job!
+        _feedRotationCwDegrees = 0;
 
         MachinePaper = sourceJob.Paper.Clone();
         OptimizationResult = new CutOrderOptimizationResult(
@@ -162,14 +184,23 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         CutInnerHolesFirst = CutInnerHolesFirst,
         OptimizeClosedStartPoint = OptimizeClosedStartPoint,
         CutPasses = Math.Clamp(CutPasses, 1, 3),
-        SkipPreviewDialogOnCut = SkipPreviewDialogOnCut
+        SkipPreviewDialogOnCut = SkipPreviewDialogOnCut,
+        FeedRotationCwDegrees = FeedRotationCwDegrees
     };
+
+    [RelayCommand]
+    private void SetFeedRotation(string? degreesText)
+    {
+        if (int.TryParse(degreesText, out int deg))
+            FeedRotationCwDegrees = ((deg % 360) + 360) % 360;
+    }
 
     partial void OnSelectedModeChanged(CutOrderMode value) => RecomputePreview(resetToFullView: true);
     partial void OnSelectedStartCornerChanged(CutStartCorner value) => RecomputePreview(resetToFullView: true);
     partial void OnCutInnerHolesFirstChanged(bool value) => RecomputePreview(resetToFullView: true);
     partial void OnOptimizeClosedStartPointChanged(bool value) => RecomputePreview(resetToFullView: true);
     partial void OnCutPassesChanged(int value) => RecomputePreview(resetToFullView: true);
+    partial void OnFeedRotationCwDegreesChanged(int value) => RecomputePreview(resetToFullView: true);
 
     partial void OnStripWidthMmChanged(double value)
     {
@@ -201,16 +232,33 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     {
         IsPlaying = false;
         var opts = BuildOptions();
-        var (machinePaper, result, rotated) = ProfileCommandGenerator.PrepareMachineSpacePreview(_sourceJob, _profile, opts);
+        var (machinePaper, result, _) = ProfileCommandGenerator.PrepareMachineSpacePreview(_sourceJob, _profile, opts);
         MachinePaper = machinePaper;
         OptimizationResult = result;
-        WasAutoRotated = rotated;
 
-        FeedDirectionBanner = RotatedCcw
-            ? $"▲ Chiều nạp giấy: Đưa mép TRÊN vào máy trước (cắt từ TRÊN xuống DƯỚI · {_sourceJob.Paper.WidthMm:0.#}×{_sourceJob.Paper.HeightMm:0.#} mm)"
-            : RotatedCw
-                ? $"▼ Chiều nạp giấy: Đưa mép DƯỚI vào máy trước (cắt từ DƯỚI lên TRÊN · {_sourceJob.Paper.WidthMm:0.#}×{_sourceJob.Paper.HeightMm:0.#} mm)"
-                : $"➔ Chiều nạp giấy: Đầu tờ (X=0) ───▶ Cuối tờ ({machinePaper.WidthMm:0.#}×{machinePaper.HeightMm:0.#} mm)";
+        TotalCcwSteps = ProfileCommandGenerator.ComputeTotalCcwSteps(_sourceJob.Paper, _profile.PortraitFeedMode, opts.FeedRotationCwDegrees);
+        // Exact visual CW rotation of original printed artwork so Bottom edge = machine X=0 and Bottom-Right = Home (0,0)
+        VisualSheetCwDegrees = ((3 - TotalCcwSteps) * 90 + 360) % 360;
+
+        string leadingEdgeDesc = VisualSheetCwDegrees switch
+        {
+            90 => "Mép PHẢI của bản thiết kế đưa vào máy trước",
+            180 => "Mép TRÊN của bản thiết kế đưa vào máy trước (quay ngược đầu)",
+            270 => "Mép TRÁI của bản thiết kế đưa vào máy trước",
+            _ => "Mép DƯỚI của bản thiết kế đưa vào máy trước (đặt xuôi chiều)"
+        };
+
+        PlacementEdgeInstruction = leadingEdgeDesc;
+        PlacementSizeSummary = $"Ngang thanh dao (Y): {machinePaper.HeightMm:0.#} mm  ·  Dài kéo giấy (X): {machinePaper.WidthMm:0.#} mm";
+
+        double limitY = _profile.MaxCarriageWidthMm;
+        IsExceedingCarriageWidth = limitY > 1.0 && machinePaper.HeightMm > limitY + 0.5;
+        CarriageWidthWarningText = IsExceedingCarriageWidth
+            ? $"⛔ Chiều ngang ({machinePaper.HeightMm:0.#} mm) vượt quá khổ thanh dao tối đa của '{_profile.ProfileName}' ({limitY:0.#} mm)! Có thể bị kẹt đầu cắt nếu gửi lệnh này."
+            : string.Empty;
+
+        string rotTag = opts.FeedRotationCwDegrees == 0 ? "Chuẩn 0°" : $"Đã xoay {opts.FeedRotationCwDegrees}°";
+        FeedDirectionBanner = $"▼ Chiều nạp giấy ({rotTag}): Ngang {machinePaper.HeightMm:0.#} mm × Dài {machinePaper.WidthMm:0.#} mm · Góc Home: Dưới-Phải (0,0)";
         OnPropertyChanged(nameof(FeedDirectionBanner));
 
         TotalSteps = result.OrderedPaths.Count;
@@ -281,23 +329,20 @@ public partial class CutOrderPreviewViewModel : ObservableObject
             return;
 
         if (CurrentStep < TotalSteps)
-        {
             CurrentStep++;
-        }
         else
-        {
             IsPlaying = false;
-        }
     }
 
     [RelayCommand]
     private void SaveOrderedPlt()
     {
+        string rotSuffix = FeedRotationCwDegrees == 0 ? string.Empty : $"_Rot{FeedRotationCwDegrees}";
         var dialog = new SaveFileDialog
         {
             Title = "Lưu file .PLT đã sắp xếp thứ tự cắt",
             Filter = "PLT Plotter File (*.plt)|*.plt|All Files (*.*)|*.*",
-            FileName = $"Cut_{ProfileRepository.SanitizeFileName(_profile.ProfileName)}_{SelectedMode}_{DateTime.Now:HHmmss}.plt"
+            FileName = $"Cut_{ProfileRepository.SanitizeFileName(_profile.ProfileName)}_{SelectedMode}{rotSuffix}_{DateTime.Now:HHmmss}.plt"
         };
 
         if (dialog.ShowDialog() != true)

@@ -26,8 +26,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly PaperPresetRepository _paperPresetRepository;
     private readonly PdfExportSettingsRepository _pdfSettingsRepository = new();
     private readonly CutOrderSettingsRepository _cutOrderSettingsRepository = new();
+    private readonly SecuritySettingsRepository _securitySettingsRepository = new();
     private readonly ProjectArchiveService _projectArchiveService = new();
     private readonly ProfileCommandGenerator _profileGenerator = new();
+    private SecuritySettings _securitySettings = new();
 
     private GeneratedCutPayload? _lastGeneratedPayload;
     private List<SavedProjectItem> _allSavedProjects = new();
@@ -227,6 +229,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool HasSelectedSticker => SelectedSticker != null && _designPackages.ContainsKey(SelectedSticker.DesignId);
     public bool HasImportedDesigns => _designPackages.Count > 0;
 
+    // Per-Tab Production Layout Lock (mirrors ActiveTab so switching tabs immediately switches lock state)
+    public bool IsLayoutLocked => ActiveTab != null && ActiveTab.IsLocked;
+    public bool IsLayoutEditable => !IsLayoutLocked;
+    public bool CanToggleLayoutLock => HasImportedDesigns || IsLayoutLocked;
+    public string LockButtonLabel => IsLayoutLocked ? "Đã khóa" : "Khóa bố cục";
+    public string LockButtonTooltip => IsLayoutLocked
+        ? (ActiveTab.HasPasswordLock
+            ? "Bố cục đang khóa bằng mật khẩu — bấm để nhập mật khẩu mở khóa (Ctrl+L)"
+            : "Bố cục đang khóa — bấm để mở khóa (Ctrl+L)")
+        : "Khóa cứng vị trí tem, đường bế và 4 bon để chống bấm nhầm sau khi in (Ctrl+L)";
+    public string LockBannerText => !IsLayoutLocked
+        ? string.Empty
+        : (ActiveTab.LockedUtc.HasValue
+            ? $"Đã khóa bố cục lúc {ActiveTab.LockedUtc.Value.ToLocalTime():HH:mm}{(ActiveTab.HasPasswordLock ? " (bảo vệ bằng mật khẩu)" : string.Empty)} · Chỉ cho phép Lưu, Xuất PDF và Gửi cắt — tọa độ bảo toàn 0.00 mm."
+            : $"Đã khóa bố cục{(ActiveTab.HasPasswordLock ? " (bảo vệ bằng mật khẩu)" : string.Empty)} · Chỉ cho phép Lưu, Xuất PDF và Gửi cắt — tọa độ bảo toàn 0.00 mm.");
+
     public string ActiveConnectionSummary
     {
         get
@@ -271,6 +289,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         _profileRepository = profileRepository;
         _paperPresetRepository = paperPresetRepository;
+        _securitySettings = _securitySettingsRepository.Load();
 
         // Initialize the first clean blank document tab before loading presets/canvas
         var initialTab = CreateBlankTab(useDefaultPaperFromRepo: false);
@@ -440,6 +459,125 @@ public partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSelectedSticker));
         OnPropertyChanged(nameof(IsActiveMarkProtocolMissing));
         OnPropertyChanged(nameof(MissingMarkProtocolMessage));
+        NotifyLayoutLockChanged();
+    }
+
+    private void NotifyLayoutLockChanged()
+    {
+        OnPropertyChanged(nameof(IsLayoutLocked));
+        OnPropertyChanged(nameof(IsLayoutEditable));
+        OnPropertyChanged(nameof(CanToggleLayoutLock));
+        OnPropertyChanged(nameof(LockButtonLabel));
+        OnPropertyChanged(nameof(LockButtonTooltip));
+        OnPropertyChanged(nameof(LockBannerText));
+    }
+
+    private void LockActiveTabCore(bool markDirty)
+    {
+        if (ActiveTab.DesignPackages.Count == 0)
+            return;
+
+        ActiveTab.CancelPendingNesting();
+        ActiveTab.IsLocked = true;
+        ActiveTab.LockedUtc = DateTime.UtcNow;
+
+        if (_securitySettings.HasPassword)
+        {
+            ActiveTab.LockPasswordHashBase64 = _securitySettings.PasswordHashBase64;
+            ActiveTab.LockPasswordSaltBase64 = _securitySettings.PasswordSaltBase64;
+            ActiveTab.LockPasswordIterations = _securitySettings.PasswordIterations;
+        }
+        else
+        {
+            ActiveTab.LockPasswordHashBase64 = null;
+            ActiveTab.LockPasswordSaltBase64 = null;
+            ActiveTab.LockPasswordIterations = 0;
+        }
+
+        if (markDirty)
+            ActiveTab.IsDirty = true;
+
+        ActiveTab.UpdateHeaderMetadata();
+        NotifyLayoutLockChanged();
+    }
+
+    [RelayCommand]
+    private void ToggleLayoutLock()
+    {
+        if (!ActiveTab.IsLocked)
+        {
+            if (_designPackages.Count == 0)
+            {
+                LastTrafficSummary = "Cần nhập ít nhất 1 tem trước khi khóa bố cục.";
+                return;
+            }
+
+            LockActiveTabCore(markDirty: true);
+            LastTrafficSummary = ActiveTab.HasPasswordLock
+                ? $"Đã khóa bố cục tab '{ActiveTab.Title}' (bảo vệ bằng mật khẩu)."
+                : $"Đã khóa bố cục tab '{ActiveTab.Title}' — chỉ cho phép Lưu, Xuất PDF và Gửi cắt.";
+            return;
+        }
+
+        // Unlocking requires password verification if tab or app has a configured lock password
+        bool tabHasPwd = ActiveTab.HasPasswordLock;
+        bool appHasPwd = _securitySettings.HasPassword;
+
+        if (tabHasPwd || appHasPwd)
+        {
+            string? expectedHash = tabHasPwd ? ActiveTab.LockPasswordHashBase64 : _securitySettings.PasswordHashBase64;
+            string? expectedSalt = tabHasPwd ? ActiveTab.LockPasswordSaltBase64 : _securitySettings.PasswordSaltBase64;
+            int expectedIter = tabHasPwd ? ActiveTab.LockPasswordIterations : _securitySettings.PasswordIterations;
+
+            var prompt = new UnlockPasswordPromptWindow(
+                "Mở khóa bố cục bài cắt",
+                $"Tab '{ActiveTab.Title}' đang được khóa bằng mật khẩu để bảo vệ vị trí in & cắt. Nhập mật khẩu để mở khóa chỉnh sửa.",
+                candidate => SecuritySettingsRepository.VerifyPassword(candidate, expectedHash, expectedSalt, expectedIter))
+            {
+                Owner = Application.Current?.MainWindow
+            };
+
+            if (prompt.ShowDialog() != true)
+                return;
+        }
+        else
+        {
+            var confirm = MessageBox.Show(
+                $"Tab '{ActiveTab.Title}' đang được khóa để bảo vệ vị trí in & cắt.\nMở khóa có thể làm lệch đường cắt so với tờ đã in. Bạn có chắc muốn mở khóa không?",
+                "Xác nhận mở khóa bố cục",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+
+            if (confirm != MessageBoxResult.Yes)
+                return;
+        }
+
+        ActiveTab.IsLocked = false;
+        ActiveTab.LockedUtc = null;
+        ActiveTab.LockPasswordHashBase64 = null;
+        ActiveTab.LockPasswordSaltBase64 = null;
+        ActiveTab.LockPasswordIterations = 0;
+        ActiveTab.IsDirty = _designPackages.Count > 0;
+        ActiveTab.UpdateHeaderMetadata();
+        NotifyLayoutLockChanged();
+        LastTrafficSummary = $"Đã mở khóa tab '{ActiveTab.Title}' — có thể chỉnh sửa lại đường bế và xếp khổ.";
+    }
+
+    [RelayCommand]
+    private void OpenSecuritySettings()
+    {
+        var window = new LockPasswordSettingsWindow(_securitySettingsRepository)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+
+        if (window.ShowDialog() == true)
+        {
+            _securitySettings = window.UpdatedSettings;
+            string pwdState = _securitySettings.HasPassword ? "Đang bật mật khẩu bảo vệ" : "Chưa đặt mật khẩu";
+            string autoState = _securitySettings.AutoLockAfterPdfExport ? "Tự khóa sau Xuất PDF: Bật" : "Tự khóa sau Xuất PDF: Tắt";
+            LastTrafficSummary = $"Đã lưu cài đặt bảo vệ ({pwdState} · {autoState}).";
+        }
     }
 
     public void SwitchToTab(WorkspaceDocumentTab targetTab, bool refitCanvas = true)
@@ -754,7 +892,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedPaperPresetChanged(PaperPreset? value)
     {
-        if (value == null || _suppressAutoUpdate)
+        if (value == null || _suppressAutoUpdate || IsLayoutLocked)
             return;
 
         _suppressAutoUpdate = true;
@@ -811,7 +949,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         if (UseTrueShapeNesting) UseTrueShapeNesting = false;
         if (UseGridSharedCutNesting) UseGridSharedCutNesting = false;
-        if (!_suppressAutoUpdate && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -821,7 +959,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         if (UseRectangularNesting) UseRectangularNesting = false;
         if (UseGridSharedCutNesting) UseGridSharedCutNesting = false;
-        if (!_suppressAutoUpdate && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -831,7 +969,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         if (UseRectangularNesting) UseRectangularNesting = false;
         if (UseTrueShapeNesting) UseTrueShapeNesting = false;
-        if (_suppressAutoUpdate)
+        if (_suppressAutoUpdate || IsLayoutLocked)
             return;
 
         // Auto-suggest Spacing = 0 mm for shared-edge straight cuts (user can still enter > 0 mm for bleed gutters)
@@ -854,7 +992,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             GridCutExtendMm = clean;
             return;
         }
-        if (!_suppressAutoUpdate && UseGridSharedCutNesting && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && UseGridSharedCutNesting && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -863,7 +1001,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!value)
             return;
         if (ExactQuantityMode) ExactQuantityMode = false;
-        if (!_suppressAutoUpdate && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -872,7 +1010,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!value)
             return;
         if (FillSingleSheetMode) FillSingleSheetMode = false;
-        if (!_suppressAutoUpdate && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
     partial void OnNestingSpacingMmChanged(double value)
@@ -883,14 +1021,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             NestingSpacingMm = clean;
             return;
         }
-        if (!_suppressAutoUpdate && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
-    partial void OnSelectedRotationModeChanged(string value) { if (!_suppressAutoUpdate && _designPackages.Count > 0) RunAutoNestingCore(refitCanvas: false); }
+    partial void OnSelectedRotationModeChanged(string value) { if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0) RunAutoNestingCore(refitCanvas: false); }
 
     private void RefreshLayoutAfterPaperOrMarkChange(bool refitCanvas)
     {
-        if (_suppressAutoUpdate)
+        if (_suppressAutoUpdate || IsLayoutLocked)
             return;
 
         if (_designPackages.Count > 0)
@@ -933,7 +1071,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedStickerWidthMmChanged(double value)
     {
-        if (_suppressAutoUpdate || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+        if (_suppressAutoUpdate || IsLayoutLocked || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
             return;
         if (value < 5.0 || value > 2000.0)
             return;
@@ -957,7 +1095,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedStickerHeightMmChanged(double value)
     {
-        if (_suppressAutoUpdate || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+        if (_suppressAutoUpdate || IsLayoutLocked || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
             return;
         if (value < 5.0 || value > 2000.0)
             return;
@@ -981,7 +1119,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedStickerQuantityChanged(int value)
     {
-        if (_suppressAutoUpdate || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+        if (_suppressAutoUpdate || IsLayoutLocked || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
             return;
 
         int clamped = Math.Clamp(value, 1, 2000);
@@ -1002,6 +1140,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedStickerLockAspectChanged(bool value)
     {
+        if (IsLayoutLocked)
+            return;
+
         if (SelectedSticker != null)
         {
             SelectedSticker.LockAspectRatio = value;
@@ -1051,7 +1192,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyContourToSelectedLive()
     {
-        if (_suppressAutoUpdate || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+        if (_suppressAutoUpdate || IsLayoutLocked || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
             return;
 
         pkg.Design.ShapeMode = ContourShapeMode;
@@ -1177,6 +1318,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ActiveTab.IsDirty = true;
             ActiveTab.UpdateHeaderMetadata();
             OnPropertyChanged(nameof(HasImportedDesigns));
+            NotifyLayoutLockChanged();
             SelectedSticker = lastAdded;
             RunAutoNestingCore(refitCanvas: true);
             LastTrafficSummary = $"Đã nhập {importedCount} mẫu thiết kế và tự động tạo đường bế.";
@@ -1186,7 +1328,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void RemoveSelectedSticker()
     {
-        if (SelectedSticker == null)
+        if (IsLayoutLocked || SelectedSticker == null)
             return;
 
         var id = SelectedSticker.DesignId;
@@ -1198,6 +1340,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         OnPropertyChanged(nameof(HasImportedDesigns));
+        NotifyLayoutLockChanged();
         SelectedSticker = StickerItems.FirstOrDefault();
 
         if (_designPackages.Count > 0)
@@ -1216,6 +1359,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ClearAllStickers()
     {
+        if (IsLayoutLocked)
+            return;
+
         CancelPendingNesting();
         StickerItems.Clear();
         foreach (var pkg in _designPackages.Values)
@@ -1232,6 +1378,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _currentProjectFilePath = null;
         ActiveTab.IsDirty = false;
         OnPropertyChanged(nameof(HasImportedDesigns));
+        NotifyLayoutLockChanged();
         RebuildEmptyWorkspaceSheet();
         ActiveTab.UpdateHeaderMetadata();
         LastTrafficSummary = "Đã xóa toàn bộ danh sách tem.";
@@ -1275,6 +1422,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 TotalPlacedCount = h.Summary.TotalPlacedCount,
                 SheetCount = h.Summary.SheetCount,
                 NestModeLabel = h.Summary.NestModeLabel,
+                IsLocked = h.Summary.IsLocked,
+                HasPasswordProtection = h.Summary.HasPasswordProtection,
                 Thumbnail = DecodeFrozenWpfBitmap(h.ThumbnailPngBytes)
             });
         }
@@ -1376,14 +1525,52 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (item == null)
             return;
 
-        var confirm = MessageBox.Show(
-            $"Xóa bài đã lưu '{item.Name}' khỏi thư viện?\n({item.DetailLine})",
-            "Xác nhận xóa bài",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
+        if (item.IsLocked)
+        {
+            var lockInfo = _projectArchiveService.ReadDocumentLockInfo(item.FilePath);
+            bool fileHasPwd = !string.IsNullOrWhiteSpace(lockInfo.HashBase64) && !string.IsNullOrWhiteSpace(lockInfo.SaltBase64);
+            bool appHasPwd = _securitySettings.HasPassword;
 
-        if (confirm != MessageBoxResult.Yes)
-            return;
+            if (fileHasPwd || appHasPwd)
+            {
+                string? expectedHash = fileHasPwd ? lockInfo.HashBase64 : _securitySettings.PasswordHashBase64;
+                string? expectedSalt = fileHasPwd ? lockInfo.SaltBase64 : _securitySettings.PasswordSaltBase64;
+                int expectedIter = fileHasPwd ? lockInfo.Iterations : _securitySettings.PasswordIterations;
+
+                var prompt = new UnlockPasswordPromptWindow(
+                    "Xác nhận xóa bài đang khóa",
+                    $"Bài '{item.Name}' đang được khóa bảo vệ in & cắt. Nhập mật khẩu để xóa vĩnh viễn khỏi thư viện.",
+                    candidate => SecuritySettingsRepository.VerifyPassword(candidate, expectedHash, expectedSalt, expectedIter))
+                {
+                    Owner = Application.Current?.MainWindow
+                };
+
+                if (prompt.ShowDialog() != true)
+                    return;
+            }
+            else
+            {
+                var lockedConfirm = MessageBox.Show(
+                    $"⚠ Bài '{item.Name}' ĐANG ĐƯỢC KHÓA bảo vệ in & cắt!\n({item.DetailLine})\n\nBạn có chắc chắn muốn XÓA vĩnh viễn bài này khỏi thư viện không?",
+                    "Cảnh báo xóa bài đang khóa",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (lockedConfirm != MessageBoxResult.Yes)
+                    return;
+            }
+        }
+        else
+        {
+            var confirm = MessageBox.Show(
+                $"Xóa bài đã lưu '{item.Name}' khỏi thư viện?\n({item.DetailLine})",
+                "Xác nhận xóa bài",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm != MessageBoxResult.Yes)
+                return;
+        }
 
         try
         {
@@ -1530,7 +1717,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Stickers = stickerEntries,
             Sheets = _nestedSheets,
             ActiveSheetIndex = _currentSheetIndex,
-            NestingSummaryText = NestingSummaryText
+            NestingSummaryText = NestingSummaryText,
+            IsLocked = ActiveTab.IsLocked,
+            LockedUtc = ActiveTab.LockedUtc,
+            LockPasswordHashBase64 = ActiveTab.LockPasswordHashBase64,
+            LockPasswordSaltBase64 = ActiveTab.LockPasswordSaltBase64,
+            LockPasswordIterations = ActiveTab.LockPasswordIterations
         };
     }
 
@@ -1666,6 +1858,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 _currentProjectName = doc.Name;
                 _currentProjectFilePath = fullPath;
                 ActiveTab.Title = string.IsNullOrWhiteSpace(doc.Name) ? Path.GetFileNameWithoutExtension(fullPath) : doc.Name;
+                ActiveTab.IsLocked = doc.IsLocked;
+                ActiveTab.LockedUtc = doc.LockedUtc;
+                ActiveTab.LockPasswordHashBase64 = doc.LockPasswordHashBase64;
+                ActiveTab.LockPasswordSaltBase64 = doc.LockPasswordSaltBase64;
+                ActiveTab.LockPasswordIterations = doc.LockPasswordIterations;
 
                 var firstSticker = StickerItems.FirstOrDefault();
                 SelectedSticker = firstSticker;
@@ -1696,6 +1893,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HasSelectedSticker));
             OnPropertyChanged(nameof(IsActiveMarkProtocolMissing));
             OnPropertyChanged(nameof(MissingMarkProtocolMessage));
+            NotifyLayoutLockChanged();
 
             if (_nestedSheets.Count > 0)
             {
@@ -1746,6 +1944,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ApplyContourToAll()
     {
+        if (IsLayoutLocked)
+            return;
+
         if (_designPackages.Count == 0)
         {
             ContourStatusText = "Chưa có file thiết kế nào. Hãy bấm 'Nhập file' trước.";
@@ -1772,6 +1973,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void SwapPaperOrientation()
     {
+        if (IsLayoutLocked)
+            return;
+
         _suppressAutoUpdate = true;
         (PaperWidthMm, PaperHeightMm) = (PaperHeightMm, PaperWidthMm);
         _suppressAutoUpdate = false;
@@ -1815,6 +2019,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenPaperPresetManager()
     {
+        if (IsLayoutLocked)
+        {
+            LastTrafficSummary = "Tab đang được khóa — hãy mở khóa trước khi thay đổi khổ giấy.";
+            return;
+        }
+
         var vm = new PaperPresetManagerViewModel(_paperPresetRepository, SelectedPaperPreset?.Id);
         var win = new PaperPresetManagerWindow(vm)
         {
@@ -2066,14 +2276,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 ? (fileInfo.Length >= 1024 * 1024 ? $"{fileInfo.Length / (1024.0 * 1024.0):F2} MB" : $"{fileInfo.Length / 1024.0:F0} KB")
                 : string.Empty;
 
-            LastTrafficSummary = $"Đã xuất PDF ({exportVm.SummaryText} · {sheetsToExport.Count} trang · {sizeLabel}): {Path.GetFileName(targetPath)}";
+            bool didAutoLock = false;
+            if (_securitySettings.AutoLockAfterPdfExport && !ActiveTab.IsLocked && _designPackages.Count > 0)
+            {
+                LockActiveTabCore(markDirty: true);
+                didAutoLock = true;
+            }
+
+            string lockSuffix = didAutoLock ? " · Đã tự động khóa bố cục" : string.Empty;
+            LastTrafficSummary = $"Đã xuất PDF ({exportVm.SummaryText} · {sheetsToExport.Count} trang · {sizeLabel}): {Path.GetFileName(targetPath)}{lockSuffix}";
             TryAutoSaveProjectToLibrary("Xuất PDF");
             MessageBox.Show(
                 $"Đã xuất thành công file PDF chuẩn 1:1!\n\n" +
                 $"• Cấu hình: {exportVm.SummaryText}\n" +
                 $"• Số trang: {sheetsToExport.Count} trang ({sizeLabel})\n" +
-                $"• File: {targetPath}\n\n" +
-                "Lưu ý khi in: chọn 'Actual Size / 100%' để kích thước khớp tuyệt đối với máy cắt.",
+                $"• File: {targetPath}" +
+                (didAutoLock ? "\n• Trạng thái: Đã tự động khóa bố cục chống bấm nhầm." : string.Empty) +
+                "\n\nLưu ý khi in: chọn 'Actual Size / 100%' để kích thước khớp tuyệt đối với máy cắt.",
                 "Xuất PDF in 1:1",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -2280,9 +2499,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         var cutOrderOptions = _cutOrderSettingsRepository.Load();
+        cutOrderOptions.FeedRotationCwDegrees = 0; // Always reset transient per-cut feed rotation to 0° for safety
+
         if (forceShowPreviewDialog || !cutOrderOptions.SkipPreviewDialogOnCut)
         {
-            var previewVm = new CutOrderPreviewViewModel(job, SelectedProfile!, cutOrderOptions);
+            var previewVm = new CutOrderPreviewViewModel(job, SelectedProfile!, cutOrderOptions, ActiveSheet, ArtworkAssets);
             var previewWindow = new CutOrderPreviewWindow(previewVm)
             {
                 Owner = Application.Current?.MainWindow

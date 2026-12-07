@@ -3,15 +3,53 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:skia="clr-namespace:SkiaSharp.Views.WPF;assembly=SkiaSharp.Views.WPF"
         xmlns:controls="clr-namespace:PrintCutStudio.App.Controls"
-        Title="Xem trước đường dao &amp; Sắp xếp thứ tự cắt"
-        Width="980" Height="710"
-        MinWidth="820" MinHeight="600"
+        Title="Xem trước đường dao, Xoay bản cắt &amp; Sắp xếp thứ tự cắt"
+        Width="1120" Height="730"
+        MinWidth="940" MinHeight="630"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource WindowBg}"
         Foreground="{DynamicResource TextPrimary}">
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <Style x:Key="RotationToggleRadio" TargetType="RadioButton">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBg}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="4,5"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Pill"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource HoverBg}"/>
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Grid Margin="14">
@@ -19,6 +57,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -36,7 +75,7 @@
             </Border>
             <StackPanel>
                 <TextBlock Text="Xem trước &amp; Tối ưu thứ tự cắt" FontSize="15" FontWeight="Bold"/>
-                <TextBlock Text="Sắp xếp hoàn toàn theo trục máy cắt thực tế — bảo toàn 100% độ chính xác tọa độ 0.00 mm"
+                <TextBlock Text="Xoay hướng nạp giấy &amp; sắp xếp thứ tự cắt thuần theo tọa độ máy — bảo toàn 100% độ chính xác 0.00 mm và giữ nguyên Canvas chính"
                            Foreground="{DynamicResource TextSecondary}" FontSize="11.5" Margin="0,2,0,0"/>
             </StackPanel>
         </DockPanel>
@@ -102,66 +141,163 @@
             </StackPanel>
         </Border>
 
-        <!-- Row 2: Live Machine-Space Simulation Canvas -->
-        <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="0" Margin="0,0,0,10">
-            <DockPanel>
-                <Border DockPanel.Dock="Top"
-                        Background="{DynamicResource ToolbarBg}"
-                        BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="0,0,0,1"
-                        Padding="10,6">
-                    <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="9" Height="9" Fill="#2563EB" Margin="0,0,4,0"/>
-                            <TextBlock Text="Đã cắt" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,10,0"/>
-                            <Ellipse Width="9" Height="9" Fill="#E5252A" Margin="0,0,4,0"/>
-                            <TextBlock Text="Sắp cắt" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,10,0"/>
-                            <Rectangle Width="14" Height="2" Fill="#F59E0B" Margin="0,0,4,0"/>
-                            <TextBlock Text="Nhấc dao" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+        <!-- Row 2: Dual Side-by-Side Panels (Left 60%: Cut Order Simulation | Right 40%: Live Printed-Sheet Placement Guide) -->
+        <Grid Grid.Row="2" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="6*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="4*" MinWidth="290"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Pane: Live Machine-Space Cut-Order Simulation Canvas -->
+            <Border Grid.Column="0" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top"
+                            Background="{DynamicResource ToolbarBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,6">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse Width="9" Height="9" Fill="#2563EB" Margin="0,0,4,0"/>
+                                <TextBlock Text="Đã cắt" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,10,0"/>
+                                <Ellipse Width="9" Height="9" Fill="#E5252A" Margin="0,0,4,0"/>
+                                <TextBlock Text="Sắp cắt" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,0,10,0"/>
+                                <Rectangle Width="14" Height="2" Fill="#F59E0B" Margin="0,0,4,0"/>
+                                <TextBlock Text="Nhấc dao" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+                            </StackPanel>
+                            <TextBlock Text="{Binding FeedDirectionBanner}"
+                                       FontWeight="SemiBold"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource AccentBrush}"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                    </Border>
+
+                    <skia:SKElement x:Name="PreviewCanvas" PaintSurface="OnPaintPreviewSurface"/>
+                </DockPanel>
+            </Border>
+
+            <!-- Right Pane: Feed Rotation Controls + Live Artwork Placement Guide -->
+            <Border Grid.Column="2" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
+                <DockPanel>
+                    <!-- Header + 4 Quick Rotation Buttons -->
+                    <Border DockPanel.Dock="Top"
+                            Background="{DynamicResource ToolbarBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,7">
+                        <StackPanel>
+                            <TextBlock Text="Hướng dẫn đặt bản in vào máy"
+                                       FontWeight="SemiBold"
+                                       FontSize="12"
+                                       Margin="0,0,0,6"/>
+                            <UniformGrid Columns="4">
+                                <RadioButton Content="0° Chuẩn"
+                                             IsChecked="{Binding IsRotation0, Mode=OneWay}"
+                                             Command="{Binding SetFeedRotationCommand}"
+                                             CommandParameter="0"
+                                             GroupName="FeedRotGroup"
+                                             Style="{StaticResource RotationToggleRadio}"
+                                             Margin="0,0,4,0"
+                                             ToolTip="Giữ nguyên hướng nạp chuẩn mặc định (0°)"/>
+                                <RadioButton Content="↻ 90°"
+                                             IsChecked="{Binding IsRotation90, Mode=OneWay}"
+                                             Command="{Binding SetFeedRotationCommand}"
+                                             CommandParameter="90"
+                                             GroupName="FeedRotGroup"
+                                             Style="{StaticResource RotationToggleRadio}"
+                                             Margin="0,0,4,0"
+                                             ToolTip="Xoay tờ in 90° theo chiều kim đồng hồ (Mép PHẢI bản gốc trượt xuống máy trước)"/>
+                                <RadioButton Content="↻ 180°"
+                                             IsChecked="{Binding IsRotation180, Mode=OneWay}"
+                                             Command="{Binding SetFeedRotationCommand}"
+                                             CommandParameter="180"
+                                             GroupName="FeedRotGroup"
+                                             Style="{StaticResource RotationToggleRadio}"
+                                             Margin="0,0,4,0"
+                                             ToolTip="Quay ngược đầu tờ in 180° (Mép TRÊN bản gốc trượt xuống máy trước)"/>
+                                <RadioButton Content="↻ 270°"
+                                             IsChecked="{Binding IsRotation270, Mode=OneWay}"
+                                             Command="{Binding SetFeedRotationCommand}"
+                                             CommandParameter="270"
+                                             GroupName="FeedRotGroup"
+                                             Style="{StaticResource RotationToggleRadio}"
+                                             ToolTip="Xoay tờ in 270° (90° ngược chiều kim đồng hồ — Mép TRÁI bản gốc trượt xuống máy trước)"/>
+                            </UniformGrid>
                         </StackPanel>
-                        <TextBlock Text="{Binding FeedDirectionBanner}"
-                                   FontWeight="SemiBold"
-                                   FontSize="11.5"
-                                   Foreground="{DynamicResource AccentBrush}"
-                                   TextTrimming="CharacterEllipsis"/>
-                    </DockPanel>
-                </Border>
+                    </Border>
 
-                <skia:SKElement x:Name="PreviewCanvas" PaintSurface="OnPaintPreviewSurface"/>
-            </DockPanel>
-        </Border>
+                    <!-- Bottom Guide Text + Red Carriage-Width Warning -->
+                    <Border DockPanel.Dock="Bottom"
+                            Background="{DynamicResource PanelBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,1,0,0"
+                            Padding="10,7">
+                        <StackPanel>
+                            <TextBlock Text="{Binding PlacementEdgeInstruction}"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="Wrap"/>
+                            <TextBlock Text="{Binding PlacementSizeSummary}"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,0"/>
 
-        <!-- Row 3: Live Comparison Metrics Strip -->
+                            <Border Background="#3B1219"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="8,5"
+                                    Margin="0,6,0,0"
+                                    Visibility="{Binding IsExceedingCarriageWidth, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="{Binding CarriageWidthWarningText}"
+                                           Foreground="#FCA5A5"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           TextWrapping="Wrap"/>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Live Rotated Printed-Sheet Snapshot + Feed Arrows -->
+                    <skia:SKElement x:Name="PlacementGuideCanvas" PaintSurface="OnPaintPlacementGuideSurface"/>
+                </DockPanel>
+            </Border>
+        </Grid>
+
+        <!-- Row 3: Compact Single-Line Comparison Metrics Strip -->
         <Border Grid.Row="3"
                 Background="{DynamicResource CardBg}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1"
-                CornerRadius="6"
-                Padding="12,8"
-                Margin="0,0,0,10">
+                CornerRadius="5"
+                Padding="10,4"
+                Margin="0,0,0,6">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="0.9*"/>
-                    <ColumnDefinition Width="0.9*"/>
-                    <ColumnDefinition Width="1.25*"/>
-                    <ColumnDefinition Width="1.25*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0">
-                    <TextBlock Text="Tổng số nét cắt" Style="{StaticResource FieldLabel}" Margin="0"/>
-                    <TextBlock Text="{Binding PathCountText}" FontWeight="Bold" FontSize="13" Margin="0,2,0,0"/>
-                </StackPanel>
-                <StackPanel Grid.Column="1">
-                    <TextBlock Text="Tổng chiều dài cắt" Style="{StaticResource FieldLabel}" Margin="0"/>
-                    <TextBlock Text="{Binding CutLengthText}" FontWeight="Bold" FontSize="13" Margin="0,2,0,0"/>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                    <TextBlock Text="Đường chạy không tải (Pen-Up)" Style="{StaticResource FieldLabel}" Margin="0"/>
-                    <TextBlock Text="{Binding PenUpTravelText}" FontWeight="Bold" FontSize="13" Foreground="{DynamicResource AccentBrush}" Margin="0,2,0,0"/>
-                </StackPanel>
-                <StackPanel Grid.Column="3">
-                    <TextBlock Text="Kéo lùi giấy ngược trục X" Style="{StaticResource FieldLabel}" Margin="0"/>
-                    <TextBlock Text="{Binding FeedBacktrackText}" FontWeight="Bold" FontSize="13" Foreground="#16A34A" Margin="0,2,0,0"/>
-                </StackPanel>
+                <TextBlock Grid.Column="0" FontSize="12" Margin="0,0,18,0" VerticalAlignment="Center">
+                    <Run Text="Tổng số nét cắt: " Foreground="{DynamicResource TextSecondary}"/>
+                    <Run Text="{Binding PathCountText}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Grid.Column="1" FontSize="12" Margin="0,0,18,0" VerticalAlignment="Center">
+                    <Run Text="Chiều dài cắt: " Foreground="{DynamicResource TextSecondary}"/>
+                    <Run Text="{Binding CutLengthText}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Grid.Column="2" FontSize="12" Margin="0,0,14,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                    <Run Text="Nhấc dao (Pen-Up): " Foreground="{DynamicResource TextSecondary}"/>
+                    <Run Text="{Binding PenUpTravelText}" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/>
+                </TextBlock>
+                <TextBlock Grid.Column="3" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                    <Run Text="Kéo lùi giấy X: " Foreground="{DynamicResource TextSecondary}"/>
+                    <Run Text="{Binding FeedBacktrackText}" FontWeight="Bold" Foreground="#16A34A"/>
+                </TextBlock>
             </Grid>
         </Border>
 
@@ -172,7 +308,7 @@
                 BorderThickness="1"
                 CornerRadius="6"
                 Padding="10,7"
-                Margin="0,0,0,10">
+                Margin="0,0,0,8">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="Tốc độ:" Foreground="{DynamicResource TextSecondary}" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
@@ -206,14 +342,30 @@
             </DockPanel>
         </Border>
 
-        <!-- Row 5: Bottom Action Bar -->
-        <DockPanel Grid.Row="5">
+        <!-- Row 5: Prominent Amber Banner when Non-Zero Cut Rotation is Active -->
+        <Border Grid.Row="5"
+                Background="{DynamicResource WarningBannerBg}"
+                BorderBrush="{DynamicResource WarningBannerBorder}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="12,6"
+                Margin="0,0,0,8"
+                Visibility="{Binding IsCustomRotationActive, Converter={StaticResource BoolToVis}}">
+            <TextBlock Text="{Binding RotationWarningBannerText}"
+                       Foreground="{DynamicResource WarningBrush}"
+                       FontWeight="SemiBold"
+                       FontSize="12"
+                       TextWrapping="Wrap"/>
+        </Border>
+
+        <!-- Row 6: Bottom Action Bar -->
+        <DockPanel Grid.Row="6">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button Content="Lưu .PLT..."
                         Command="{Binding SaveOrderedPltCommand}"
                         Padding="12,6"
                         Margin="0,0,8,0"
-                        ToolTip="Xuất file .PLT đã áp dụng đúng thứ tự cắt này ra ổ đĩa"/>
+                        ToolTip="Xuất file .PLT đã áp dụng đúng thứ tự cắt và góc xoay này ra ổ đĩa"/>
                 <Button Content="Bắt đầu cắt ngay"
                         Click="OnAcceptCutClick"
                         Style="{StaticResource PrimaryButton}"

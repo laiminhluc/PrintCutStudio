@@ -35,6 +35,13 @@ public sealed class ProjectDocument
     public List<NestedSheet> Sheets { get; set; } = new();
     public int ActiveSheetIndex { get; set; }
     public string NestingSummaryText { get; set; } = string.Empty;
+
+    // Production Layout Lock + optional embedded PBKDF2-SHA256 password hash (portable across shop PCs)
+    public bool IsLocked { get; set; }
+    public DateTime? LockedUtc { get; set; }
+    public string? LockPasswordHashBase64 { get; set; }
+    public string? LockPasswordSaltBase64 { get; set; }
+    public int LockPasswordIterations { get; set; }
 }
 
 public sealed class ProjectStickerEntry
@@ -59,6 +66,8 @@ public sealed class ProjectSummary
     public int TotalPlacedCount { get; set; }
     public int SheetCount { get; set; }
     public string NestModeLabel { get; set; } = string.Empty;
+    public bool IsLocked { get; set; }
+    public bool HasPasswordProtection { get; set; }
 
     [JsonIgnore]
     public string FilePath { get; set; } = string.Empty;

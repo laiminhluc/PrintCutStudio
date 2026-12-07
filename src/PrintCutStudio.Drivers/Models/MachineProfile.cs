@@ -31,6 +31,13 @@ public sealed class MachineProfile
     /// Values: "None" (default), "Rotate90CCW" (feed Top edge first), "Rotate90CW" (feed Bottom edge first).
     /// </summary>
     public string PortraitFeedMode { get; set; } = "None";
+
+    /// <summary>
+    /// Optional physical carriage-width limit along machine Y-axis (mm), e.g., 330 mm for K8 Pro / B13 Plus.
+    /// 0 disables the width warning (for unspecified/wide-format cutters).
+    /// </summary>
+    public double MaxCarriageWidthMm { get; set; } = 0.0;
+
     public RegistrationMarksProfile RegistrationMarks { get; set; } = new();
 
     /// <summary>

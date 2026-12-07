@@ -3159,4 +3159,270 @@ public sealed class Phase2PrintCutEngineTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    // ==================== 4-WAY ON-THE-FLY FEED ROTATION TESTS ====================
+
+    [Fact]
+    public void FeedRotation_AllFourAngles0_90_180_270_ExactCoordinatesMarginsAndZeroSourceMutation()
+    {
+        // A4 Portrait (210x297) with 4 strictly distinct asymmetric margins: cutW=186, cutH=277
+        var paper = new PaperSheet
+        {
+            Name = "A4_Asym",
+            WidthMm = 210.0,
+            HeightMm = 297.0,
+            PrintMarginTopMm = 5, PrintMarginBottomMm = 5, PrintMarginLeftMm = 5, PrintMarginRightMm = 5,
+            MarginTopMm = 12.0,
+            MarginBottomMm = 8.0,
+            MarginLeftMm = 10.0,
+            MarginRightMm = 14.0
+        };
+
+        var job = new CutJob
+        {
+            Name = "A4FeedTest",
+            Paper = paper,
+            RegistrationMarks = new RegistrationMarkSpec
+            {
+                Type = RegistrationMarkType.Circle,
+                MarginTopMm = 12.0, MarginBottomMm = 8.0, MarginLeftMm = 10.0, MarginRightMm = 14.0
+            },
+            CutPaths = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "AsymL",
+                    IsClosed = false,
+                    IsVisible = true,
+                    Points = new List<PointMm> { new(20.0, 30.0), new(50.0, 30.0), new(50.0, 90.0) }
+                }
+            }
+        };
+
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.PortraitFeedMode = "Rotate90CW";
+        k8.OvercutMm = 0.0;
+        var gen = new ProfileCommandGenerator();
+
+        // 0° (totalCcw=3): paper 297x210, cut 277x186, margin_x=Bottom(8->320), margin_y=Right(14->560), (20,30)->(30,166)=(1200,6640)
+        var r0 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 0 });
+        Assert.Contains("FSIZE11080,7440 CMD:32,11880,8400,320,560;", r0.CommandText);
+        Assert.Contains("U1200,6640 D1200,5440 D3600,5440 ", r0.CommandText);
+
+        // 90° CW (totalCcw=2): paper 210x297, cut 186x277, margin_x=Right(14->560), margin_y=Top(12->480), (20,30)->(166,247)=(6640,9880)
+        var r90 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 90 });
+        Assert.Contains("FSIZE7440,11080 CMD:32,8400,11880,560,480;", r90.CommandText);
+        Assert.Contains("U6640,9880 D5440,9880 D5440,7480 ", r90.CommandText);
+
+        // 180° (totalCcw=1): paper 297x210, cut 277x186, margin_x=Top(12->480), margin_y=Left(10->400), (20,30)->(247,20)=(9880,800)
+        var r180 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 180 });
+        Assert.Contains("FSIZE11080,7440 CMD:32,11880,8400,480,400;", r180.CommandText);
+        Assert.Contains("U9880,800 D9880,2000 D7480,2000 ", r180.CommandText);
+
+        // 270° CW (totalCcw=0): paper 210x297, cut 186x277, margin_x=Left(10->400), margin_y=Bottom(8->320), (20,30)->(20,30)=(800,1200)
+        var r270 = gen.Generate(job, k8, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 270 });
+        Assert.Contains("FSIZE7440,11080 CMD:32,8400,11880,400,320;", r270.CommandText);
+        Assert.Contains("U800,1200 D2000,1200 D2000,3600 ", r270.CommandText);
+
+        // Verify B13 Plus (SWFXR XOR-08) at 90° CW produces exact landscape-carriage registration box (cutW=7440, cutH=11080)
+        var b13 = new MachineProfile
+        {
+            ProfileName = "B13 Plus",
+            UnitsPerMm = 40.0,
+            OvercutMm = 0.0,
+            PortraitFeedMode = "Rotate90CW",
+            Protocol = new ProtocolProfile
+            {
+                HeaderTemplate = "{paper_w} {paper_h} U0,0 D0,{cut_h},{cut_w},{cut_h},{cut_w},0,0,0 U0,0 D0,80 ",
+                PenUpCmd = "U{x},{y} ",
+                PenDownCmd = "D{x},{y} ",
+                FooterTemplate = "U{cut_w},0 @ ",
+                PayloadEncoding = PrintCutStudio.Drivers.Utilities.SwfxrCipher.EncodingId,
+                CipherKey = 0x08,
+                MagicPrefix = PrintCutStudio.Drivers.Utilities.SwfxrCipher.MagicHeader,
+                MultiPointPenDown = true
+            }
+        };
+        var b13Rot90 = gen.Generate(job, b13, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 90 });
+        string decodedB13 = PrintCutStudio.Drivers.Utilities.SwfxrCipher.DecodeBody(b13Rot90.RawBytes.AsSpan(5));
+        Assert.StartsWith("8400 11880 U0,0 D0,11080,7440,11080,7440,0,0,0 ", decodedB13);
+
+        // Verify future profile with Origin="TopLeft", InvertX=true, PortraitFeedMode="None" at 90° CW (totalCcw=3 -> cut 277x186)
+        // Rotated point (20,30)->(30,166); TopLeft flips y -> 186-166=20; InvertX flips x -> 277-30=247 => (9880, 800)
+        var futureProfile = new MachineProfile
+        {
+            ProfileName = "Future_TopLeft_InvertX",
+            UnitsPerMm = 40.0,
+            Origin = "TopLeft",
+            InvertX = true,
+            OvercutMm = 0.0,
+            PortraitFeedMode = "None",
+            Protocol = new ProtocolProfile
+            {
+                HeaderTemplate = "START {cut_w},{cut_h} ",
+                PenUpCmd = "PU{x},{y};",
+                PenDownCmd = "PD{x},{y};",
+                FooterTemplate = "END"
+            }
+        };
+        var futureRes = gen.Generate(job, futureProfile, new CutOrderOptions { Mode = CutOrderMode.None, FeedRotationCwDegrees = 90 });
+        Assert.Contains("START 11080,7440 PU9880,800;", futureRes.CommandText);
+
+        // Verify source CutJob & PaperSheet remained 100% unmutated!
+        Assert.Equal(210.0, job.Paper.WidthMm);
+        Assert.Equal(297.0, job.Paper.HeightMm);
+        Assert.Equal(12.0, job.Paper.MarginTopMm);
+        Assert.Equal(new PointMm(20.0, 30.0), job.CutPaths[0].Points[0]);
+
+        // Verify FeedRotationCwDegrees is NEVER persisted in CutOrderSettings.json (always resets to 0° for next job)
+        string tempSettings = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_RotIgnore_{Guid.NewGuid():N}.json");
+        try
+        {
+            var repo = new CutOrderSettingsRepository(tempSettings);
+            repo.Save(new CutOrderOptions { Mode = CutOrderMode.ReduceFeed, FeedRotationCwDegrees = 90 });
+            var reloaded = new CutOrderSettingsRepository(tempSettings).Load();
+            Assert.Equal(0, reloaded.FeedRotationCwDegrees);
+        }
+        finally
+        {
+            if (File.Exists(tempSettings))
+                File.Delete(tempSettings);
+        }
+    }
+
+    // ==================== LAYOUT LOCK & PBKDF2 PASSWORD SECURITY TESTS ====================
+
+    [Fact]
+    public void SecuritySettingsRepository_Pbkdf2HashingValidationAndPersistence_Enforces6To16CharsAndNeverStoresPlaintext()
+    {
+        Assert.False(SecuritySettingsRepository.ValidatePasswordFormat("", out _));
+        Assert.False(SecuritySettingsRepository.ValidatePasswordFormat("12345", out _));
+        Assert.False(SecuritySettingsRepository.ValidatePasswordFormat("12345678901234567", out _));
+        Assert.True(SecuritySettingsRepository.ValidatePasswordFormat("123456", out _));
+        Assert.True(SecuritySettingsRepository.ValidatePasswordFormat("XuongIn@2026#999", out _));
+
+        const string secret = "InAn@2026";
+        var (h1, s1, i1) = SecuritySettingsRepository.HashPassword(secret);
+        var (h2, s2, i2) = SecuritySettingsRepository.HashPassword(secret);
+
+        // Random salt ensures identical passwords produce different hashes
+        Assert.NotEqual(s1, s2);
+        Assert.NotEqual(h1, h2);
+        Assert.True(SecuritySettingsRepository.VerifyPassword(secret, h1, s1, i1));
+        Assert.True(SecuritySettingsRepository.VerifyPassword(secret, h2, s2, i2));
+        Assert.False(SecuritySettingsRepository.VerifyPassword("WrongPass", h1, s1, i1));
+
+        string tempPath = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_SecTest_{Guid.NewGuid():N}.json");
+        try
+        {
+            var repo = new SecuritySettingsRepository(tempPath);
+            var def = repo.Load();
+            Assert.True(def.AutoLockAfterPdfExport);
+            Assert.False(def.HasPassword);
+
+            repo.Save(new SecuritySettings
+            {
+                PasswordHashBase64 = h1,
+                PasswordSaltBase64 = s1,
+                PasswordIterations = i1,
+                AutoLockAfterPdfExport = false
+            });
+
+            // Must NEVER store plaintext password on disk
+            string rawJson = File.ReadAllText(tempPath);
+            Assert.DoesNotContain(secret, rawJson, StringComparison.Ordinal);
+
+            var reloaded = new SecuritySettingsRepository(tempPath).Load();
+            Assert.True(reloaded.HasPassword);
+            Assert.False(reloaded.AutoLockAfterPdfExport);
+            Assert.True(SecuritySettingsRepository.VerifyPassword(secret, reloaded.PasswordHashBase64, reloaded.PasswordSaltBase64, reloaded.PasswordIterations));
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void ProjectArchiveService_LockedProjectWithEmbeddedPasswordHash_RoundTripsAndPreservesZeroDriftPlt()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_LockedPcs_{Guid.NewGuid():N}");
+        string projectsDir = Path.Combine(tempRoot, "Projects");
+        string settingsPath = Path.Combine(tempRoot, "LibSettings.json");
+        try
+        {
+            var service = new PrintCutStudio.Drivers.Projects.ProjectArchiveService(settingsPath);
+            service.SetProjectsDirectory(projectsDir);
+
+            var paper = PaperSheet.CreateDefaultA4();
+            var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle };
+            var design = new StickerDesign
+            {
+                Name = "LockedTem",
+                WidthMm = 45.0,
+                HeightMm = 45.0,
+                Quantity = 6,
+                CutContoursMm = AutoContourEngine.CreateFallbackRectangle(45.0, 45.0, 0.0, "LockedTem")
+            };
+            var nested = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+            {
+                Mode = NestingMode.RectangularMaxRects,
+                FillSingleSheet = false,
+                Paper = paper,
+                RegistrationMarks = marks
+            });
+            var sheet = Assert.Single(nested.Sheets);
+
+            var (hash, salt, iter) = SecuritySettingsRepository.HashPassword("ShopKey99");
+            var lockedUtc = new DateTime(2026, 12, 7, 3, 30, 0, DateTimeKind.Utc);
+
+            using var bmp = new SKBitmap(new SKImageInfo(80, 80, SKColorType.Bgra8888, SKAlphaType.Premul));
+            bmp.Erase(SKColors.MediumSeaGreen);
+            using var asset = new ArtworkRenderAsset { Bitmap = bmp.Copy() };
+
+            var doc = new ProjectDocument
+            {
+                ProjectId = "locked01",
+                Name = "DonKhachVip_Locked",
+                Paper = paper,
+                RegistrationMarks = marks,
+                Stickers = new List<ProjectStickerEntry> { new() { Design = design, LockAspectRatio = true } },
+                Sheets = nested.Sheets,
+                ActiveSheetIndex = 0,
+                IsLocked = true,
+                LockedUtc = lockedUtc,
+                LockPasswordHashBase64 = hash,
+                LockPasswordSaltBase64 = salt,
+                LockPasswordIterations = iter
+            };
+
+            string savedPath = service.SaveProject(doc, new Dictionary<Guid, ArtworkRenderAsset> { [design.Id] = asset });
+
+            var header = Assert.Single(service.ListSavedProjects());
+            Assert.True(header.Summary.IsLocked);
+            Assert.True(header.Summary.HasPasswordProtection);
+
+            var lockInfo = service.ReadDocumentLockInfo(savedPath);
+            Assert.True(lockInfo.IsLocked);
+            Assert.True(SecuritySettingsRepository.VerifyPassword("ShopKey99", lockInfo.HashBase64, lockInfo.SaltBase64, lockInfo.Iterations));
+            Assert.False(SecuritySettingsRepository.VerifyPassword("Wrong123", lockInfo.HashBase64, lockInfo.SaltBase64, lockInfo.Iterations));
+
+            var loaded = service.LoadProjectRaw(savedPath);
+            Assert.True(loaded.Document.IsLocked);
+            Assert.Equal(lockedUtc, loaded.Document.LockedUtc);
+            Assert.Equal(hash, loaded.Document.LockPasswordHashBase64);
+
+            var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+            var gen = new ProfileCommandGenerator();
+            Assert.Equal(
+                gen.Generate(sheet.ToCutJob(), k8).RawBytes,
+                gen.Generate(Assert.Single(loaded.Document.Sheets).ToCutJob(), k8).RawBytes);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

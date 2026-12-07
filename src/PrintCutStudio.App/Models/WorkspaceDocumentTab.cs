@@ -20,9 +20,17 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
     [ObservableProperty] private bool _isActive;
     [ObservableProperty] private bool _isDirty;
 
-    // Ready-to-wire seam for upcoming Per-Tab Layout Lock feature (ROADMAP_LAYOUT_LOCK.md)
+    // Per-Tab Production Layout Lock + optional embedded PBKDF2-SHA256 password hash
     [ObservableProperty] private bool _isLocked;
     public DateTime? LockedUtc { get; set; }
+    public string? LockPasswordHashBase64 { get; set; }
+    public string? LockPasswordSaltBase64 { get; set; }
+    public int LockPasswordIterations { get; set; }
+
+    public bool HasPasswordLock =>
+        IsLocked &&
+        !string.IsNullOrWhiteSpace(LockPasswordHashBase64) &&
+        !string.IsNullOrWhiteSpace(LockPasswordSaltBase64);
 
     // Project identity (links tab to saved .pcs archive to prevent duplicate opens)
     public string? ProjectId { get; set; }
@@ -94,7 +102,9 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
     {
         string paperDim = $"{PaperWidthMm:0.#}×{PaperHeightMm:0.#} mm";
         int totalPlaced = NestedSheets.Sum(s => s.Placements.Count);
-        string lockNote = IsLocked ? " · Đã khóa" : string.Empty;
+        string lockNote = IsLocked
+            ? (LockedUtc.HasValue ? $" · Đã khóa lúc {LockedUtc.Value.ToLocalTime():HH:mm}" : " · Đã khóa")
+            : string.Empty;
         string dirtyNote = IsDirty ? " · Chưa lưu (*)" : string.Empty;
 
         TooltipSummary = DesignPackages.Count == 0
@@ -114,6 +124,9 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
             IsDirty = DesignPackages.Count > 0,
             IsLocked = false,
             LockedUtc = null,
+            LockPasswordHashBase64 = null,
+            LockPasswordSaltBase64 = null,
+            LockPasswordIterations = 0,
             ProjectId = null,
             ProjectName = null,
             ProjectFilePath = null,

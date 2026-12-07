@@ -15,8 +15,12 @@ public sealed class SavedProjectItem
     public int TotalPlacedCount { get; init; }
     public int SheetCount { get; init; }
     public string NestModeLabel { get; init; } = string.Empty;
+    public bool IsLocked { get; init; }
+    public bool HasPasswordProtection { get; init; }
     public BitmapSource? Thumbnail { get; init; }
 
     public string DetailLine => $"{PaperSummary} · {TotalPlacedCount} tem ({SheetCount} tờ)";
-    public string TimestampLine => $"{SavedLocalTime:dd/MM HH:mm} · {NestModeLabel}";
+    public string TimestampLine => IsLocked
+        ? $"{SavedLocalTime:dd/MM HH:mm} · {NestModeLabel} · Đã khóa"
+        : $"{SavedLocalTime:dd/MM HH:mm} · {NestModeLabel}";
 }

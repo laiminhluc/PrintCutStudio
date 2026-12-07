@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace PrintCutStudio.Core.Models;
 
 public enum CutOrderMode
@@ -34,6 +36,13 @@ public sealed class CutOrderOptions
     public int CutPasses { get; set; } = 1;
     public bool SkipPreviewDialogOnCut { get; set; } = false;
 
+    /// <summary>
+    /// Transient per-cut clockwise feed rotation (0, 90, 180, 270 degrees) applied ONLY at PLT generation time
+    /// without mutating Canvas, Print PDF, or .pcs projects. Intentionally JsonIgnore so it always resets to 0° for the next job.
+    /// </summary>
+    [JsonIgnore]
+    public int FeedRotationCwDegrees { get; set; } = 0;
+
     public CutOrderOptions Clone() => new()
     {
         Mode = Mode,
@@ -42,7 +51,8 @@ public sealed class CutOrderOptions
         CutInnerHolesFirst = CutInnerHolesFirst,
         OptimizeClosedStartPoint = OptimizeClosedStartPoint,
         CutPasses = CutPasses,
-        SkipPreviewDialogOnCut = SkipPreviewDialogOnCut
+        SkipPreviewDialogOnCut = SkipPreviewDialogOnCut,
+        FeedRotationCwDegrees = FeedRotationCwDegrees
     };
 }
 

@@ -183,7 +183,12 @@ public sealed class ProjectArchiveService
             Stickers = cleanStickers,
             Sheets = document.Sheets,
             ActiveSheetIndex = document.ActiveSheetIndex,
-            NestingSummaryText = document.NestingSummaryText
+            NestingSummaryText = document.NestingSummaryText,
+            IsLocked = document.IsLocked,
+            LockedUtc = document.LockedUtc,
+            LockPasswordHashBase64 = document.LockPasswordHashBase64,
+            LockPasswordSaltBase64 = document.LockPasswordSaltBase64,
+            LockPasswordIterations = document.LockPasswordIterations
         };
 
         var summary = new ProjectSummary
@@ -200,7 +205,11 @@ public sealed class ProjectArchiveService
                 NestingMode.GridSharedCut => "Kẻ ô cắt thẳng",
                 NestingMode.TrueShapeSaving => "Tiết kiệm giấy",
                 _ => "Khung chữ nhật"
-            }
+            },
+            IsLocked = cleanDoc.IsLocked,
+            HasPasswordProtection = cleanDoc.IsLocked &&
+                !string.IsNullOrWhiteSpace(cleanDoc.LockPasswordHashBase64) &&
+                !string.IsNullOrWhiteSpace(cleanDoc.LockPasswordSaltBase64)
         };
 
         byte[]? thumbBytes = EncodeRepresentativeThumbnail(representativeBitmap, maxEdge: 128);
@@ -320,6 +329,30 @@ public sealed class ProjectArchiveService
         }
 
         return new LoadedProjectArchive(document, assets);
+    }
+
+    public (bool IsLocked, string? HashBase64, string? SaltBase64, int Iterations) ReadDocumentLockInfo(string pcsFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(pcsFilePath) || !File.Exists(pcsFilePath))
+            return (false, null, null, 0);
+
+        try
+        {
+            using var zip = ZipFile.OpenRead(pcsFilePath);
+            var docEntry = zip.GetEntry("project.json");
+            if (docEntry == null)
+                return (false, null, null, 0);
+
+            using var s = docEntry.Open();
+            var doc = JsonSerializer.Deserialize<ProjectDocument>(s, JsonOptions);
+            return doc == null
+                ? (false, null, null, 0)
+                : (doc.IsLocked, doc.LockPasswordHashBase64, doc.LockPasswordSaltBase64, doc.LockPasswordIterations);
+        }
+        catch
+        {
+            return (false, null, null, 0);
+        }
     }
 
     public bool DeleteProject(string pcsFilePath)

@@ -502,6 +502,7 @@ public static partial class PltProfileAnalyzer
             InvertY = false,
             OvercutMm = detectedOvercutMm,
             PortraitFeedMode = isSheetFedLandscapeCutter ? "Rotate90CW" : "None",
+            MaxCarriageWidthMm = isSheetFedLandscapeCutter ? 330.0 : 0.0,
             RegistrationMarks = new RegistrationMarksProfile
             {
                 Type = "Circle",
