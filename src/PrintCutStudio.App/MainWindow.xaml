@@ -842,6 +842,60 @@
                                                 Style="{StaticResource PrimaryButton}"/>
                                     </StackPanel>
                                 </Border>
+
+                                <!-- 2. Continuous S-Line Cutting (Orthogonal Toolpath Layer — Independent of Nesting!) -->
+                                <Border Style="{StaticResource CardBorder}">
+                                    <StackPanel>
+                                        <TextBlock Text="Đường cắt liên tục S-Line" Style="{StaticResource SectionHeader}"/>
+
+                                        <CheckBox Content="Cắt liên tục S-Line (tự nối đường cắt hình học cơ bản)"
+                                                  IsChecked="{Binding EnableSLineCut}"
+                                                  FontWeight="SemiBold"
+                                                  Margin="0,0,0,6"
+                                                  ToolTip="Tự động nối liền đường cắt cho Vuông, Chữ nhật, Tròn, Elip, Bo góc, Lục giác, Tam giác (kể cả xếp so le hoặc xếp cách ≤ 8 mm) mà không làm xê dịch vị trí tem."/>
+
+                                        <!-- Cắt lố rìa góc vuông (hiển thị khi bật S-Line) -->
+                                        <Border Background="{DynamicResource PanelBg}"
+                                                BorderBrush="{DynamicResource BorderBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="5"
+                                                Padding="8,6"
+                                                Margin="0,0,0,6"
+                                                Visibility="{Binding EnableSLineCut, Converter={StaticResource BoolToVis}}">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="8"/>
+                                                    <ColumnDefinition Width="88"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                    <TextBlock Text="Cắt lố rìa góc vuông (mm)" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0"/>
+                                                    <TextBlock Text="Lố ra ngoài biên cho tem Vuông / Chữ nhật (mặc định 1.5 mm)"
+                                                               Foreground="{DynamicResource TextMuted}"
+                                                               FontSize="10.5"
+                                                               TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <controls:NumericUpDownControl Grid.Column="2"
+                                                                               Value="{Binding SLineExtendMm}"
+                                                                               Minimum="0" Maximum="5"
+                                                                               Step="0.1" Decimals="1" Suffix="mm"
+                                                                               VerticalAlignment="Center"
+                                                                               ToolTip="Độ cắt lố ra ngoài mép biên cho hình vuông/chữ nhật góc vuông (mặc định 1.5 mm)."/>
+                                            </Grid>
+                                        </Border>
+
+                                        <Border Background="{DynamicResource PanelBg}"
+                                                BorderBrush="{DynamicResource BorderBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="5"
+                                                Padding="8,6">
+                                            <TextBlock Text="💡 Lưu ý: Nên xếp các tem với Khoảng cách = 0 mm (ở tab Xếp khổ) để cắt S-Line phù hợp và tối ưu nhất. Nếu tem xếp cách nhau (≤ 8 mm) hoặc xếp so le, phần mềm vẫn tự bắc cầu vòng qua phần decal thừa."
+                                                       Foreground="{DynamicResource TextSecondary}"
+                                                       FontSize="10.5"
+                                                       TextWrapping="Wrap"/>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
                             </StackPanel>
                         </ScrollViewer>
                     </TabItem>
@@ -901,56 +955,36 @@
                                                      IsChecked="{Binding UseGridSharedCutNesting}"
                                                      GroupName="NestMode"
                                                      ToolTip="Cắt từng đường thẳng băng qua cạnh chung theo hàng và cột (có nhấc dao cuối mỗi hàng/cột)."
-                                                     Margin="0,0,0,5"/>
-                                        <RadioButton Content="Xếp sát cạnh cắt liên tục S-Line (Hình học cơ bản)"
-                                                     IsChecked="{Binding UseSLineContinuousNesting}"
-                                                     GroupName="NestMode"
-                                                     ToolTip="Vuông/CN: nối toàn bộ thành 2 đường S-Line ngang &amp; dọc liên tục không nhấc dao (+1.5 mm lố rìa); Tròn/Elip/Bo góc: 2 sóng S-Line ngược pha mượt mỗi hàng."
                                                      Margin="0,0,0,8"/>
 
-                                        <!-- Cắt lố rìa góc vuông (Extend) — hiển thị khi bật Kẻ ô cắt thẳng hoặc Cắt liên tục S-Line -->
+                                        <!-- Cắt lố rìa góc vuông (Extend) — chỉ hiển thị khi bật Xếp kẻ ô cắt thẳng cũ -->
                                         <Border Background="{DynamicResource PanelBg}"
                                                 BorderBrush="{DynamicResource BorderBrush}"
                                                 BorderThickness="1"
                                                 CornerRadius="5"
                                                 Padding="8,6"
                                                 Margin="0,0,0,8"
-                                                Visibility="{Binding ShowGridCutExtendPanel, Converter={StaticResource BoolToVis}}">
-                                            <StackPanel>
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*"/>
-                                                        <ColumnDefinition Width="8"/>
-                                                        <ColumnDefinition Width="92"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                        <TextBlock Text="Cắt lố rìa góc vuông (mm)" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0"/>
-                                                        <TextBlock Text="Cắt lố ra ngoài biên cho hình góc vuông (mặc định 1.5 mm)"
-                                                                   Foreground="{DynamicResource TextMuted}"
-                                                                   FontSize="10.5"
-                                                                   TextWrapping="Wrap"/>
-                                                    </StackPanel>
-                                                    <controls:NumericUpDownControl Grid.Column="2"
-                                                                                   Value="{Binding GridCutExtendMm}"
-                                                                                   Minimum="0" Maximum="5"
-                                                                                   Step="0.1" Decimals="1" Suffix="mm"
-                                                                                   VerticalAlignment="Center"
-                                                                                   ToolTip="Độ cắt lố ra ngoài mép biên cho hình vuông/chữ nhật góc vuông (mặc định 1.5 mm). Tự chặn tại khớp chữ T và bon định vị."/>
-                                                </Grid>
-                                                <TextBlock Text="• Vuông/CN: nối thành 2 nét S-Line ngang &amp; dọc liên tục không nhấc dao. Tròn/Elip/Bo góc: 2 sóng lượn ngược pha mỗi hàng. Hình tự do giữ cắt thường."
-                                                           Visibility="{Binding IsSLineMode, Converter={StaticResource BoolToVis}}"
-                                                           Foreground="{DynamicResource TextMuted}"
-                                                           FontSize="10"
-                                                           TextWrapping="Wrap"
-                                                           Margin="0,5,0,0"/>
-                                                <TextBlock Text="⚠ Đặt khoảng cách tem = 0 mm để tem Tròn / Elip / Bo góc chạm cạnh và nối sóng S-Line liên tục."
-                                                           Visibility="{Binding ShowSLineSpacingHint, Converter={StaticResource BoolToVis}}"
-                                                           Foreground="#F59E0B"
-                                                           FontWeight="SemiBold"
-                                                           FontSize="10"
-                                                           TextWrapping="Wrap"
-                                                           Margin="0,4,0,0"/>
-                                            </StackPanel>
+                                                Visibility="{Binding IsGridSharedCutMode, Converter={StaticResource BoolToVis}}">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="8"/>
+                                                    <ColumnDefinition Width="92"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                    <TextBlock Text="Cắt lố rìa góc vuông (mm)" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0"/>
+                                                    <TextBlock Text="Cắt lố ra ngoài biên cho chế độ kẻ ô cắt thẳng (mặc định 1.5 mm)"
+                                                               Foreground="{DynamicResource TextMuted}"
+                                                               FontSize="10.5"
+                                                               TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <controls:NumericUpDownControl Grid.Column="2"
+                                                                               Value="{Binding GridCutExtendMm}"
+                                                                               Minimum="0" Maximum="5"
+                                                                               Step="0.1" Decimals="1" Suffix="mm"
+                                                                               VerticalAlignment="Center"
+                                                                               ToolTip="Độ cắt lố ra ngoài mép biên cho chế độ kẻ ô cắt thẳng (mặc định 1.5 mm)."/>
+                                            </Grid>
                                         </Border>
 
                                         <Border Background="{DynamicResource PanelBg}"

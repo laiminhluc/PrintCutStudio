@@ -144,41 +144,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _printMarginLeftMm = 5.0;
     [ObservableProperty] private double _printMarginRightMm = 5.0;
 
+    // Tab 1 (Đường bế) — Orthogonal Continuous S-Line Toolpath Settings
+    [ObservableProperty] private bool _enableSLineCut;
+    [ObservableProperty] private double _sLineExtendMm = 1.5;
+
     [ObservableProperty] private bool _useRectangularNesting = true;
     [ObservableProperty] private bool _useTrueShapeNesting;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsGridSharedCutMode))]
-    [NotifyPropertyChangedFor(nameof(ShowGridCutExtendPanel))]
     private bool _useGridSharedCutNesting;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSLineMode))]
-    [NotifyPropertyChangedFor(nameof(ShowGridCutExtendPanel))]
-    [NotifyPropertyChangedFor(nameof(ShowSLineSpacingHint))]
-    private bool _useSLineContinuousNesting;
 
     [ObservableProperty] private double _gridCutExtendMm = 1.5;
     [ObservableProperty] private bool _fillSingleSheetMode = true;
     [ObservableProperty] private bool _exactQuantityMode;
     [ObservableProperty] private bool _avoidRegistrationMarks = true;
     [ObservableProperty] private double _markAvoidanceClearanceMm = 2.5;
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowSLineSpacingHint))]
-    private double _nestingSpacingMm = 3.0;
+    [ObservableProperty] private double _nestingSpacingMm = 3.0;
     [ObservableProperty] private string _selectedRotationMode = "0° / 90° / 180° / 270°";
     [ObservableProperty] private string _nestingSummaryText = "Chưa xếp khổ.";
 
     public bool IsGridSharedCutMode => UseGridSharedCutNesting;
-    public bool IsSLineMode => UseSLineContinuousNesting;
-    public bool ShowGridCutExtendPanel => UseGridSharedCutNesting || UseSLineContinuousNesting;
-    public bool ShowSLineSpacingHint => UseSLineContinuousNesting && NestingSpacingMm > 0.15;
 
     private NestingMode ResolveCurrentNestingMode()
-        => UseSLineContinuousNesting
-            ? NestingMode.SLineContinuous
-            : (UseGridSharedCutNesting
-                ? NestingMode.GridSharedCut
-                : (UseTrueShapeNesting ? NestingMode.TrueShapeSaving : NestingMode.RectangularMaxRects));
+        => UseGridSharedCutNesting
+            ? NestingMode.GridSharedCut
+            : (UseTrueShapeNesting ? NestingMode.TrueShapeSaving : NestingMode.RectangularMaxRects);
 
     // Registration Marks per file: Circle vs Corner-L + 4 Independent Mark Offsets (default 10 mm)
     [ObservableProperty]
@@ -386,6 +376,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         tab.NestMode = ResolveCurrentNestingMode();
         tab.GridCutExtendMm = GridCutExtendMm;
+        tab.EnableSLineCut = EnableSLineCut;
+        tab.SLineExtendMm = SLineExtendMm;
         tab.FillSingleSheetMode = FillSingleSheetMode;
         tab.AvoidRegistrationMarks = AvoidRegistrationMarks;
         tab.MarkAvoidanceClearanceMm = MarkAvoidanceClearanceMm;
@@ -424,11 +416,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
             PrintMarginLeftMm = tab.PrintMarginLeftMm;
             PrintMarginRightMm = tab.PrintMarginRightMm;
 
-            UseSLineContinuousNesting = tab.NestMode == NestingMode.SLineContinuous;
             UseGridSharedCutNesting = tab.NestMode == NestingMode.GridSharedCut;
             UseTrueShapeNesting = tab.NestMode == NestingMode.TrueShapeSaving;
-            UseRectangularNesting = tab.NestMode == NestingMode.RectangularMaxRects;
+            UseRectangularNesting = tab.NestMode is NestingMode.RectangularMaxRects or NestingMode.SLineContinuous;
             GridCutExtendMm = tab.GridCutExtendMm;
+            EnableSLineCut = tab.EnableSLineCut || tab.NestMode == NestingMode.SLineContinuous;
+            SLineExtendMm = tab.SLineExtendMm;
             FillSingleSheetMode = tab.FillSingleSheetMode;
             ExactQuantityMode = !tab.FillSingleSheetMode;
             AvoidRegistrationMarks = tab.AvoidRegistrationMarks;
@@ -958,13 +951,74 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RefreshLayoutAfterPaperOrMarkChange(refitCanvas: false);
     }
 
+    partial void OnEnableSLineCutChanged(bool value)
+    {
+        if (_suppressAutoUpdate || IsLayoutLocked)
+            return;
+
+        // If user was in legacy straight-grid mode and turns on S-Line in Tab 1, switch layout mode cleanly to RectangularMaxRects
+        if (value && UseGridSharedCutNesting)
+        {
+            UseRectangularNesting = true;
+            return;
+        }
+
+        RefreshExistingSheetsSLineInPlace();
+    }
+
+    partial void OnSLineExtendMmChanged(double value)
+    {
+        double clean = Math.Round(Math.Clamp(value, 0.0, 5.0), 1, MidpointRounding.AwayFromZero);
+        if (Math.Abs(clean - value) > 1e-6)
+        {
+            SLineExtendMm = clean;
+            return;
+        }
+
+        if (!_suppressAutoUpdate && !IsLayoutLocked && EnableSLineCut)
+            RefreshExistingSheetsSLineInPlace();
+    }
+
+    private void RefreshExistingSheetsSLineInPlace()
+    {
+        if (_nestedSheets.Count == 0)
+            return;
+
+        var designLookup = _designPackages.ToDictionary(kv => kv.Key, kv => kv.Value.Design);
+        int totalSLinePaths = 0;
+
+        foreach (var sheet in _nestedSheets)
+        {
+            var res = AutoNestingEngine.RebuildSheetSLinePaths(
+                sheet,
+                designLookup,
+                EnableSLineCut,
+                SLineExtendMm,
+                NestingSpacingMm,
+                AvoidRegistrationMarks,
+                MarkAvoidanceClearanceMm);
+
+            if (res != null)
+                totalSLinePaths += res.Paths.Count;
+        }
+
+        if (ActiveSheet != null)
+            ActiveCutJob = ActiveSheet.ToCutJob();
+
+        ActiveTab.IsDirty = true;
+        ActiveTab.UpdateHeaderMetadata();
+        LastTrafficSummary = EnableSLineCut
+            ? $"Đã bật đường cắt liên tục S-Line ({totalSLinePaths} nét liền · giữ nguyên 100% vị trí tem)."
+            : "Đã tắt S-Line — trở về đường bế vòng kín từng tem.";
+        CanvasRefreshRequested?.Invoke(this, EventArgs.Empty);
+    }
+
     partial void OnUseRectangularNestingChanged(bool value)
     {
         if (!value)
             return;
         if (UseTrueShapeNesting) UseTrueShapeNesting = false;
         if (UseGridSharedCutNesting) UseGridSharedCutNesting = false;
-        if (UseSLineContinuousNesting) UseSLineContinuousNesting = false;
         if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
@@ -975,7 +1029,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         if (UseRectangularNesting) UseRectangularNesting = false;
         if (UseGridSharedCutNesting) UseGridSharedCutNesting = false;
-        if (UseSLineContinuousNesting) UseSLineContinuousNesting = false;
         if (!_suppressAutoUpdate && !IsLayoutLocked && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
@@ -986,33 +1039,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         if (UseRectangularNesting) UseRectangularNesting = false;
         if (UseTrueShapeNesting) UseTrueShapeNesting = false;
-        if (UseSLineContinuousNesting) UseSLineContinuousNesting = false;
         if (_suppressAutoUpdate || IsLayoutLocked)
             return;
 
-        // Auto-suggest Spacing = 0 mm for shared-edge straight cuts (user can still enter > 0 mm for bleed gutters)
-        if (Math.Abs(NestingSpacingMm) > 1e-6)
+        if (EnableSLineCut)
         {
             _suppressAutoUpdate = true;
-            NestingSpacingMm = 0.0;
+            EnableSLineCut = false;
             _suppressAutoUpdate = false;
         }
 
-        if (_designPackages.Count > 0)
-            RunAutoNestingCore(refitCanvas: false);
-    }
-
-    partial void OnUseSLineContinuousNestingChanged(bool value)
-    {
-        if (!value)
-            return;
-        if (UseRectangularNesting) UseRectangularNesting = false;
-        if (UseTrueShapeNesting) UseTrueShapeNesting = false;
-        if (UseGridSharedCutNesting) UseGridSharedCutNesting = false;
-        if (_suppressAutoUpdate || IsLayoutLocked)
-            return;
-
-        // S-Line continuous cutting requires 0.00 mm contour contact for curved waves & shared serpentine edges
+        // Auto-suggest Spacing = 0 mm for shared-edge straight cuts (user can still enter > 0 mm for bleed gutters)
         if (Math.Abs(NestingSpacingMm) > 1e-6)
         {
             _suppressAutoUpdate = true;
@@ -1032,7 +1069,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             GridCutExtendMm = clean;
             return;
         }
-        if (!_suppressAutoUpdate && !IsLayoutLocked && ShowGridCutExtendPanel && _designPackages.Count > 0)
+        if (!_suppressAutoUpdate && !IsLayoutLocked && UseGridSharedCutNesting && _designPackages.Count > 0)
             RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -1749,6 +1786,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             RotationMode = rotMode,
             SpacingMm = NestingSpacingMm,
             GridCutExtendMm = GridCutExtendMm,
+            EnableSLineCut = EnableSLineCut,
+            SLineExtendMm = SLineExtendMm,
             FillSingleSheet = FillSingleSheetMode,
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = MarkAvoidanceClearanceMm,
@@ -1837,12 +1876,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 UseCornerLMarks = doc.RegistrationMarks.Type == RegistrationMarkType.CornerL;
                 UseCircleMarks = !UseCornerLMarks;
 
-                // 2. Restore exact Nesting settings
-                UseSLineContinuousNesting = doc.NestMode == NestingMode.SLineContinuous;
+                // 2. Restore exact Nesting & S-Line settings (seamlessly upgrading legacy SLineContinuous .pcs files)
+                bool legacySLine = doc.NestMode == NestingMode.SLineContinuous;
                 UseGridSharedCutNesting = doc.NestMode == NestingMode.GridSharedCut;
                 UseTrueShapeNesting = doc.NestMode == NestingMode.TrueShapeSaving;
-                UseRectangularNesting = doc.NestMode == NestingMode.RectangularMaxRects;
+                UseRectangularNesting = doc.NestMode == NestingMode.RectangularMaxRects || legacySLine;
                 GridCutExtendMm = doc.GridCutExtendMm;
+                EnableSLineCut = doc.EnableSLineCut || legacySLine;
+                SLineExtendMm = legacySLine && !doc.EnableSLineCut ? doc.GridCutExtendMm : doc.SLineExtendMm;
                 FillSingleSheetMode = doc.FillSingleSheet;
                 ExactQuantityMode = !doc.FillSingleSheet;
                 NestingSpacingMm = doc.SpacingMm;
@@ -2134,6 +2175,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             RotationMode = rotationMode,
             SpacingMm = Math.Max(0.0, NestingSpacingMm),
             GridCutExtendMm = Math.Max(0.0, GridCutExtendMm),
+            EnableSLineCut = EnableSLineCut,
+            SLineExtendMm = Math.Max(0.0, SLineExtendMm),
             FillSingleSheet = FillSingleSheetMode,
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = Math.Max(0.0, MarkAvoidanceClearanceMm),
@@ -2542,6 +2585,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var cutOrderOptions = _cutOrderSettingsRepository.Load();
         cutOrderOptions.FeedRotationCwDegrees = 0; // Always reset transient per-cut feed rotation to 0° for safety
 
+        var designLookup = _designPackages.ToDictionary(kv => kv.Key, kv => kv.Value.Design);
+
         var previewVm = new CutOrderPreviewViewModel(
             job,
             _profileRepository,
@@ -2553,7 +2598,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 try { _cutOrderSettingsRepository.Save(savedOpts); }
                 catch { /* Non-fatal if settings directory is temporarily read-only */ }
             },
-            onBeforeFirstDispatch: () => TryAutoSaveProjectToLibrary("Gửi cắt"));
+            onBeforeFirstDispatch: () => TryAutoSaveProjectToLibrary("Gửi cắt"),
+            designLookup: designLookup,
+            sLineExtendMm: SLineExtendMm,
+            spacingHintMm: NestingSpacingMm,
+            avoidRegistrationMarks: AvoidRegistrationMarks,
+            markAvoidanceClearanceMm: MarkAvoidanceClearanceMm);
 
         var previewWindow = new CutOrderPreviewWindow(previewVm)
         {

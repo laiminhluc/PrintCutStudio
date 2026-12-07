@@ -60,6 +60,8 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
 
     public NestingMode NestMode { get; set; } = NestingMode.RectangularMaxRects;
     public double GridCutExtendMm { get; set; } = 1.5;
+    public bool EnableSLineCut { get; set; }
+    public double SLineExtendMm { get; set; } = 1.5;
     public bool FillSingleSheetMode { get; set; } = true;
     public bool AvoidRegistrationMarks { get; set; } = true;
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;
@@ -143,6 +145,8 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
             PrintMarginRightMm = PrintMarginRightMm,
             NestMode = NestMode,
             GridCutExtendMm = GridCutExtendMm,
+            EnableSLineCut = EnableSLineCut,
+            SLineExtendMm = SLineExtendMm,
             FillSingleSheetMode = FillSingleSheetMode,
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = MarkAvoidanceClearanceMm,

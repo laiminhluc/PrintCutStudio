@@ -58,7 +58,6 @@ public static class AutoNestingEngine
         public required double BoxHeightMm { get; init; }
         public required double PolygonAreaMm2 { get; init; }
         public required List<List<PointMm>> NormalizedPolygonsMm { get; init; }
-        public bool IsTightCutBounds { get; init; }
         public int MaskGridW { get; set; }
         public int MaskGridH { get; set; }
         public ulong[][]? BitMaskRows { get; set; }
@@ -183,10 +182,19 @@ public static class AutoNestingEngine
         // x [PrintMarginBottom..Height-PrintMarginTop] (strictly independent of registration mark margins).
         CenterAllSheetsInPrintArea(result, variantCache, printW, printH, printToCutOffsetX, printToCutOffsetY, markKeepOutShapes);
 
-        foreach (var sheet in result.Sheets)
-            sheet.GeneratedMode = options.Mode;
+        bool wantSLine = options.Mode != NestingMode.GridSharedCut &&
+                         (options.EnableSLineCut || options.Mode == NestingMode.SLineContinuous);
+        var recordedMode = options.Mode == NestingMode.SLineContinuous
+            ? NestingMode.RectangularMaxRects
+            : options.Mode;
 
-        // Mode 3 (RESTORED 100% INTACT): Shared-Edge Straight Grid Cut (independent straight cuts with pen-up per row/col)
+        foreach (var sheet in result.Sheets)
+        {
+            sheet.GeneratedMode = recordedMode;
+            sheet.IsSLineEnabled = false;
+        }
+
+        // Legacy Straight Grid-Cut Mode (RESTORED 100% INTACT: independent straight cuts with pen-up per row/col)
         if (options.Mode == NestingMode.GridSharedCut)
         {
             double extendMm = Math.Max(0.0, options.GridCutExtendMm);
@@ -213,52 +221,39 @@ public static class AutoNestingEngine
                 : $"[Kẻ ô cắt thẳng] Đã xếp {result.TotalPlacedCount} tem trên {result.Sheets.Count} tờ · {totalLines} đường cắt thẳng (phủ giấy {result.AverageUtilizationPercent:0.#}%{extSuffix}{markSuffix}).";
             result = result with { Summary = summary };
         }
-        // Mode 4 (NEW): True Continuous S-Line Cutting (2 unbroken serpentine paths for sharp rect grids; 2 out-of-phase waves per row for circles/ellipses/rounded-rects)
-        else if (options.Mode == NestingMode.SLineContinuous)
+        // Orthogonal S-Line Continuous Toolpath Post-Pass (works with ANY nesting mode — RectangularMaxRects or TrueShapeSaving honeycomb — with 0.00 mm shift!)
+        else if (wantSLine)
         {
-            double extendMm = Math.Max(0.0, options.GridCutExtendMm);
+            double extendMm = Math.Max(0.0, options.Mode == NestingMode.SLineContinuous ? options.GridCutExtendMm : options.SLineExtendMm);
             var designLookup = designs.ToDictionary(d => d.Id, d => d);
             int totalPaths = 0;
             int totalSharp = 0;
-            int totalCurved = 0;
-            int totalCurvedWaves = 0;
-            int totalFallback = 0;
+            int totalCurvedLoops = 0;
 
             foreach (var sheet in result.Sheets)
             {
-                var sline = SLineCutPathBuilder.Build(
+                var sline = BuildSLineForSheetCore(
                     sheet,
                     designLookup,
                     spacing,
                     extendMm,
-                    (sharpSubset, allPlacements) => BuildSharpSerpentineSLinePathsForSubset(
-                        sheet.Paper,
-                        sharpSubset,
-                        allPlacements,
-                        spacing,
-                        extendMm,
-                        markKeepOutShapes,
-                        printToCutOffsetX,
-                        printToCutOffsetY));
+                    markKeepOutShapes,
+                    printToCutOffsetX,
+                    printToCutOffsetY);
 
                 sheet.SharedCutPathsMm = sline.Paths;
-                sheet.ClipArtworkToCutBounds = SheetNeedsCutBoundsArtworkClip(sheet);
+                sheet.IsSLineEnabled = true;
                 totalPaths += sline.Paths.Count;
                 totalSharp += sline.SharpRectCount;
-                totalCurved += sline.CurvedSLineCount;
-                totalCurvedWaves += sline.CurvedWaveCount;
-                totalFallback += sline.FallbackClosedCount;
+                totalCurvedLoops += sline.CurvedLoopCount;
             }
 
-            string markSuffix = markKeepOutShapes.Count > 0 ? " · tự né 4 bon" : "";
-            string extSuffix = totalSharp > 0 && extendMm > 0.005 ? $" · lố rìa +{extendMm:0.#} mm" : "";
-            string fallbackSuffix = totalFallback > 0 ? $" · {totalFallback} tem cắt thường" : "";
-            string waveNote = totalCurved > 0 ? $" ({totalCurvedWaves} sóng)" : "";
-
-            string summary = result.UnplacedCount > 0
-                ? $"[S-Line liên tục] Đã xếp {result.TotalPlacedCount}/{result.TotalRequestedCount} tem trên {result.Sheets.Count} tờ · {totalPaths} nét S-Line{waveNote} ({result.UnplacedCount} tem không vừa khổ{extSuffix}{fallbackSuffix})."
-                : $"[S-Line liên tục] Đã xếp {result.TotalPlacedCount} tem trên {result.Sheets.Count} tờ · {totalPaths} nét S-Line{waveNote} (phủ giấy {result.AverageUtilizationPercent:0.#}%{extSuffix}{fallbackSuffix}{markSuffix}).";
-            result = result with { Summary = summary };
+            string extNote = totalSharp > 0 && extendMm > 0.005 ? $", lố góc +{extendMm:0.#} mm" : "";
+            string loopNote = totalCurvedLoops > 0 ? $", {totalCurvedLoops} vòng ∞" : "";
+            result = result with
+            {
+                Summary = $"{result.Summary.TrimEnd('.')} · S-Line: {totalPaths} nét liền{loopNote}{extNote}."
+            };
         }
 
         return result;
@@ -433,16 +428,11 @@ public static class AutoNestingEngine
         double artOriginY = boxPlaceY - variant.BoxMinY;
         var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(artW, artH, variant.RotationDegrees);
 
-        // Intersect rotated artwork rect [artOriginX..artOriginX+rotW] with mark outer bounds (and clipped cut box when tight-packed)
-        double clipX0 = variant.IsTightCutBounds ? Math.Max(artOriginX, boxPlaceX) : artOriginX;
-        double clipY0 = variant.IsTightCutBounds ? Math.Max(artOriginY, boxPlaceY) : artOriginY;
-        double clipX1 = variant.IsTightCutBounds ? Math.Min(artOriginX + rotW, boxPlaceX + variant.BoxWidthMm) : artOriginX + rotW;
-        double clipY1 = variant.IsTightCutBounds ? Math.Min(artOriginY + rotH, boxPlaceY + variant.BoxHeightMm) : artOriginY + rotH;
-
-        double ox0 = Math.Max(clipX0, mark.Bounds.X);
-        double oy0 = Math.Max(clipY0, mark.Bounds.Y);
-        double ox1 = Math.Min(clipX1, mark.Bounds.X + mark.Bounds.W);
-        double oy1 = Math.Min(clipY1, mark.Bounds.Y + mark.Bounds.H);
+        // Intersect rotated artwork rect [artOriginX..artOriginX+rotW] with mark outer bounds
+        double ox0 = Math.Max(artOriginX, mark.Bounds.X);
+        double oy0 = Math.Max(artOriginY, mark.Bounds.Y);
+        double ox1 = Math.Min(artOriginX + rotW, mark.Bounds.X + mark.Bounds.W);
+        double oy1 = Math.Min(artOriginY + rotH, mark.Bounds.Y + mark.Bounds.H);
         if (ox1 <= ox0 + 1e-6 || oy1 <= oy0 + 1e-6)
             return false;
 
@@ -2372,16 +2362,10 @@ public static class AutoNestingEngine
             ? design.CutContoursMm
             : AutoContourEngine.CreateFallbackRectangle(design.WidthMm, design.HeightMm, design.ContourOffsetMm, design.Name);
 
-        bool useTightCutBounds = mode == NestingMode.SLineContinuous &&
-                                 SLineCutPathBuilder.IsEligibleBasicShape(design, sourcePaths);
-
         foreach (double deg in rotations)
         {
             var (rotArtW, rotArtH) = NestedPlacement.GetRotatedBoxSize(design.WidthMm, design.HeightMm, deg);
-            double minX = useTightCutBounds ? double.MaxValue : 0;
-            double minY = useTightCutBounds ? double.MaxValue : 0;
-            double maxX = useTightCutBounds ? double.MinValue : rotArtW;
-            double maxY = useTightCutBounds ? double.MinValue : rotArtH;
+            double minX = 0, minY = 0, maxX = rotArtW, maxY = rotArtH;
 
             var rotatedPolys = new List<List<PointMm>>(sourcePaths.Count);
             foreach (var poly in sourcePaths)
@@ -2397,11 +2381,6 @@ public static class AutoNestingEngine
                     pts.Add(rp);
                 }
                 rotatedPolys.Add(pts);
-            }
-
-            if (minX > maxX || minY > maxY)
-            {
-                minX = 0; minY = 0; maxX = rotArtW; maxY = rotArtH;
             }
 
             double boxW = Math.Max(0.5, maxX - minX);
@@ -2427,8 +2406,7 @@ public static class AutoNestingEngine
                 BoxWidthMm = boxW,
                 BoxHeightMm = boxH,
                 PolygonAreaMm2 = areaSum,
-                NormalizedPolygonsMm = normPolys,
-                IsTightCutBounds = useTightCutBounds
+                NormalizedPolygonsMm = normPolys
             };
 
             if (mode == NestingMode.TrueShapeSaving)
@@ -2716,27 +2694,144 @@ public static class AutoNestingEngine
         return result;
     }
 
+    /// <summary>
+    /// Recomputes (or clears) continuous S-Line toolpaths directly on an ALREADY-NESTED sheet in &lt; 5 ms
+    /// WITHOUT shifting any sticker's (ArtworkXMm, ArtworkYMm) or CutPathsMm by 0.00 mm!
+    /// Safe to toggle before OR after printing PDF.
+    /// </summary>
+    public static SLineBuildResult? RebuildSheetSLinePaths(
+        NestedSheet sheet,
+        IReadOnlyDictionary<Guid, StickerDesign> designLookup,
+        bool enableSLine,
+        double sharpExtendMm = 1.5,
+        double spacingHintMm = 3.0,
+        bool avoidRegistrationMarks = true,
+        double markAvoidanceClearanceMm = 2.5)
+    {
+        ArgumentNullException.ThrowIfNull(sheet);
+        ArgumentNullException.ThrowIfNull(designLookup);
+
+        // Do not overwrite legacy GridSharedCut sheets unless user explicitly switched out of GridSharedCut
+        if (sheet.GeneratedMode == NestingMode.GridSharedCut)
+            return null;
+
+        if (!enableSLine)
+        {
+            sheet.SharedCutPathsMm = null;
+            sheet.IsSLineEnabled = false;
+            return null;
+        }
+
+        var sline = ComputeSLineForExistingSheet(
+            sheet, designLookup, sharpExtendMm, spacingHintMm, avoidRegistrationMarks, markAvoidanceClearanceMm);
+        sheet.SharedCutPathsMm = sline.Paths;
+        sheet.IsSLineEnabled = true;
+        return sline;
+    }
+
+    /// <summary>
+    /// Builds a transient S-Line <see cref="CutJob"/> on the fly inside the Cut Dispatch Window without mutating
+    /// <paramref name="sheet"/> (so even password-locked / already-printed separate-contour sheets can switch S-Line ON at cut time!).
+    /// </summary>
+    public static CutJob BuildTransientSLineCutJob(
+        NestedSheet sheet,
+        IReadOnlyDictionary<Guid, StickerDesign>? designLookup,
+        double sharpExtendMm = 1.5,
+        double spacingHintMm = 3.0,
+        bool avoidRegistrationMarks = true,
+        double markAvoidanceClearanceMm = 2.5,
+        string? jobName = null)
+    {
+        ArgumentNullException.ThrowIfNull(sheet);
+        var lookup = designLookup ?? new Dictionary<Guid, StickerDesign>();
+
+        var sline = ComputeSLineForExistingSheet(
+            sheet, lookup, sharpExtendMm, spacingHintMm, avoidRegistrationMarks, markAvoidanceClearanceMm);
+
+        return new CutJob
+        {
+            Name = jobName ?? $"Sheet_{sheet.SheetIndex}",
+            Paper = sheet.Paper.Clone(),
+            RegistrationMarks = sheet.RegistrationMarks.Clone(),
+            CutPaths = sline.Paths
+        };
+    }
+
+    private static SLineBuildResult ComputeSLineForExistingSheet(
+        NestedSheet sheet,
+        IReadOnlyDictionary<Guid, StickerDesign> designLookup,
+        double sharpExtendMm,
+        double spacingHintMm,
+        bool avoidRegistrationMarks,
+        double markAvoidanceClearanceMm)
+    {
+        var paper = sheet.Paper;
+        var marks = sheet.RegistrationMarks;
+        double printW = paper.PrintableWidthMm;
+        double printH = paper.PrintableHeightMm;
+        double printToCutOffsetX = paper.PrintMarginLeftMm - paper.MarginLeftMm;
+        double printToCutOffsetY = paper.PrintMarginBottomMm - paper.MarginBottomMm;
+
+        var markZones = avoidRegistrationMarks && marks.IsVisible && printW > 1 && printH > 1
+            ? BuildMarkKeepOutShapes(paper, marks, markAvoidanceClearanceMm, printW, printH)
+            : new List<MarkKeepOutShape>(0);
+
+        return BuildSLineForSheetCore(
+            sheet,
+            designLookup,
+            Math.Max(0.0, spacingHintMm),
+            Math.Max(0.0, sharpExtendMm),
+            markZones,
+            printToCutOffsetX,
+            printToCutOffsetY);
+    }
+
+    private static SLineBuildResult BuildSLineForSheetCore(
+        NestedSheet sheet,
+        IReadOnlyDictionary<Guid, StickerDesign> designLookup,
+        double spacingMm,
+        double extendMm,
+        List<MarkKeepOutShape> markZones,
+        double printToCutOffsetX,
+        double printToCutOffsetY)
+    {
+        double sharpBridgeGap = Math.Max(spacingMm, SLineCutPathBuilder.DefaultMaxBridgeGapMm);
+
+        bool IsWastePointOutsideMarks(PointMm cutAreaPt)
+        {
+            if (markZones.Count == 0)
+                return true;
+            double px = cutAreaPt.X - printToCutOffsetX;
+            double py = cutAreaPt.Y - printToCutOffsetY;
+            for (int i = 0; i < markZones.Count; i++)
+            {
+                if (markZones[i].ContainsPoint(px, py))
+                    return false;
+            }
+            return true;
+        }
+
+        return SLineCutPathBuilder.Build(
+            sheet,
+            designLookup,
+            extendMm,
+            (sharpSubset, allPlacements) => BuildSharpSerpentineSLinePathsForSubset(
+                sheet.Paper,
+                sharpSubset,
+                allPlacements,
+                sharpBridgeGap,
+                extendMm,
+                markZones,
+                printToCutOffsetX,
+                printToCutOffsetY),
+            IsWastePointOutsideMarks,
+            SLineCutPathBuilder.DefaultMaxBridgeGapMm);
+    }
+
     private static CutBoundsMm GetPlacementCutBoundsMm(NestedPlacement pl)
     {
         var (minX, minY, maxX, maxY) = pl.GetCutBoundsMm();
         return new CutBoundsMm(minX, minY, maxX, maxY);
-    }
-
-    private static bool SheetNeedsCutBoundsArtworkClip(NestedSheet sheet)
-    {
-        foreach (var pl in sheet.Placements)
-        {
-            var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
-            var (cMinX, cMinY, cMaxX, cMaxY) = pl.GetCutBoundsMm();
-            if (pl.ArtworkXMm < cMinX - 0.05 ||
-                pl.ArtworkYMm < cMinY - 0.05 ||
-                pl.ArtworkXMm + rotW > cMaxX + 0.05 ||
-                pl.ArtworkYMm + rotH > cMaxY + 0.05)
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     /// <summary>

@@ -139,21 +139,22 @@
                               IsChecked="{Binding OptimizeClosedStartPoint}"/>
                 </StackPanel>
 
-                <!-- Conditional S-Line / GridSharedCut Status & Per-Cut Fallback Override -->
+                <!-- 2-Way Live S-Line Toggle (Can turn S-Line ON even after printing separate contours, or OFF back to closed loops!) -->
                 <Border Background="{DynamicResource PanelBg}"
                         BorderBrush="{DynamicResource AccentBrush}"
                         BorderThickness="1"
                         CornerRadius="4"
                         Padding="10,4"
                         Margin="0,6,0,0"
-                        Visibility="{Binding HasSLinePaths, Converter={StaticResource BoolToVis}}">
+                        Visibility="{Binding CanToggleSLineOrShared, Converter={StaticResource BoolToVis}}">
                     <DockPanel>
                         <CheckBox DockPanel.Dock="Right"
-                                  Content="{Binding SLineOverrideCheckboxLabel}"
-                                  IsChecked="{Binding DisableSLineForThisCut}"
+                                  Content="{Binding SLineToggleCheckboxLabel}"
+                                  IsChecked="{Binding UseSLineOrSharedForThisCut}"
+                                  FontWeight="SemiBold"
                                   FontSize="11.5"
                                   VerticalAlignment="Center"
-                                  ToolTip="Chỉ áp dụng cho lần gửi lệnh cắt này, không thay đổi bố cục trên Canvas hay file .pcs"/>
+                                  ToolTip="Bật hoặc tắt đường cắt liên tục S-Line ngay cho lần cắt này (kể cả khi tờ in đã xuất bế rời hoặc đã khóa bài) — bảo toàn 100% tọa độ in 0.00 mm."/>
                         <TextBlock Text="{Binding SLineStatusBadgeText}"
                                    Foreground="{DynamicResource AccentBrush}"
                                    FontWeight="SemiBold"

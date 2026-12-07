@@ -116,9 +116,20 @@ public sealed class NestingOptions
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;
     /// <summary>
     /// Over-extension (mm) added to outer endpoints of straight shared-edge grid cut lines
-    /// for sharp rectangular shapes in <see cref="NestingMode.GridSharedCut"/> (S-Line) mode to guarantee clean corner release.
+    /// in legacy <see cref="NestingMode.GridSharedCut"/> mode.
     /// </summary>
     public double GridCutExtendMm { get; set; } = 1.5;
+
+    /// <summary>
+    /// Orthogonal cut-toolpath post-processor flag (configured in Tab 1 "Đường bế" or toggled live at cut time).
+    /// Generates continuous S-Line toolpaths on top of existing placements without shifting any sticker coordinates.
+    /// </summary>
+    public bool EnableSLineCut { get; set; } = false;
+
+    /// <summary>
+    /// Outer corner over-extension (mm, default 1.5 mm) applied to sharp square/rectangular S-Line serpentines.
+    /// </summary>
+    public double SLineExtendMm { get; set; } = 1.5;
     public PaperSheet Paper { get; set; } = PaperSheet.CreateDefaultA4();
     public RegistrationMarkSpec RegistrationMarks { get; set; } = new();
 }
@@ -340,13 +351,17 @@ public sealed class NestedSheet
     public List<CutPolyline>? SharedCutPathsMm { get; set; }
 
     /// <summary>
-    /// Records which nesting mode produced this sheet so UI badges and per-cut override toggles distinguish GridSharedCut vs SLineContinuous.
+    /// Records which nesting mode produced this sheet so UI badges and per-cut override toggles distinguish GridSharedCut vs SLine.
     /// </summary>
     public NestingMode GeneratedMode { get; set; } = NestingMode.RectangularMaxRects;
 
     /// <summary>
-    /// True in <see cref="NestingMode.SLineContinuous"/> when at least one placement is packed tighter than its full raster/vector artwork box,
-    /// instructing Canvas and PDF exporters to clip each placement's artwork to its tight cut-contour bounding box.
+    /// True when <see cref="SharedCutPathsMm"/> currently holds active continuous S-Line toolpaths.
+    /// </summary>
+    public bool IsSLineEnabled { get; set; }
+
+    /// <summary>
+    /// True when at least one placement is packed tighter than its full raster/vector artwork box.
     /// </summary>
     public bool ClipArtworkToCutBounds { get; set; }
 
@@ -387,6 +402,7 @@ public sealed class NestedSheet
         UtilizationPercent = UtilizationPercent,
         SharedCutPathsMm = SharedCutPathsMm?.Select(p => p.Clone()).ToList(),
         GeneratedMode = GeneratedMode,
+        IsSLineEnabled = IsSLineEnabled,
         ClipArtworkToCutBounds = ClipArtworkToCutBounds
     };
 }

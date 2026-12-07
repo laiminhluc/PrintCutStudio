@@ -179,6 +179,8 @@ public sealed class ProjectArchiveService
             RotationMode = document.RotationMode,
             SpacingMm = document.SpacingMm,
             GridCutExtendMm = document.GridCutExtendMm,
+            EnableSLineCut = document.EnableSLineCut,
+            SLineExtendMm = document.SLineExtendMm,
             FillSingleSheet = document.FillSingleSheet,
             AvoidRegistrationMarks = document.AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = document.MarkAvoidanceClearanceMm,
@@ -193,6 +195,15 @@ public sealed class ProjectArchiveService
             LockPasswordIterations = document.LockPasswordIterations
         };
 
+        string baseNestLabel = cleanDoc.NestMode switch
+        {
+            NestingMode.GridSharedCut => "Kẻ ô cắt thẳng",
+            NestingMode.TrueShapeSaving => "Tiết kiệm giấy",
+            _ => "Khung chữ nhật"
+        };
+        bool hasSLine = (cleanDoc.EnableSLineCut || cleanDoc.NestMode == NestingMode.SLineContinuous) &&
+                        cleanDoc.NestMode != NestingMode.GridSharedCut;
+
         var summary = new ProjectSummary
         {
             ProjectId = cleanDoc.ProjectId,
@@ -202,13 +213,7 @@ public sealed class ProjectArchiveService
             DesignCount = cleanDoc.Stickers.Count,
             TotalPlacedCount = cleanDoc.Sheets.Sum(s => s.Placements.Count),
             SheetCount = cleanDoc.Sheets.Count,
-            NestModeLabel = cleanDoc.NestMode switch
-            {
-                NestingMode.SLineContinuous => "S-Line liên tục",
-                NestingMode.GridSharedCut => "Kẻ ô cắt thẳng",
-                NestingMode.TrueShapeSaving => "Tiết kiệm giấy",
-                _ => "Khung chữ nhật"
-            },
+            NestModeLabel = hasSLine ? $"{baseNestLabel} · S-Line" : baseNestLabel,
             IsLocked = cleanDoc.IsLocked,
             HasPasswordProtection = cleanDoc.IsLocked &&
                 !string.IsNullOrWhiteSpace(cleanDoc.LockPasswordHashBase64) &&

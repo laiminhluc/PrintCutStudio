@@ -24,6 +24,8 @@ public sealed class ProjectDocument
     public NestingRotationMode RotationMode { get; set; } = NestingRotationMode.FourWay0_90_180_270;
     public double SpacingMm { get; set; } = 3.0;
     public double GridCutExtendMm { get; set; } = 1.5;
+    public bool EnableSLineCut { get; set; }
+    public double SLineExtendMm { get; set; } = 1.5;
     public bool FillSingleSheet { get; set; } = true;
     public bool AvoidRegistrationMarks { get; set; } = true;
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;

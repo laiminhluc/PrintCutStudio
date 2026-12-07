@@ -3429,9 +3429,8 @@ public sealed class Phase2PrintCutEngineTests
     // ==================== S-LINE CONTINUOUS CUTTING TESTS ====================
 
     [Fact]
-    public void SLineContinuousCut_TouchingCircles_GeneratesSmoothC1AlternatingWavesAndSupportsClosedFallback()
+    public void SLine_TouchingCircles_GeneratesSingleClosedInfinityLoopPerRowAndSupportsClosedFallback()
     {
-        // Build an exact 50 mm circle sticker contour (72-point smooth closed ring)
         var circlePts = new List<PointMm>(72);
         for (int i = 0; i < 72; i++)
         {
@@ -3444,10 +3443,9 @@ public sealed class Phase2PrintCutEngineTests
             Name = "Circle50",
             WidthMm = 50.0,
             HeightMm = 50.0,
-            Quantity = 12,
+            Quantity = 10,
             ShapeMode = ContourShapeMode.Circle,
             DetectedShape = ContourShapeMode.Circle,
-            DetectedCornerRadiusMm = 0.0,
             CutContoursMm = new List<CutPolyline>
             {
                 new() { Name = "Circle50_Outer", IsClosed = true, IsVisible = true, Points = circlePts }
@@ -3456,99 +3454,8 @@ public sealed class Phase2PrintCutEngineTests
 
         var nested = AutoNestingEngine.Nest(new[] { circleDesign }, new NestingOptions
         {
-            Mode = NestingMode.SLineContinuous,
-            RotationMode = NestingRotationMode.Fixed0,
-            SpacingMm = 0.0,
-            FillSingleSheet = false,
-            AvoidRegistrationMarks = false,
-            Paper = PaperSheet.CreateDefaultA4(),
-            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
-        });
-
-        var sheet = Assert.Single(nested.Sheets);
-        Assert.Equal(NestingMode.SLineContinuous, sheet.GeneratedMode);
-        Assert.Equal(12, sheet.Placements.Count);
-        Assert.NotNull(sheet.SharedCutPathsMm);
-
-        // 12 circles arranged in rows of >=2 touching circles -> strictly fewer open S-Line waves (2 waves per row) than 12 closed loops!
-        var slinePaths = sheet.SharedCutPathsMm!;
-        Assert.True(slinePaths.Count < 12 && slinePaths.Count % 2 == 0,
-            $"Expected paired S-Line waves (2 per row), got {slinePaths.Count} paths.");
-        Assert.All(slinePaths, p => Assert.False(p.IsClosed));
-
-        // Verify Wave A (Red/PhaseA) -> Wave B (Blue/PhaseB) turnaround jump is ~0.0 mm and every step is C1-smooth
-        for (int i = 0; i < slinePaths.Count; i += 2)
-        {
-            var waveA = slinePaths[i];
-            var waveB = slinePaths[i + 1];
-            Assert.Equal(SLineCutPathBuilder.LayerPhaseA, waveA.LayerName);
-            Assert.Equal(SLineCutPathBuilder.LayerPhaseB, waveB.LayerName);
-            Assert.True(waveA.Points[^1].DistanceTo(waveB.Points[0]) <= 0.1,
-                $"Wave A end must meet Wave B start cleanly (got {waveA.Points[^1].DistanceTo(waveB.Points[0]):F3} mm).");
-
-            foreach (var wave in new[] { waveA, waveB })
-            {
-                for (int k = 1; k < wave.Points.Count - 1; k++)
-                {
-                    double dx1 = wave.Points[k].X - wave.Points[k - 1].X;
-                    double dy1 = wave.Points[k].Y - wave.Points[k - 1].Y;
-                    double dx2 = wave.Points[k + 1].X - wave.Points[k].X;
-                    double dy2 = wave.Points[k + 1].Y - wave.Points[k].Y;
-                    double l1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
-                    double l2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
-                    if (l1 < 0.05 || l2 < 0.05) continue;
-                    double cosAngle = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
-                    Assert.True(cosAngle > 0.5, $"S-Line wave must stay C1-smooth without 180° reversal (cos={cosAngle:F3} at pt {k}).");
-                }
-            }
-        }
-
-        // Verify total S-Line cut length preserves 100% of all 12 circle circumferences (12 * pi * 50 ~= 1884.96 mm)
-        double totalLen = slinePaths.Sum(p =>
-        {
-            double s = 0;
-            for (int k = 1; k < p.Points.Count; k++)
-                s += p.Points[k - 1].DistanceTo(p.Points[k]);
-            return s;
-        });
-        double expectedCirc = 12.0 * Math.PI * 50.0;
-        Assert.InRange(totalLen, expectedCirc * 0.985, expectedCirc * 1.015);
-
-        // Verify per-cut fallback toggle recovers all 12 original closed loops without mutating sheet
-        var fallbackJob = sheet.ToCutJob(useSharedPaths: false);
-        Assert.Equal(12, fallbackJob.CutPaths.Count);
-        Assert.All(fallbackJob.CutPaths, p => Assert.True(p.IsClosed));
-    }
-
-    [Fact]
-    public void SLineContinuousCut_PaddedJpgAndVectorCircle_PacksByExactCutContourAndClipsNeighborWhiteMargin()
-    {
-        // Simulate a 56x56 mm JPG/PDF sticker whose actual circular cut contour is Ø50 mm centered at (28, 28) (3 mm white border on all sides),
-        // AND leave ShapeMode = AutoDetect / DetectedShape = Freeform to also test pure SDF vector circle recognition!
-        var circlePts = new List<PointMm>(72);
-        for (int i = 0; i < 72; i++)
-        {
-            double a = i * 2.0 * Math.PI / 72.0;
-            circlePts.Add(new PointMm(28.0 + 25.0 * Math.Cos(a), 28.0 + 25.0 * Math.Sin(a)));
-        }
-
-        var paddedCircleDesign = new StickerDesign
-        {
-            Name = "PaddedCircle50In56",
-            WidthMm = 56.0,
-            HeightMm = 56.0,
-            Quantity = 5,
-            ShapeMode = ContourShapeMode.AutoDetect,
-            DetectedShape = ContourShapeMode.Freeform, // forces SDF geometric recognition
-            CutContoursMm = new List<CutPolyline>
-            {
-                new() { Name = "VectorCircle", IsClosed = true, IsVisible = true, Points = circlePts }
-            }
-        };
-
-        var nested = AutoNestingEngine.Nest(new[] { paddedCircleDesign }, new NestingOptions
-        {
-            Mode = NestingMode.SLineContinuous,
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
             RotationMode = NestingRotationMode.Fixed0,
             SpacingMm = 0.0,
             FillSingleSheet = false,
@@ -3558,54 +3465,264 @@ public sealed class Phase2PrintCutEngineTests
         });
 
         var sheet = Assert.Single(nested.Sheets);
-        Assert.Equal(5, sheet.Placements.Count);
-        Assert.True(sheet.ClipArtworkToCutBounds);
-
-        // 5 circles of Ø50 mm (= 250 mm total width) fit on ONE single horizontal row inside 287 mm printable width
-        // ONLY because SLineContinuous packed by exact Ø50 mm cut contour instead of 56 mm (5*56 = 280 also fits, so check 0.00 mm contour contact!)
-        var ordered = sheet.Placements.OrderBy(p => p.GetCutBoundsMm().MinX).ToList();
-        for (int i = 1; i < ordered.Count; i++)
-        {
-            double prevMaxX = ordered[i - 1].GetCutBoundsMm().MaxX;
-            double currMinX = ordered[i].GetCutBoundsMm().MinX;
-            Assert.True(Math.Abs(currMinX - prevMaxX) <= 0.05,
-                $"Expected 0.00 mm actual cut-contour contact despite 3 mm image padding, got gap={currMinX - prevMaxX:F3} mm.");
-        }
-
-        // 1 row of 5 touching circles -> exact 2 continuous S-Line waves!
+        Assert.True(sheet.IsSLineEnabled);
+        Assert.Equal(10, sheet.Placements.Count);
         Assert.NotNull(sheet.SharedCutPathsMm);
-        Assert.Equal(2, sheet.SharedCutPathsMm!.Count);
-        Assert.Equal(SLineCutPathBuilder.LayerPhaseA, sheet.SharedCutPathsMm[0].LayerName);
-        Assert.Equal(SLineCutPathBuilder.LayerPhaseB, sheet.SharedCutPathsMm[1].LayerName);
 
-        // Verify DrawPlacementArtwork(clipToCutBounds: true) prevents Sticker #2's opaque white JPG border from painting over Sticker #1's red ink!
-        using var jpgBmp = new SkiaSharp.SKBitmap(112, 112);
-        using (var c = new SkiaSharp.SKCanvas(jpgBmp))
+        // 10 circles of Ø50 mm on 287 mm printable width -> 2 horizontal rows of 5 circles -> EXACTLY 2 closed continuous ∞∞∞ loops!
+        var slinePaths = sheet.SharedCutPathsMm!;
+        Assert.Equal(2, slinePaths.Count);
+        Assert.All(slinePaths, p => Assert.True(p.IsClosed));
+
+        // Verify C1-smoothness around the entire closed ∞∞∞ loop (including turnaround & start/end closure — zero sharp corners!)
+        foreach (var loop in slinePaths)
         {
-            c.Clear(SkiaSharp.SKColors.White); // Opaque white JPG background across full 56x56 mm
-            using var redFill = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(220, 30, 30), Style = SkiaSharp.SKPaintStyle.Fill, IsAntialias = false };
-            c.DrawCircle(56f, 56f, 50f, redFill); // Red Ø50 mm circle centered in 56x56 mm
-        }
-        using var asset = new PrintCutStudio.Drivers.Export.ArtworkRenderAsset { Bitmap = jpgBmp };
-        using var sheetBmp = new SkiaSharp.SKBitmap(594, 420); // 2 px/mm
-        using (var sc = new SkiaSharp.SKCanvas(sheetBmp))
-        {
-            sc.Clear(SkiaSharp.SKColors.White);
-            foreach (var pl in ordered)
+            int n = loop.Points.Count;
+            for (int k = 0; k < n; k++)
             {
-                PrintCutStudio.Drivers.Export.PrintPdfExporter.DrawPlacementArtwork(
-                    sc, sheet.Paper, pl, asset, unitsPerMm: 2f, originScreenX: 0f, originScreenY: 420f,
-                    highQuality: true, clipToCutBounds: sheet.ClipArtworkToCutBounds);
+                var prev = loop.Points[(k - 1 + n) % n];
+                var curr = loop.Points[k];
+                var next = loop.Points[(k + 1) % n];
+                double dx1 = curr.X - prev.X, dy1 = curr.Y - prev.Y;
+                double dx2 = next.X - curr.X, dy2 = next.Y - curr.Y;
+                double l1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+                double l2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+                if (l1 < 0.05 || l2 < 0.05) continue;
+                double cosAngle = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
+                Assert.True(cosAngle > 0.5, $"Closed ∞∞∞ S-Line loop must stay C1-smooth everywhere (cos={cosAngle:F3} at pt {k}).");
             }
         }
 
-        // Sample 1.5 mm inside the right edge of Circle #0 (where Circle #1's 3 mm white margin would have overwritten without clipping!)
-        var c0 = ordered[0].GetCutBoundsMm();
-        int samplePxX = (int)Math.Round((sheet.Paper.MarginLeftMm + c0.MaxX - 1.5) * 2.0);
-        int samplePxY = (int)Math.Round(420.0 - (sheet.Paper.MarginBottomMm + 0.5 * (c0.MinY + c0.MaxY)) * 2.0);
-        var px = sheetBmp.GetPixel(samplePxX, samplePxY);
-        Assert.True(px.Red > 180 && px.Green < 80 && px.Blue < 80,
-            $"Sticker #1 ink near right contact point must NOT be overwritten by Sticker #2's white JPG border (got RGB={px.Red},{px.Green},{px.Blue}).");
+        // Verify total S-Line cut length preserves 100% of all 10 circle circumferences (10 * pi * 50 ~= 1570.80 mm)
+        double totalLen = slinePaths.Sum(ComputeClosedOrOpenLengthMm);
+        double expectedCirc = 10.0 * Math.PI * 50.0;
+        Assert.InRange(totalLen, expectedCirc * 0.985, expectedCirc * 1.015);
+
+        // Verify per-cut fallback toggle recovers all 10 original closed loops without mutating sheet
+        var fallbackJob = sheet.ToCutJob(useSharedPaths: false);
+        Assert.Equal(10, fallbackJob.CutPaths.Count);
+        Assert.All(fallbackJob.CutPaths, p => Assert.True(p.IsClosed));
+    }
+
+    [Fact]
+    public void SLine_SpacedCircles_3mmGap_CurvedLoopBridgesCutFullCircumference_AndGapOver8mmAutoLiftsPen()
+    {
+        var circlePts = new List<PointMm>(72);
+        for (int i = 0; i < 72; i++)
+        {
+            double a = i * 2.0 * Math.PI / 72.0;
+            circlePts.Add(new PointMm(25.0 + 25.0 * Math.Cos(a), 25.0 + 25.0 * Math.Sin(a)));
+        }
+
+        var circleDesign = new StickerDesign
+        {
+            Name = "SpacedCircle50",
+            WidthMm = 50.0,
+            HeightMm = 50.0,
+            Quantity = 4,
+            ShapeMode = ContourShapeMode.AutoDetect,
+            DetectedShape = ContourShapeMode.Freeform, // also tests pure SDF vector circle recognition!
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "VectorCircle", IsClosed = true, IsVisible = true, Points = circlePts }
+            }
+        };
+
+        // 1. Spacing = 3.0 mm (<= 8.0 mm) -> 1 row of 4 circles bridged smoothly into 1 single closed ∞∞∞ loop!
+        var spaced3 = AutoNestingEngine.Nest(new[] { circleDesign }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 3.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var sheet3 = Assert.Single(spaced3.Sheets);
+        Assert.Equal(4, sheet3.Placements.Count);
+        var loop = Assert.Single(sheet3.SharedCutPathsMm!);
+        Assert.True(loop.IsClosed);
+
+        // Verify zero 90° corners anywhere on the curved Bézier bridges AND zero bridge points inside any circle interior!
+        var centers = sheet3.Placements.Select(p =>
+        {
+            var b = p.GetCutBoundsMm();
+            return new PointMm(0.5 * (b.MinX + b.MaxX), 0.5 * (b.MinY + b.MaxY));
+        }).ToList();
+
+        int n = loop.Points.Count;
+        for (int k = 0; k < n; k++)
+        {
+            var pt = loop.Points[k];
+            foreach (var c in centers)
+            {
+                Assert.True(pt.DistanceTo(c) >= 24.85,
+                    $"Curved S-Line bridge point ({pt.X:F2},{pt.Y:F2}) penetrated inside circle centered at ({c.X:F2},{c.Y:F2}) (r={pt.DistanceTo(c):F2} < 25 mm)!");
+            }
+
+            var prev = loop.Points[(k - 1 + n) % n];
+            var next = loop.Points[(k + 1) % n];
+            double dx1 = pt.X - prev.X, dy1 = pt.Y - prev.Y;
+            double dx2 = next.X - pt.X, dy2 = next.Y - pt.Y;
+            double l1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+            double l2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+            if (l1 < 0.05 || l2 < 0.05) continue;
+            double cosAngle = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
+            Assert.True(cosAngle > 0.4, $"Curved waste-gap bridge must never contain 90° sharp bends (cos={cosAngle:F3}).");
+        }
+
+        // Total cut length = 100% of 4 circle circumferences + 6 curved 3mm waste bridges
+        double len3 = ComputeClosedOrOpenLengthMm(loop);
+        double minExpected = 4.0 * Math.PI * 50.0;
+        Assert.True(len3 > minExpected + 15.0 && len3 < minExpected + 45.0,
+            $"Expected full 4*pi*50 ({minExpected:F1}) + 6 smooth bridges, got {len3:F1} mm.");
+
+        // 2. Spacing = 10.0 mm (> 8.0 mm threshold) -> must automatically lift pen and keep 4 separate closed circles!
+        var spaced10 = AutoNestingEngine.Nest(new[] { circleDesign }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 10.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var sheet10 = Assert.Single(spaced10.Sheets);
+        Assert.Equal(4, sheet10.SharedCutPathsMm!.Count);
+        Assert.All(sheet10.SharedCutPathsMm!, p => Assert.True(p.IsClosed));
+    }
+
+    [Fact]
+    public void SLine_HoneycombStaggeredCircles_Hexagons_InterlockedTriangles_AndPostPrintZeroShiftToggle()
+    {
+        // 1. Honeycomb Staggered Circles (TrueShapeSaving) + Post-Print Live Toggle (0.0000 mm coordinate shift!)
+        var circlePts = new List<PointMm>(64);
+        for (int i = 0; i < 64; i++)
+        {
+            double a = i * 2.0 * Math.PI / 64.0;
+            circlePts.Add(new PointMm(20.0 + 20.0 * Math.Cos(a), 20.0 + 20.0 * Math.Sin(a)));
+        }
+
+        var circle40 = new StickerDesign
+        {
+            Name = "HoneycombCircle40",
+            WidthMm = 40.0,
+            HeightMm = 40.0,
+            Quantity = 1,
+            ShapeMode = ContourShapeMode.Circle,
+            DetectedShape = ContourShapeMode.Circle,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "C40", IsClosed = true, IsVisible = true, Points = circlePts } }
+        };
+
+        // Nest FIRST with EnableSLineCut = false (simulating user already nested & printed separate circles in staggered honeycomb!)
+        var printedHoneycomb = AutoNestingEngine.Nest(new[] { circle40 }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            EnableSLineCut = false,
+            SpacingMm = 1.5,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var hcSheet = Assert.Single(printedHoneycomb.Sheets);
+        Assert.False(hcSheet.IsSLineEnabled);
+        Assert.Null(hcSheet.SharedCutPathsMm);
+        Assert.True(hcSheet.Placements.Count >= 24);
+
+        var frozenCoords = hcSheet.Placements.Select(p => (p.ArtworkXMm, p.ArtworkYMm)).ToList();
+        var lookup = new Dictionary<Guid, StickerDesign> { [circle40.Id] = circle40 };
+
+        // Turn S-Line ON post-print via BuildTransientSLineCutJob (exact path used by CutOrderPreviewWindow)
+        var transientJob = AutoNestingEngine.BuildTransientSLineCutJob(hcSheet, lookup, sharpExtendMm: 1.5, spacingHintMm: 1.5);
+        Assert.True(transientJob.CutPaths.Count <= hcSheet.Placements.Count / 2,
+            $"Honeycomb staggered S-Line must collapse {hcSheet.Placements.Count} circles into row/col ∞ loops, got {transientJob.CutPaths.Count} paths.");
+
+        // Also toggle in-place via RebuildSheetSLinePaths (exact path used by Tab 1 Đường bế) -> 0.0000 mm placement shift!
+        AutoNestingEngine.RebuildSheetSLinePaths(hcSheet, lookup, enableSLine: true, sharpExtendMm: 1.5, spacingHintMm: 1.5);
+        Assert.True(hcSheet.IsSLineEnabled);
+        for (int i = 0; i < hcSheet.Placements.Count; i++)
+        {
+            Assert.Equal(frozenCoords[i].ArtworkXMm, hcSheet.Placements[i].ArtworkXMm, precision: 6);
+            Assert.Equal(frozenCoords[i].ArtworkYMm, hcSheet.Placements[i].ArtworkYMm, precision: 6);
+        }
+
+        // 2. Hexagons & Interlocked Triangles (▲▼▲▼) -> 100% perimeter cut with curved bridges!
+        var hexPts = Enumerable.Range(0, 6).Select(i =>
+        {
+            double a = i * Math.PI / 3.0;
+            return new PointMm(20.0 + 20.0 * Math.Cos(a), 20.0 + 20.0 * Math.Sin(a));
+        }).ToList();
+
+        var hexDesign = new StickerDesign
+        {
+            Name = "Hex40",
+            WidthMm = 40.0,
+            HeightMm = 40.0,
+            Quantity = 5,
+            ShapeMode = ContourShapeMode.AutoDetect,
+            DetectedShape = ContourShapeMode.Freeform, // tests direct convex 6-corner Hexagon polygon recognition!
+            CutContoursMm = new List<CutPolyline> { new() { Name = "Hex", IsClosed = true, IsVisible = true, Points = hexPts } }
+        };
+
+        var hexNested = AutoNestingEngine.Nest(new[] { hexDesign }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 2.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 }
+        });
+        var hexSheet = Assert.Single(hexNested.Sheets);
+        Assert.Single(hexSheet.SharedCutPathsMm!); // 5 hexagons -> 1 single continuous ∞∞∞ loop!
+        Assert.True(ComputeClosedOrOpenLengthMm(hexSheet.SharedCutPathsMm![0]) >= 5.0 * 6.0 * 20.0);
+
+        var triPts = new List<PointMm> { new(0, 0), new(40, 0), new(20, 35) };
+        var triDesign = new StickerDesign
+        {
+            Name = "Tri40x35",
+            WidthMm = 40.0,
+            HeightMm = 35.0,
+            Quantity = 6,
+            ShapeMode = ContourShapeMode.Triangle,
+            DetectedShape = ContourShapeMode.Triangle,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "Tri", IsClosed = true, IsVisible = true, Points = triPts } }
+        };
+
+        var triNested = AutoNestingEngine.Nest(new[] { triDesign }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving, // Interlocked ▲▼▲▼!
+            EnableSLineCut = true,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.5,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 }
+        });
+        var triSheet = Assert.Single(triNested.Sheets);
+        Assert.True(triSheet.SharedCutPathsMm!.Count < 6,
+            $"Interlocked ▲▼▲▼ triangles should connect via curved S-Line bridges (< 6 paths), got {triSheet.SharedCutPathsMm.Count}.");
+        double singleTriPerim = 40.0 + 2.0 * Math.Sqrt(20.0 * 20.0 + 35.0 * 35.0);
+        Assert.True(triSheet.SharedCutPathsMm.Sum(ComputeClosedOrOpenLengthMm) >= 6.0 * singleTriPerim * 0.99);
+    }
+
+    private static double ComputeClosedOrOpenLengthMm(CutPolyline poly)
+    {
+        double sum = 0.0;
+        for (int i = 1; i < poly.Points.Count; i++)
+            sum += poly.Points[i - 1].DistanceTo(poly.Points[i]);
+        if (poly.IsClosed && poly.Points.Count >= 2)
+            sum += poly.Points[^1].DistanceTo(poly.Points[0]);
+        return sum;
     }
 
     [Fact]
@@ -3626,10 +3743,11 @@ public sealed class Phase2PrintCutEngineTests
 
         var nested = AutoNestingEngine.Nest(new[] { rectDesign }, new NestingOptions
         {
-            Mode = NestingMode.SLineContinuous,
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
+            SLineExtendMm = 1.5,
             RotationMode = NestingRotationMode.Fixed0,
             SpacingMm = 0.0,
-            GridCutExtendMm = 1.5,
             FillSingleSheet = false,
             AvoidRegistrationMarks = false,
             Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
@@ -3692,8 +3810,9 @@ public sealed class Phase2PrintCutEngineTests
     public void SLineContinuousCut_SharpRectWithCornerMarks_BreaksSafelyAroundMarkZonesAndMixedFreeformStaysClosed()
     {
         var defaultOpts = new NestingOptions();
-        Assert.Equal(1.5, defaultOpts.GridCutExtendMm);
-        Assert.Equal(NestingMode.RectangularMaxRects, defaultOpts.Mode); // Must NEVER auto-enable S-Line by default!
+        Assert.Equal(1.5, defaultOpts.SLineExtendMm);
+        Assert.False(defaultOpts.EnableSLineCut); // Must NEVER auto-enable S-Line by default!
+        Assert.Equal(NestingMode.RectangularMaxRects, defaultOpts.Mode);
 
         // 1. Full sheet of sharp rectangles with 4 corner registration marks enabled -> turnarounds must NEVER enter mark zones or slice stickers!
         var rectDesign = new StickerDesign
@@ -3712,10 +3831,11 @@ public sealed class Phase2PrintCutEngineTests
 
         var markNested = AutoNestingEngine.Nest(new[] { rectDesign }, new NestingOptions
         {
-            Mode = NestingMode.SLineContinuous,
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
+            SLineExtendMm = 1.5,
             RotationMode = NestingRotationMode.Fixed0,
             SpacingMm = 0.0,
-            GridCutExtendMm = 1.5,
             FillSingleSheet = true,
             AvoidRegistrationMarks = true,
             MarkAvoidanceClearanceMm = 2.5,
@@ -3793,9 +3913,10 @@ public sealed class Phase2PrintCutEngineTests
 
         var mixedNested = AutoNestingEngine.Nest(new[] { roundedDesign, freeformDesign }, new NestingOptions
         {
-            Mode = NestingMode.SLineContinuous,
+            Mode = NestingMode.RectangularMaxRects,
+            EnableSLineCut = true,
             RotationMode = NestingRotationMode.Fixed0,
-            SpacingMm = 0.0,
+            SpacingMm = 2.0,
             FillSingleSheet = false,
             AvoidRegistrationMarks = false,
             Paper = PaperSheet.CreateDefaultA4(),
@@ -3804,7 +3925,7 @@ public sealed class Phase2PrintCutEngineTests
 
         var mixedSheet = Assert.Single(mixedNested.Sheets);
         var mixedPaths = mixedSheet.SharedCutPathsMm!;
-        Assert.Contains(mixedPaths, p => !p.IsClosed && p.Name.StartsWith("SLine_", StringComparison.Ordinal));
+        Assert.Contains(mixedPaths, p => p.IsClosed && p.Name.StartsWith("SLine_", StringComparison.Ordinal));
         Assert.Contains(mixedPaths, p => p.IsClosed && p.Name == "FreeformStar_Outer");
     }
 

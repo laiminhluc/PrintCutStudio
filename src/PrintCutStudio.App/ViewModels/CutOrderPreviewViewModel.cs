@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Win32;
 using PrintCutStudio.Core.Models;
+using PrintCutStudio.Core.Services;
 using PrintCutStudio.Drivers.Export;
 using PrintCutStudio.Drivers.Generation;
 using PrintCutStudio.Drivers.Models;
@@ -89,6 +90,12 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     private readonly MultiCutterDispatchService _dispatchService = new();
     private readonly Action<CutOrderOptions>? _onSaveOptions;
     private readonly Action? _onBeforeFirstDispatch;
+    private readonly IReadOnlyDictionary<Guid, StickerDesign>? _designLookup;
+    private readonly double _sLineExtendMm;
+    private readonly double _spacingHintMm;
+    private readonly bool _avoidRegistrationMarks;
+    private readonly double _markAvoidanceClearanceMm;
+    private CutJob? _cachedTransientSLineJob;
     private bool _suppressSelectionCallback;
     private bool _hasTriggeredAutoSave;
     private CancellationTokenSource? _dispatchCts;
@@ -153,7 +160,7 @@ public partial class CutOrderPreviewViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SLineStatusBadgeText))]
-    private bool _disableSLineForThisCut;
+    private bool _useSLineOrSharedForThisCut;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotDispatching))]
@@ -189,34 +196,34 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         }
     }
 
-    public bool HasSLinePaths => SourceSheet?.SharedCutPathsMm is { Count: > 0 };
+    public bool CanToggleSLineOrShared => SourceSheet != null && SourceSheet.Placements.Count > 0;
 
-    public string SLineOverrideCheckboxLabel
+    public string SLineToggleCheckboxLabel
         => SourceSheet?.GeneratedMode == NestingMode.GridSharedCut
-            ? "Tắt cắt thẳng kẻ ô — cắt vòng kín thường cho lần cắt này"
-            : "Tắt S-Line — cắt vòng kín thường cho lần cắt này";
+            ? "Dùng đường cắt thẳng kẻ ô cho lần cắt này"
+            : "⚡ Cắt liên tục S-Line cho lần cắt này (không lệch bản in 0.00 mm)";
 
     public string SLineStatusBadgeText
     {
         get
         {
-            if (!HasSLinePaths || SourceSheet == null)
+            if (!CanToggleSLineOrShared || SourceSheet == null)
                 return string.Empty;
 
-            int sharedCount = SourceSheet.SharedCutPathsMm!.Count;
             int closedCount = SourceSheet.Placements.Sum(p => p.CutPathsMm.Count);
             bool isStraightGrid = SourceSheet.GeneratedMode == NestingMode.GridSharedCut;
 
-            if (DisableSLineForThisCut)
+            if (!UseSLineOrSharedForThisCut)
             {
                 return isStraightGrid
-                    ? $"Đang tạm tắt Cắt thẳng kẻ ô — cắt vòng kín thường ({closedCount} vòng kín) cho lần cắt này"
-                    : $"Đang tạm tắt S-Line — cắt vòng kín thường ({closedCount} vòng kín) cho lần cắt này";
+                    ? $"Đang cắt vòng kín từng tem ({closedCount} vòng kín) — tích bên phải để bật lại cắt thẳng kẻ ô"
+                    : $"Đang cắt từng tem rời ({closedCount} vòng kín) — kể cả tờ đã in xong vẫn có thể tích bên phải để nối S-Line ngay";
             }
 
+            int activeCount = BuildEffectiveCutJob().CutPaths.Count;
             return isStraightGrid
-                ? $"⚡ Đang dùng Cắt thẳng kẻ ô: {sharedCount} đường thẳng (giảm từ {closedCount} vòng kín)"
-                : $"⚡ Đang dùng Cắt liên tục S-Line: {sharedCount} nét liền (giảm từ {closedCount} vòng kín)";
+                ? $"⚡ Đang dùng Cắt thẳng kẻ ô: {activeCount} đường thẳng (giảm từ {closedCount} vòng kín)"
+                : $"⚡ Đang bật Cắt liên tục S-Line: {activeCount} nét liền (từ {closedCount} vòng kín · giữ nguyên tọa độ in 0.00 mm)";
         }
     }
 
@@ -286,7 +293,12 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         NestedSheet? sourceSheet = null,
         IReadOnlyDictionary<Guid, ArtworkRenderAsset>? artworkAssets = null,
         Action<CutOrderOptions>? onSaveOptions = null,
-        Action? onBeforeFirstDispatch = null)
+        Action? onBeforeFirstDispatch = null,
+        IReadOnlyDictionary<Guid, StickerDesign>? designLookup = null,
+        double sLineExtendMm = 1.5,
+        double spacingHintMm = 3.0,
+        bool avoidRegistrationMarks = true,
+        double markAvoidanceClearanceMm = 2.5)
     {
         _sourceJob = sourceJob ?? throw new ArgumentNullException(nameof(sourceJob));
         _profileRepository = profileRepository ?? throw new ArgumentNullException(nameof(profileRepository));
@@ -294,6 +306,15 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         ArtworkAssets = artworkAssets;
         _onSaveOptions = onSaveOptions;
         _onBeforeFirstDispatch = onBeforeFirstDispatch;
+        _designLookup = designLookup;
+        _sLineExtendMm = sLineExtendMm;
+        _spacingHintMm = spacingHintMm;
+        _avoidRegistrationMarks = avoidRegistrationMarks;
+        _markAvoidanceClearanceMm = markAvoidanceClearanceMm;
+
+        // Sync initial S-Line / Shared-Grid checkbox from the sheet's current state (operator can freely toggle ON or OFF at cut time!)
+        _useSLineOrSharedForThisCut = sourceSheet != null &&
+            (sourceSheet.IsSLineEnabled || sourceSheet.SharedCutPathsMm is { Count: > 0 });
 
         var opts = (initialOptions ?? new CutOrderOptions()).Clone();
 
@@ -323,9 +344,28 @@ public partial class CutOrderPreviewViewModel : ObservableObject
            ?? MachineProfile.CreateDefaultCcdA4Profile();
 
     public CutJob BuildEffectiveCutJob()
-        => DisableSLineForThisCut && SourceSheet != null
-            ? SourceSheet.ToCutJob(_sourceJob.Name, useSharedPaths: false)
-            : _sourceJob;
+    {
+        if (SourceSheet == null || SourceSheet.Placements.Count == 0)
+            return _sourceJob;
+
+        if (!UseSLineOrSharedForThisCut)
+            return SourceSheet.ToCutJob(_sourceJob.Name, useSharedPaths: false);
+
+        // Sheet already has precomputed S-Line or GridSharedCut paths -> reuse verbatim
+        if (SourceSheet.SharedCutPathsMm is { Count: > 0 })
+            return SourceSheet.ToCutJob(_sourceJob.Name, useSharedPaths: true);
+
+        // Sheet was printed/saved with separate contours -> synthesize S-Line toolpaths transiently with 0.00 mm shift!
+        _cachedTransientSLineJob ??= AutoNestingEngine.BuildTransientSLineCutJob(
+            SourceSheet,
+            _designLookup,
+            _sLineExtendMm,
+            _spacingHintMm,
+            _avoidRegistrationMarks,
+            _markAvoidanceClearanceMm,
+            _sourceJob.Name);
+        return _cachedTransientSLineJob;
+    }
 
     public CutOrderOptions BuildOptions() => new()
     {
@@ -515,10 +555,11 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     partial void OnOptimizeClosedStartPointChanged(bool value) => RecomputePreview(resetToFullView: true);
     partial void OnCutPassesChanged(int value) => RecomputePreview(resetToFullView: true);
 
-    partial void OnDisableSLineForThisCutChanged(bool value)
+    partial void OnUseSLineOrSharedForThisCutChanged(bool value)
     {
         RefreshFleetPreflightStates();
         RecomputePreview(resetToFullView: true);
+        OnPropertyChanged(nameof(SLineStatusBadgeText));
     }
 
     partial void OnFeedRotationCwDegreesChanged(int value)
