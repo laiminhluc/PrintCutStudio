@@ -3425,4 +3425,612 @@ public sealed class Phase2PrintCutEngineTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    // ==================== S-LINE CONTINUOUS CUTTING TESTS ====================
+
+    [Fact]
+    public void SLineContinuousCut_TouchingCircles_GeneratesSmoothC1AlternatingWavesAndSupportsClosedFallback()
+    {
+        // Build an exact 50 mm circle sticker contour (72-point smooth closed ring)
+        var circlePts = new List<PointMm>(72);
+        for (int i = 0; i < 72; i++)
+        {
+            double a = i * 2.0 * Math.PI / 72.0;
+            circlePts.Add(new PointMm(25.0 + 25.0 * Math.Cos(a), 25.0 + 25.0 * Math.Sin(a)));
+        }
+
+        var circleDesign = new StickerDesign
+        {
+            Name = "Circle50",
+            WidthMm = 50.0,
+            HeightMm = 50.0,
+            Quantity = 12,
+            ShapeMode = ContourShapeMode.Circle,
+            DetectedShape = ContourShapeMode.Circle,
+            DetectedCornerRadiusMm = 0.0,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "Circle50_Outer", IsClosed = true, IsVisible = true, Points = circlePts }
+            }
+        };
+
+        var nested = AutoNestingEngine.Nest(new[] { circleDesign }, new NestingOptions
+        {
+            Mode = NestingMode.SLineContinuous,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = PaperSheet.CreateDefaultA4(),
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var sheet = Assert.Single(nested.Sheets);
+        Assert.Equal(NestingMode.SLineContinuous, sheet.GeneratedMode);
+        Assert.Equal(12, sheet.Placements.Count);
+        Assert.NotNull(sheet.SharedCutPathsMm);
+
+        // 12 circles arranged in rows of >=2 touching circles -> strictly fewer open S-Line waves (2 waves per row) than 12 closed loops!
+        var slinePaths = sheet.SharedCutPathsMm!;
+        Assert.True(slinePaths.Count < 12 && slinePaths.Count % 2 == 0,
+            $"Expected paired S-Line waves (2 per row), got {slinePaths.Count} paths.");
+        Assert.All(slinePaths, p => Assert.False(p.IsClosed));
+
+        // Verify Wave A (Red/PhaseA) -> Wave B (Blue/PhaseB) turnaround jump is ~0.0 mm and every step is C1-smooth
+        for (int i = 0; i < slinePaths.Count; i += 2)
+        {
+            var waveA = slinePaths[i];
+            var waveB = slinePaths[i + 1];
+            Assert.Equal(SLineCutPathBuilder.LayerPhaseA, waveA.LayerName);
+            Assert.Equal(SLineCutPathBuilder.LayerPhaseB, waveB.LayerName);
+            Assert.True(waveA.Points[^1].DistanceTo(waveB.Points[0]) <= 0.1,
+                $"Wave A end must meet Wave B start cleanly (got {waveA.Points[^1].DistanceTo(waveB.Points[0]):F3} mm).");
+
+            foreach (var wave in new[] { waveA, waveB })
+            {
+                for (int k = 1; k < wave.Points.Count - 1; k++)
+                {
+                    double dx1 = wave.Points[k].X - wave.Points[k - 1].X;
+                    double dy1 = wave.Points[k].Y - wave.Points[k - 1].Y;
+                    double dx2 = wave.Points[k + 1].X - wave.Points[k].X;
+                    double dy2 = wave.Points[k + 1].Y - wave.Points[k].Y;
+                    double l1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+                    double l2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+                    if (l1 < 0.05 || l2 < 0.05) continue;
+                    double cosAngle = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
+                    Assert.True(cosAngle > 0.5, $"S-Line wave must stay C1-smooth without 180° reversal (cos={cosAngle:F3} at pt {k}).");
+                }
+            }
+        }
+
+        // Verify total S-Line cut length preserves 100% of all 12 circle circumferences (12 * pi * 50 ~= 1884.96 mm)
+        double totalLen = slinePaths.Sum(p =>
+        {
+            double s = 0;
+            for (int k = 1; k < p.Points.Count; k++)
+                s += p.Points[k - 1].DistanceTo(p.Points[k]);
+            return s;
+        });
+        double expectedCirc = 12.0 * Math.PI * 50.0;
+        Assert.InRange(totalLen, expectedCirc * 0.985, expectedCirc * 1.015);
+
+        // Verify per-cut fallback toggle recovers all 12 original closed loops without mutating sheet
+        var fallbackJob = sheet.ToCutJob(useSharedPaths: false);
+        Assert.Equal(12, fallbackJob.CutPaths.Count);
+        Assert.All(fallbackJob.CutPaths, p => Assert.True(p.IsClosed));
+    }
+
+    [Fact]
+    public void SLineContinuousCut_PaddedJpgAndVectorCircle_PacksByExactCutContourAndClipsNeighborWhiteMargin()
+    {
+        // Simulate a 56x56 mm JPG/PDF sticker whose actual circular cut contour is Ø50 mm centered at (28, 28) (3 mm white border on all sides),
+        // AND leave ShapeMode = AutoDetect / DetectedShape = Freeform to also test pure SDF vector circle recognition!
+        var circlePts = new List<PointMm>(72);
+        for (int i = 0; i < 72; i++)
+        {
+            double a = i * 2.0 * Math.PI / 72.0;
+            circlePts.Add(new PointMm(28.0 + 25.0 * Math.Cos(a), 28.0 + 25.0 * Math.Sin(a)));
+        }
+
+        var paddedCircleDesign = new StickerDesign
+        {
+            Name = "PaddedCircle50In56",
+            WidthMm = 56.0,
+            HeightMm = 56.0,
+            Quantity = 5,
+            ShapeMode = ContourShapeMode.AutoDetect,
+            DetectedShape = ContourShapeMode.Freeform, // forces SDF geometric recognition
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "VectorCircle", IsClosed = true, IsVisible = true, Points = circlePts }
+            }
+        };
+
+        var nested = AutoNestingEngine.Nest(new[] { paddedCircleDesign }, new NestingOptions
+        {
+            Mode = NestingMode.SLineContinuous,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var sheet = Assert.Single(nested.Sheets);
+        Assert.Equal(5, sheet.Placements.Count);
+        Assert.True(sheet.ClipArtworkToCutBounds);
+
+        // 5 circles of Ø50 mm (= 250 mm total width) fit on ONE single horizontal row inside 287 mm printable width
+        // ONLY because SLineContinuous packed by exact Ø50 mm cut contour instead of 56 mm (5*56 = 280 also fits, so check 0.00 mm contour contact!)
+        var ordered = sheet.Placements.OrderBy(p => p.GetCutBoundsMm().MinX).ToList();
+        for (int i = 1; i < ordered.Count; i++)
+        {
+            double prevMaxX = ordered[i - 1].GetCutBoundsMm().MaxX;
+            double currMinX = ordered[i].GetCutBoundsMm().MinX;
+            Assert.True(Math.Abs(currMinX - prevMaxX) <= 0.05,
+                $"Expected 0.00 mm actual cut-contour contact despite 3 mm image padding, got gap={currMinX - prevMaxX:F3} mm.");
+        }
+
+        // 1 row of 5 touching circles -> exact 2 continuous S-Line waves!
+        Assert.NotNull(sheet.SharedCutPathsMm);
+        Assert.Equal(2, sheet.SharedCutPathsMm!.Count);
+        Assert.Equal(SLineCutPathBuilder.LayerPhaseA, sheet.SharedCutPathsMm[0].LayerName);
+        Assert.Equal(SLineCutPathBuilder.LayerPhaseB, sheet.SharedCutPathsMm[1].LayerName);
+
+        // Verify DrawPlacementArtwork(clipToCutBounds: true) prevents Sticker #2's opaque white JPG border from painting over Sticker #1's red ink!
+        using var jpgBmp = new SkiaSharp.SKBitmap(112, 112);
+        using (var c = new SkiaSharp.SKCanvas(jpgBmp))
+        {
+            c.Clear(SkiaSharp.SKColors.White); // Opaque white JPG background across full 56x56 mm
+            using var redFill = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(220, 30, 30), Style = SkiaSharp.SKPaintStyle.Fill, IsAntialias = false };
+            c.DrawCircle(56f, 56f, 50f, redFill); // Red Ø50 mm circle centered in 56x56 mm
+        }
+        using var asset = new PrintCutStudio.Drivers.Export.ArtworkRenderAsset { Bitmap = jpgBmp };
+        using var sheetBmp = new SkiaSharp.SKBitmap(594, 420); // 2 px/mm
+        using (var sc = new SkiaSharp.SKCanvas(sheetBmp))
+        {
+            sc.Clear(SkiaSharp.SKColors.White);
+            foreach (var pl in ordered)
+            {
+                PrintCutStudio.Drivers.Export.PrintPdfExporter.DrawPlacementArtwork(
+                    sc, sheet.Paper, pl, asset, unitsPerMm: 2f, originScreenX: 0f, originScreenY: 420f,
+                    highQuality: true, clipToCutBounds: sheet.ClipArtworkToCutBounds);
+            }
+        }
+
+        // Sample 1.5 mm inside the right edge of Circle #0 (where Circle #1's 3 mm white margin would have overwritten without clipping!)
+        var c0 = ordered[0].GetCutBoundsMm();
+        int samplePxX = (int)Math.Round((sheet.Paper.MarginLeftMm + c0.MaxX - 1.5) * 2.0);
+        int samplePxY = (int)Math.Round(420.0 - (sheet.Paper.MarginBottomMm + 0.5 * (c0.MinY + c0.MaxY)) * 2.0);
+        var px = sheetBmp.GetPixel(samplePxX, samplePxY);
+        Assert.True(px.Red > 180 && px.Green < 80 && px.Blue < 80,
+            $"Sticker #1 ink near right contact point must NOT be overwritten by Sticker #2's white JPG border (got RGB={px.Red},{px.Green},{px.Blue}).");
+    }
+
+    [Fact]
+    public void SLineContinuousCut_SharpRect3x7Grid_ProducesExact2UnbrokenSerpentineSLines()
+    {
+        // Exact 3 rows x 7 columns = 21 sharp rectangles (36 x 50 mm on 297 x 210 mm landscape, Fixed0 -> 7*36=252 <= 287, 3*50=150 <= 200)
+        var rectDesign = new StickerDesign
+        {
+            Name = "SharpRect36x50",
+            WidthMm = 36.0,
+            HeightMm = 50.0,
+            Quantity = 21,
+            ShapeMode = ContourShapeMode.Rectangle,
+            DetectedShape = ContourShapeMode.Rectangle,
+            DetectedCornerRadiusMm = 0.0,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(36.0, 50.0, 0.0, "SharpRect36x50")
+        };
+
+        var nested = AutoNestingEngine.Nest(new[] { rectDesign }, new NestingOptions
+        {
+            Mode = NestingMode.SLineContinuous,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            GridCutExtendMm = 1.5,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = new PaperSheet { Name = "A4L", WidthMm = 297.0, HeightMm = 210.0 },
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var sheet = Assert.Single(nested.Sheets);
+        Assert.Equal(21, sheet.Placements.Count);
+        Assert.NotNull(sheet.SharedCutPathsMm);
+
+        // Entire 3x7 rectangular grid MUST collapse into EXACTLY 2 unbroken continuous serpentine S-Lines (1 Horizontal Red + 1 Vertical Blue)!
+        var paths = sheet.SharedCutPathsMm!;
+        Assert.Equal(2, paths.Count);
+
+        var horizSLine = paths[0];
+        var vertSLine = paths[1];
+        Assert.False(horizSLine.IsClosed);
+        Assert.False(vertSLine.IsClosed);
+        Assert.Equal(SLineCutPathBuilder.LayerPhaseA, horizSLine.LayerName);
+        Assert.Equal(SLineCutPathBuilder.LayerPhaseB, vertSLine.LayerName);
+
+        // 3 rows -> 4 horizontal cuts -> 8 vertices (4 horizontal spans + 3 outer vertical turnarounds)
+        // 7 cols -> 8 vertical cuts -> 16 vertices (8 vertical spans + 7 outer horizontal turnarounds)
+        Assert.Equal(8, horizSLine.Points.Count);
+        Assert.Equal(16, vertSLine.Points.Count);
+
+        double gridMinX = sheet.Placements.Min(p => p.GetCutBoundsMm().MinX);
+        double gridMaxX = sheet.Placements.Max(p => p.GetCutBoundsMm().MaxX);
+        double gridMinY = sheet.Placements.Min(p => p.GetCutBoundsMm().MinY);
+        double gridMaxY = sheet.Placements.Max(p => p.GetCutBoundsMm().MaxY);
+
+        // Every endpoint / turnaround of Horizontal S-Line must sit at gridMinX - 1.5 or gridMaxX + 1.5, and every segment must be pure orthogonal!
+        for (int i = 0; i < horizSLine.Points.Count; i++)
+        {
+            var pt = horizSLine.Points[i];
+            bool atLeftExt = Math.Abs(pt.X - (gridMinX - 1.5)) <= 0.05;
+            bool atRightExt = Math.Abs(pt.X - (gridMaxX + 1.5)) <= 0.05;
+            Assert.True(atLeftExt || atRightExt, $"Horizontal S-Line vertex X={pt.X:F2} must extend 1.5 mm past grid [{gridMinX:F2}..{gridMaxX:F2}].");
+
+            if (i > 0)
+            {
+                var prev = horizSLine.Points[i - 1];
+                bool pureH = Math.Abs(pt.Y - prev.Y) <= 1e-3;
+                bool pureV = Math.Abs(pt.X - prev.X) <= 1e-3;
+                Assert.True(pureH || pureV, "Serpentine S-Line must contain only pure 90° orthogonal segments (zero diagonals).");
+            }
+        }
+
+        // Every endpoint / turnaround of Vertical S-Line must sit at gridMinY - 1.5 or gridMaxY + 1.5!
+        for (int i = 0; i < vertSLine.Points.Count; i++)
+        {
+            var pt = vertSLine.Points[i];
+            bool atBotExt = Math.Abs(pt.Y - (gridMinY - 1.5)) <= 0.05;
+            bool atTopExt = Math.Abs(pt.Y - (gridMaxY + 1.5)) <= 0.05;
+            Assert.True(atBotExt || atTopExt, $"Vertical S-Line vertex Y={pt.Y:F2} must extend 1.5 mm past grid [{gridMinY:F2}..{gridMaxY:F2}].");
+        }
+    }
+
+    [Fact]
+    public void SLineContinuousCut_SharpRectWithCornerMarks_BreaksSafelyAroundMarkZonesAndMixedFreeformStaysClosed()
+    {
+        var defaultOpts = new NestingOptions();
+        Assert.Equal(1.5, defaultOpts.GridCutExtendMm);
+        Assert.Equal(NestingMode.RectangularMaxRects, defaultOpts.Mode); // Must NEVER auto-enable S-Line by default!
+
+        // 1. Full sheet of sharp rectangles with 4 corner registration marks enabled -> turnarounds must NEVER enter mark zones or slice stickers!
+        var rectDesign = new StickerDesign
+        {
+            Name = "SharpRect40x30",
+            WidthMm = 40.0,
+            HeightMm = 30.0,
+            Quantity = 1,
+            ShapeMode = ContourShapeMode.Rectangle,
+            DetectedShape = ContourShapeMode.Rectangle,
+            CutContoursMm = AutoContourEngine.CreateFallbackRectangle(40.0, 30.0, 0.0, "SharpRect40x30")
+        };
+
+        var paper = new PaperSheet { Name = "A4", WidthMm = 297.0, HeightMm = 210.0 };
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle, DiameterMm = 5.0 };
+
+        var markNested = AutoNestingEngine.Nest(new[] { rectDesign }, new NestingOptions
+        {
+            Mode = NestingMode.SLineContinuous,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            GridCutExtendMm = 1.5,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var markSheet = Assert.Single(markNested.Sheets);
+        var markPaths = markSheet.SharedCutPathsMm!;
+        Assert.NotEmpty(markPaths);
+        Assert.True(markPaths.Count < 12, $"Continuous S-Line should stitch full rows/cols into just a few serpentine chains, got {markPaths.Count}.");
+
+        var markCentersSheet = marks.GetMarkCentersOnSheet(paper);
+        double safeR = 2.5 + 2.5 - 0.05; // radius 2.5 + clearance 2.5
+
+        foreach (var path in markPaths)
+        {
+            for (int i = 1; i < path.Points.Count; i++)
+            {
+                // Convert cut-area coords to physical sheet coords [0..WidthMm] x [0..HeightMm]
+                double ax = path.Points[i - 1].X + paper.MarginLeftMm;
+                double ay = path.Points[i - 1].Y + paper.MarginBottomMm;
+                double bx = path.Points[i].X + paper.MarginLeftMm;
+                double by = path.Points[i].Y + paper.MarginBottomMm;
+
+                foreach (var mc in markCentersSheet)
+                {
+                    double dist = PointToSegDist(mc.X, mc.Y, ax, ay, bx, by);
+                    Assert.True(dist >= safeR, $"S-Line segment approached registration mark ({mc.X},{mc.Y}) within {dist:F2} mm (< {safeR:F2} mm).");
+                }
+            }
+        }
+
+        // 2. Mixed sheet: RoundedRects + Freeform irregular shape -> RoundedRects get S-Line waves, Freeform stays closed!
+        var roundedRes = PrimitiveShapeFitter.TryFit(
+            AutoContourEngine.CreateFallbackRectangle(50.0, 40.0, 0.0, "R").First().Points,
+            ContourShapeMode.Rectangle,
+            offsetMm: 0.0,
+            manualCornerRadiusMm: 6.0,
+            contourName: "Rounded50x40");
+        Assert.NotNull(roundedRes);
+
+        var roundedDesign = new StickerDesign
+        {
+            Name = "Rounded50x40",
+            WidthMm = 50.0,
+            HeightMm = 40.0,
+            Quantity = 4,
+            ShapeMode = ContourShapeMode.Rectangle,
+            CornerRadiusMm = 6.0,
+            DetectedShape = ContourShapeMode.Rectangle,
+            DetectedCornerRadiusMm = 6.0,
+            CutContoursMm = new List<CutPolyline> { roundedRes!.Contour }
+        };
+
+        var freeformDesign = new StickerDesign
+        {
+            Name = "FreeformStar",
+            WidthMm = 45.0,
+            HeightMm = 45.0,
+            Quantity = 1,
+            ShapeMode = ContourShapeMode.Freeform,
+            DetectedShape = ContourShapeMode.Freeform,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "FreeformStar_Outer",
+                    IsClosed = true,
+                    IsVisible = true,
+                    Points = new List<PointMm> { new(0, 0), new(22, 12), new(45, 0), new(34, 22), new(45, 45), new(22, 33), new(0, 45), new(11, 22) }
+                }
+            }
+        };
+
+        var mixedNested = AutoNestingEngine.Nest(new[] { roundedDesign, freeformDesign }, new NestingOptions
+        {
+            Mode = NestingMode.SLineContinuous,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 0.0,
+            FillSingleSheet = false,
+            AvoidRegistrationMarks = false,
+            Paper = PaperSheet.CreateDefaultA4(),
+            RegistrationMarks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle }
+        });
+
+        var mixedSheet = Assert.Single(mixedNested.Sheets);
+        var mixedPaths = mixedSheet.SharedCutPathsMm!;
+        Assert.Contains(mixedPaths, p => !p.IsClosed && p.Name.StartsWith("SLine_", StringComparison.Ordinal));
+        Assert.Contains(mixedPaths, p => p.IsClosed && p.Name == "FreeformStar_Outer");
+    }
+
+    private static double PointToSegDist(double px, double py, double ax, double ay, double bx, double by)
+    {
+        double vx = bx - ax, vy = by - ay;
+        double lenSq = vx * vx + vy * vy;
+        double t = lenSq <= 1e-9 ? 0.0 : Math.Clamp(((px - ax) * vx + (py - ay) * vy) / lenSq, 0.0, 1.0);
+        double dx = px - (ax + t * vx), dy = py - (ay + t * vy);
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private sealed class MockCutterTransport : PrintCutStudio.Drivers.Transport.ICutterTransport
+    {
+        private readonly Func<ConnectionProfile, byte[], PrintCutStudio.Drivers.Transport.TransportSendResult> _handler;
+
+        public MockCutterTransport(Func<ConnectionProfile, byte[], PrintCutStudio.Drivers.Transport.TransportSendResult> handler)
+        {
+            _handler = handler;
+        }
+
+        public string TransportType => "MOCK";
+
+        public Task<PrintCutStudio.Drivers.Transport.TransportTestResult> TestConnectionAsync(
+            ConnectionProfile config,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new PrintCutStudio.Drivers.Transport.TransportTestResult(true, "OK", TimeSpan.FromMilliseconds(1)));
+
+        public Task<PrintCutStudio.Drivers.Transport.TransportSendResult> SendRawAsync(
+            ConnectionProfile config,
+            byte[] payload,
+            int responseWaitMs = 1200,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(_handler(config, payload));
+    }
+
+    [Fact]
+    public async Task MultiCutterDispatch_MixedProfilesWithDifferentCoordinateSystems_EncodesIndependentlyPerMachine()
+    {
+        var paper = new PaperSheet { Name = "A3+", WidthMm = 320.0, HeightMm = 420.0 }; // Portrait sheet!
+        var marks = new RegistrationMarkSpec { Type = RegistrationMarkType.Circle };
+        var job = TestPatternFactory.CreateSquare50x50Job(paper, marks, originXMm: 20.0, originYMm: 30.0, sizeMm: 50.0);
+
+        // Machine A (K8-style): Rotate90CW, UnitsPerMm = 40, Origin = BottomLeft, CMD:32 header, Port 8080
+        var k8 = MachineProfile.CreateDefaultCcdA4Profile();
+        k8.ProfileName = "K8 Pro 01";
+        k8.GroupName = "Dàn K8";
+        k8.PortraitFeedMode = "Rotate90CW";
+        k8.UnitsPerMm = 40.0;
+        k8.Connection = new ConnectionProfile { Type = "TCP", IpAddress = "192.168.1.201", Port = 8080 };
+
+        // Machine B (HPGL/B13-style): PortraitFeedMode = None, UnitsPerMm = 25, InvertX = true, PU/PD protocol, Port 9100
+        var b13 = MachineProfile.CreateStandardHpglProfile();
+        b13.ProfileName = "B13 Plus 01";
+        b13.GroupName = "Dàn B13";
+        b13.PortraitFeedMode = "None";
+        b13.UnitsPerMm = 25.0;
+        b13.InvertX = true;
+        b13.SetProtocolForMarkType(RegistrationMarkType.Circle, b13.Protocol);
+        b13.Connection = new ConnectionProfile { Type = "TCP", IpAddress = "192.168.1.101", Port = 9100 };
+
+        var receivedByEndpoint = new System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>();
+        var service = new PrintCutStudio.Drivers.Transport.MultiCutterDispatchService(
+            transportFactory: _ => new MockCutterTransport((conn, bytes) =>
+            {
+                receivedByEndpoint[$"{conn.IpAddress}:{conn.Port}"] = bytes;
+                return new PrintCutStudio.Drivers.Transport.TransportSendResult(true, bytes.Length, Array.Empty<byte>(), "OK", TimeSpan.FromMilliseconds(2));
+            }));
+
+        var res = await service.DispatchBatchAsync(job, new[] { k8, b13 }, new CutOrderOptions());
+        Assert.Equal(2, res.SucceededCount);
+        Assert.Equal(0, res.FailedCount);
+        Assert.False(res.BlockedByDuplicateEndpoints);
+
+        string k8Text = System.Text.Encoding.ASCII.GetString(receivedByEndpoint["192.168.1.201:8080"]);
+        string b13Text = System.Text.Encoding.ASCII.GetString(receivedByEndpoint["192.168.1.101:9100"]);
+
+        // K8 rotated portrait 320x420 -> 420x320 at 40 u/mm => paper_w = 16800, paper_h = 12800 with CMD:32
+        Assert.Contains("CMD:32,16800,12800", k8Text);
+        // B13 used pure HPGL PU/PD protocol at 25 u/mm without CMD:32!
+        Assert.Contains("IN;SP1;PU", b13Text);
+        Assert.DoesNotContain("CMD:32", b13Text);
+    }
+
+    [Fact]
+    public async Task MultiCutterDispatch_DuplicateEndpoints_BlocksBeforeSendingAnyBytes()
+    {
+        var job = TestPatternFactory.CreateSquare50x50Job(PaperSheet.CreateDefaultA4(), new RegistrationMarkSpec(), 20, 20, 50);
+
+        var m1 = MachineProfile.CreateDefaultCcdA4Profile();
+        m1.ProfileName = "K8 #1";
+        m1.Connection = new ConnectionProfile { Type = "TCP", IpAddress = "192.168.1.205", Port = 8080 };
+
+        var m2 = MachineProfile.CreateDefaultCcdA4Profile();
+        m2.ProfileName = "K8 #2 (Trùng IP)";
+        m2.Connection = new ConnectionProfile { Type = "TCP", IpAddress = "192.168.1.205", Port = 8080 };
+
+        int sendCalls = 0;
+        var service = new PrintCutStudio.Drivers.Transport.MultiCutterDispatchService(
+            transportFactory: _ => new MockCutterTransport((_, bytes) =>
+            {
+                Interlocked.Increment(ref sendCalls);
+                return new PrintCutStudio.Drivers.Transport.TransportSendResult(true, bytes.Length, Array.Empty<byte>(), "OK", TimeSpan.Zero);
+            }));
+
+        var preflight = service.ValidateSelection(job, new[] { m1, m2 }, new CutOrderOptions());
+        Assert.True(preflight.HasDuplicateEndpoints);
+        Assert.Contains("K8 #1", preflight.DuplicateEndpoints[0].ProfileNames);
+
+        var dispatchRes = await service.DispatchBatchAsync(job, new[] { m1, m2 }, new CutOrderOptions());
+        Assert.True(dispatchRes.BlockedByDuplicateEndpoints);
+        Assert.Equal(0, sendCalls);
+    }
+
+    [Fact]
+    public void MultiCutterDispatch_TwoDimensionalMaxCuttingLimits_DetectsBothCarriageWidthAndFeedLength()
+    {
+        // Sheet 320 x 480 mm portrait -> with Rotate90CW becomes Machine Width (X feed) = 480 mm, Machine Height (Y carriage) = 320 mm
+        var paper = new PaperSheet { Name = "SRA3", WidthMm = 320.0, HeightMm = 480.0 };
+        var job = TestPatternFactory.CreateSquare50x50Job(paper, new RegistrationMarkSpec(), 20, 20, 50);
+
+        var fitsMachine = MachineProfile.CreateDefaultCcdA4Profile();
+        fitsMachine.ProfileName = "A3+ Cutter";
+        fitsMachine.PortraitFeedMode = "Rotate90CW";
+        fitsMachine.MaxCarriageWidthMm = 330.0;
+        fitsMachine.MaxFeedLengthMm = 490.0;
+        fitsMachine.Connection.IpAddress = "192.168.1.11";
+
+        var shortTrayMachine = MachineProfile.CreateDefaultCcdA4Profile();
+        shortTrayMachine.ProfileName = "A4 Length Cutter";
+        shortTrayMachine.PortraitFeedMode = "Rotate90CW";
+        shortTrayMachine.MaxCarriageWidthMm = 330.0;
+        shortTrayMachine.MaxFeedLengthMm = 430.0; // 480 > 430 -> exceeds X feed length!
+        shortTrayMachine.Connection.IpAddress = "192.168.1.12";
+
+        var service = new PrintCutStudio.Drivers.Transport.MultiCutterDispatchService();
+        var preflight0 = service.ValidateSelection(job, new[] { fitsMachine, shortTrayMachine }, new CutOrderOptions { FeedRotationCwDegrees = 0 });
+        Assert.Single(preflight0.StrictlyReadyProfiles);
+        Assert.Equal("A3+ Cutter", preflight0.StrictlyReadyProfiles[0].ProfileName);
+        Assert.Single(preflight0.OversizedProfiles);
+        Assert.Equal("A4 Length Cutter", preflight0.OversizedProfiles[0].Profile.ProfileName);
+
+        // Now rotate feed 90° CW -> Machine Carriage Y becomes 480 mm (> 330 mm on BOTH machines!)
+        var preflight90 = service.ValidateSelection(job, new[] { fitsMachine, shortTrayMachine }, new CutOrderOptions { FeedRotationCwDegrees = 90 });
+        Assert.Empty(preflight90.StrictlyReadyProfiles);
+        Assert.Equal(2, preflight90.OversizedProfiles.Count);
+    }
+
+    [Fact]
+    public async Task MultiCutterDispatch_PartialNetworkFailure_RetriesOnlyFailedMachines()
+    {
+        var job = TestPatternFactory.CreateSquare50x50Job(PaperSheet.CreateDefaultA4(), new RegistrationMarkSpec(), 20, 20, 50);
+        var fleet = Enumerable.Range(1, 6).Select(i =>
+        {
+            var p = MachineProfile.CreateDefaultCcdA4Profile();
+            p.ProfileName = $"K8 #{i:00}";
+            p.Connection = new ConnectionProfile { Type = "TCP", IpAddress = $"192.168.1.{100 + i}", Port = 8080 };
+            return p;
+        }).ToList();
+
+        bool offlineRecovered = false;
+        var hitCounts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+
+        var service = new PrintCutStudio.Drivers.Transport.MultiCutterDispatchService(
+            transportFactory: _ => new MockCutterTransport((conn, bytes) =>
+            {
+                hitCounts.AddOrUpdate(conn.IpAddress, 1, (_, c) => c + 1);
+                bool isOfflineUnit = conn.IpAddress is "192.168.1.102" or "192.168.1.105";
+                if (isOfflineUnit && !offlineRecovered)
+                    return new PrintCutStudio.Drivers.Transport.TransportSendResult(false, 0, Array.Empty<byte>(), "Timeout", TimeSpan.FromMilliseconds(5));
+
+                return new PrintCutStudio.Drivers.Transport.TransportSendResult(true, bytes.Length, Array.Empty<byte>(), "OK", TimeSpan.FromMilliseconds(2));
+            }));
+
+        // Pass 1: 4 succeed, 2 fail
+        var firstRun = await service.DispatchBatchAsync(job, fleet, new CutOrderOptions());
+        Assert.Equal(4, firstRun.SucceededCount);
+        Assert.Equal(2, firstRun.FailedCount);
+
+        // Operator turns on the 2 failed machines and retries ONLY the failed subset
+        offlineRecovered = true;
+        var failedOnly = firstRun.Items
+            .Where(i => i.State == PrintCutStudio.Drivers.Transport.MachineDispatchState.Failed)
+            .Select(i => i.Profile)
+            .ToList();
+        Assert.Equal(2, failedOnly.Count);
+
+        var retryRun = await service.DispatchBatchAsync(job, failedOnly, new CutOrderOptions());
+        Assert.Equal(2, retryRun.SucceededCount);
+        Assert.Equal(0, retryRun.FailedCount);
+
+        // Verify the 4 healthy machines were NEVER sent duplicate cut jobs!
+        Assert.Equal(1, hitCounts["192.168.1.101"]);
+        Assert.Equal(1, hitCounts["192.168.1.103"]);
+        Assert.Equal(2, hitCounts["192.168.1.102"]);
+        Assert.Equal(2, hitCounts["192.168.1.105"]);
+    }
+
+    [Fact]
+    public void ProfileClone_AutoIncrementsNameAndIpv4LastOctet_PreservingGroupProtocolsAnd2DSizeLimits()
+    {
+        var baseK8 = MachineProfile.CreateDefaultCcdA4Profile();
+        baseK8.ProfileName = "K8 Pro 01";
+        baseK8.GroupName = "Dàn K8 Tầng 1";
+        baseK8.IsDefault = true;
+        baseK8.MaxCarriageWidthMm = 330.0;
+        baseK8.MaxFeedLengthMm = 490.0;
+        baseK8.Connection = new ConnectionProfile { Type = "TCP", IpAddress = "192.168.1.201", Port = 8080 };
+        baseK8.SetProtocolForMarkType(RegistrationMarkType.CornerL, new ProtocolProfile { PenUpCmd = "U{x},{y} ", PenDownCmd = "D{x},{y} " });
+
+        var list = new List<MachineProfile> { baseK8 };
+        var clone2 = baseK8.CreateIncrementedClone(list);
+        list.Add(clone2);
+        var clone3 = clone2.CreateIncrementedClone(list);
+
+        Assert.False(clone2.IsDefault);
+        Assert.Equal("K8 Pro 02", clone2.ProfileName);
+        Assert.Equal("192.168.1.202", clone2.Connection.IpAddress);
+        Assert.Equal(8080, clone2.Connection.Port);
+        Assert.Equal("Dàn K8 Tầng 1", clone2.GroupName);
+        Assert.Equal(330.0, clone2.MaxCarriageWidthMm);
+        Assert.Equal(490.0, clone2.MaxFeedLengthMm);
+        Assert.True(clone2.HasProtocolForMarkType(RegistrationMarkType.Circle));
+        Assert.True(clone2.HasProtocolForMarkType(RegistrationMarkType.CornerL));
+
+        Assert.Equal("K8 Pro 03", clone3.ProfileName);
+        Assert.Equal("192.168.1.203", clone3.Connection.IpAddress);
+    }
 }

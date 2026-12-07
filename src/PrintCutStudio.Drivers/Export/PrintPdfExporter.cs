@@ -250,7 +250,8 @@ public static class PrintPdfExporter
         float originScreenX = 0f,
         float originScreenY = -1f,
         bool highQuality = true,
-        SKPaint? reusablePaint = null)
+        SKPaint? reusablePaint = null,
+        bool clipToCutBounds = false)
     {
         // When originScreenY < 0 (PDF mode), origin is at bottom-left of page (0, paper.HeightMm * unitsPerMm)
         float baseOriginY = originScreenY < 0 ? (float)(paper.HeightMm * unitsPerMm) : originScreenY;
@@ -263,6 +264,19 @@ public static class PrintPdfExporter
         int deg = (((int)Math.Round(placement.RotationDegrees)) % 360 + 360) % 360;
 
         canvas.Save();
+
+        if (clipToCutBounds)
+        {
+            var (cMinX, cMinY, cMaxX, cMaxY) = placement.GetCutBoundsMm();
+            if (cMaxX > cMinX && cMaxY > cMinY)
+            {
+                float clipLeft = originScreenX + (float)((paper.MarginLeftMm + cMinX) * unitsPerMm);
+                float clipRight = originScreenX + (float)((paper.MarginLeftMm + cMaxX) * unitsPerMm);
+                float clipTop = baseOriginY - (float)((paper.MarginBottomMm + cMaxY) * unitsPerMm);
+                float clipBottom = baseOriginY - (float)((paper.MarginBottomMm + cMinY) * unitsPerMm);
+                canvas.ClipRect(new SKRect(clipLeft, clipTop, clipRight, clipBottom), SKClipOperation.Intersect, antialias: highQuality);
+            }
+        }
 
         switch (deg)
         {

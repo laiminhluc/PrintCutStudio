@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -8,24 +9,98 @@ using PrintCutStudio.Drivers.Export;
 using PrintCutStudio.Drivers.Generation;
 using PrintCutStudio.Drivers.Models;
 using PrintCutStudio.Drivers.Profiles;
+using PrintCutStudio.Drivers.Transport;
 
 namespace PrintCutStudio.App.ViewModels;
 
+public partial class FleetMachineItem : ObservableObject
+{
+    private readonly Action<FleetMachineItem> _onCheckChanged;
+
+    public MachineProfile Profile { get; set; }
+
+    [ObservableProperty] private bool _isChecked;
+    [ObservableProperty] private string _statusText = "Sẵn sàng";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStatusReady))]
+    [NotifyPropertyChangedFor(nameof(IsStatusWarning))]
+    [NotifyPropertyChangedFor(nameof(IsStatusError))]
+    [NotifyPropertyChangedFor(nameof(IsStatusSuccess))]
+    [NotifyPropertyChangedFor(nameof(IsStatusSending))]
+    private string _statusKind = "Ready";
+
+    [ObservableProperty] private bool _canQuickImportMissingMark;
+
+    public FleetMachineItem(MachineProfile profile, bool isChecked, Action<FleetMachineItem> onCheckChanged)
+    {
+        Profile = profile;
+        _isChecked = isChecked;
+        _onCheckChanged = onCheckChanged;
+    }
+
+    partial void OnIsCheckedChanged(bool value) => _onCheckChanged(this);
+
+    public string DisplayName => Profile.ToolbarDisplayName;
+    public string GroupBadgeText => string.IsNullOrWhiteSpace(Profile.GroupName) ? string.Empty : Profile.GroupName.Trim();
+    public bool HasGroupBadge => !string.IsNullOrWhiteSpace(Profile.GroupName);
+    public string EndpointText => Profile.EndpointDisplayText;
+
+    public string SizeLimitText
+    {
+        get
+        {
+            bool hasW = Profile.MaxCarriageWidthMm > 1.0;
+            bool hasL = Profile.MaxFeedLengthMm > 1.0;
+            if (hasW && hasL) return $"Khổ tối đa: {Profile.MaxCarriageWidthMm:0.#}×{Profile.MaxFeedLengthMm:0.#} mm";
+            if (hasW) return $"Ngang tối đa: {Profile.MaxCarriageWidthMm:0.#} mm";
+            if (hasL) return $"Dài tối đa: {Profile.MaxFeedLengthMm:0.#} mm";
+            return "Khổ: Không giới hạn";
+        }
+    }
+
+    public bool IsStatusReady => StatusKind == "Ready";
+    public bool IsStatusWarning => StatusKind == "Oversized";
+    public bool IsStatusError => StatusKind is "MissingMark" or "DuplicateEndpoint" or "Failed";
+    public bool IsStatusSuccess => StatusKind == "Succeeded";
+    public bool IsStatusSending => StatusKind == "Sending";
+
+    public void RefreshProfileMetadata()
+    {
+        OnPropertyChanged(nameof(DisplayName));
+        OnPropertyChanged(nameof(GroupBadgeText));
+        OnPropertyChanged(nameof(HasGroupBadge));
+        OnPropertyChanged(nameof(EndpointText));
+        OnPropertyChanged(nameof(SizeLimitText));
+    }
+}
+
 public partial class CutOrderPreviewViewModel : ObservableObject
 {
+    public const string AllGroupsLabel = "Tất cả nhóm";
+
     public sealed record ModeOption(CutOrderMode Mode, string Label);
     public sealed record CornerOption(CutStartCorner Corner, string Label);
     public sealed record PassOption(int Passes, string Label);
     public sealed record SpeedOption(double Multiplier, string Label);
 
     private readonly CutJob _sourceJob;
-    private readonly MachineProfile _profile;
+    private readonly ProfileRepository _profileRepository;
     private readonly ProfileCommandGenerator _generator = new();
+    private readonly MultiCutterDispatchService _dispatchService = new();
+    private readonly Action<CutOrderOptions>? _onSaveOptions;
+    private readonly Action? _onBeforeFirstDispatch;
+    private bool _suppressSelectionCallback;
+    private bool _hasTriggeredAutoSave;
+    private CancellationTokenSource? _dispatchCts;
 
     public NestedSheet? SourceSheet { get; }
     public IReadOnlyDictionary<Guid, ArtworkRenderAsset>? ArtworkAssets { get; }
     public PaperSheet SourcePaper => _sourceJob.Paper;
     public RegistrationMarkSpec SourceMarks => _sourceJob.RegistrationMarks;
+
+    public ObservableCollection<FleetMachineItem> AllMachines { get; } = new();
+    public ObservableCollection<FleetMachineItem> FilteredMachines { get; } = new();
+    public ObservableCollection<string> GroupFilterOptions { get; } = new();
 
     public IReadOnlyList<ModeOption> ModeOptions { get; } = new[]
     {
@@ -59,8 +134,12 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         new SpeedOption(10.0, "10x")
     };
 
-    public string MachineHeaderText { get; }
+    [ObservableProperty] private string _machineHeaderText = "Chưa có máy cắt";
     public string FeedDirectionBanner { get; private set; } = string.Empty;
+
+    [ObservableProperty] private FleetMachineItem? _previewMachine;
+    [ObservableProperty] private string _selectedGroupFilter = AllGroupsLabel;
+    [ObservableProperty] private string _searchQuery = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsStripModeSelected))]
@@ -71,7 +150,75 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [ObservableProperty] private bool _cutInnerHolesFirst;
     [ObservableProperty] private bool _optimizeClosedStartPoint;
     [ObservableProperty] private int _cutPasses;
-    [ObservableProperty] private bool _skipPreviewDialogOnCut;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SLineStatusBadgeText))]
+    private bool _disableSLineForThisCut;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotDispatching))]
+    [NotifyPropertyChangedFor(nameof(SendButtonLabel))]
+    private bool _isDispatching;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RetryFailedButtonLabel))]
+    private int _failedMachineCount;
+
+    [ObservableProperty] private string _fleetSummaryText = "0 máy được chọn";
+    [ObservableProperty] private string _lastDispatchSummary = string.Empty;
+    [ObservableProperty] private bool _hasCompletedAtLeastOneBatch;
+
+    public bool IsNotDispatching => !IsDispatching;
+    public bool HasFailedMachines => FailedMachineCount > 0 && !IsDispatching;
+    public string RetryFailedButtonLabel => $"↻ Gửi lại {FailedMachineCount} máy lỗi";
+    public string CloseButtonLabel => HasCompletedAtLeastOneBatch ? "Đóng" : "Hủy";
+    public bool HasNoMachines => AllMachines.Count == 0;
+
+    public string SendButtonLabel
+    {
+        get
+        {
+            if (IsDispatching)
+                return "Đang gửi lệnh...";
+            int count = AllMachines.Count(m => m.IsChecked);
+            if (count <= 0)
+                return "Chọn máy để cắt";
+            return count == 1
+                ? "Bắt đầu cắt ngay (1 máy)"
+                : $"Gửi lệnh cắt đồng loạt ({count} máy)";
+        }
+    }
+
+    public bool HasSLinePaths => SourceSheet?.SharedCutPathsMm is { Count: > 0 };
+
+    public string SLineOverrideCheckboxLabel
+        => SourceSheet?.GeneratedMode == NestingMode.GridSharedCut
+            ? "Tắt cắt thẳng kẻ ô — cắt vòng kín thường cho lần cắt này"
+            : "Tắt S-Line — cắt vòng kín thường cho lần cắt này";
+
+    public string SLineStatusBadgeText
+    {
+        get
+        {
+            if (!HasSLinePaths || SourceSheet == null)
+                return string.Empty;
+
+            int sharedCount = SourceSheet.SharedCutPathsMm!.Count;
+            int closedCount = SourceSheet.Placements.Sum(p => p.CutPathsMm.Count);
+            bool isStraightGrid = SourceSheet.GeneratedMode == NestingMode.GridSharedCut;
+
+            if (DisableSLineForThisCut)
+            {
+                return isStraightGrid
+                    ? $"Đang tạm tắt Cắt thẳng kẻ ô — cắt vòng kín thường ({closedCount} vòng kín) cho lần cắt này"
+                    : $"Đang tạm tắt S-Line — cắt vòng kín thường ({closedCount} vòng kín) cho lần cắt này";
+            }
+
+            return isStraightGrid
+                ? $"⚡ Đang dùng Cắt thẳng kẻ ô: {sharedCount} đường thẳng (giảm từ {closedCount} vòng kín)"
+                : $"⚡ Đang dùng Cắt liên tục S-Line: {sharedCount} nét liền (giảm từ {closedCount} vòng kín)";
+        }
+    }
 
     // Transient per-cut feed rotation (0 / 90 / 180 / 270 CW) — always starts at 0° on dialog open!
     [ObservableProperty]
@@ -96,18 +243,18 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(StepProgressLabel))]
     private int _totalSteps;
 
-    // Stats readout
+    // Stats readout (projected for PreviewMachine)
     [ObservableProperty] private string _pathCountText = "0";
     [ObservableProperty] private string _cutLengthText = "0.00 m";
     [ObservableProperty] private string _penUpTravelText = "0.00 m";
     [ObservableProperty] private string _feedBacktrackText = "0.00 m";
     [ObservableProperty] private string _statusBannerText = string.Empty;
 
-    // Right-pane Placement Guide readout & carriage-width warning
+    // Right-pane Placement Guide readout & 2D machine dimension limit warning
     [ObservableProperty] private string _placementEdgeInstruction = string.Empty;
     [ObservableProperty] private string _placementSizeSummary = string.Empty;
-    [ObservableProperty] private bool _isExceedingCarriageWidth;
-    [ObservableProperty] private string _carriageWidthWarningText = string.Empty;
+    [ObservableProperty] private bool _isExceedingMachineSize;
+    [ObservableProperty] private string _machineSizeWarningText = string.Empty;
 
     public bool IsStripModeSelected => SelectedMode == CutOrderMode.StripMode;
     public bool IsRotation0 => FeedRotationCwDegrees == 0;
@@ -126,35 +273,29 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     public PaperSheet MachinePaper { get; private set; }
     public CutOrderOptimizationResult OptimizationResult { get; private set; }
     public int TotalCcwSteps { get; private set; }
-    /// <summary>Clockwise rotation (0 / 90 / 180 / 270) to apply to the original printed sheet artwork so it aligns 1:1 with Physical Feed View.</summary>
     public int VisualSheetCwDegrees { get; private set; }
-    public double MaxCarriageWidthMm => _profile.MaxCarriageWidthMm;
-    public string ProfileName => _profile.ProfileName;
 
     public event EventHandler? SimulationRenderRequested;
     public event EventHandler? PlaybackStateChanged;
+    public event EventHandler? RequestCloseSingleSuccess;
 
     public CutOrderPreviewViewModel(
         CutJob sourceJob,
-        MachineProfile profile,
+        ProfileRepository profileRepository,
         CutOrderOptions initialOptions,
         NestedSheet? sourceSheet = null,
-        IReadOnlyDictionary<Guid, ArtworkRenderAsset>? artworkAssets = null)
+        IReadOnlyDictionary<Guid, ArtworkRenderAsset>? artworkAssets = null,
+        Action<CutOrderOptions>? onSaveOptions = null,
+        Action? onBeforeFirstDispatch = null)
     {
         _sourceJob = sourceJob ?? throw new ArgumentNullException(nameof(sourceJob));
-        _profile = profile ?? throw new ArgumentNullException(nameof(profile));
+        _profileRepository = profileRepository ?? throw new ArgumentNullException(nameof(profileRepository));
         SourceSheet = sourceSheet;
         ArtworkAssets = artworkAssets;
+        _onSaveOptions = onSaveOptions;
+        _onBeforeFirstDispatch = onBeforeFirstDispatch;
 
         var opts = (initialOptions ?? new CutOrderOptions()).Clone();
-
-        string endpoint = profile.Connection.Type.ToUpperInvariant() switch
-        {
-            "COM" => $"COM {profile.Connection.ComPort}",
-            "RAW_PRINTER" => profile.Connection.WindowsPrinterName,
-            _ => $"{profile.Connection.IpAddress}:{profile.Connection.Port}"
-        };
-        MachineHeaderText = $"{profile.ToolbarDisplayName} · {endpoint}";
 
         _selectedMode = opts.Mode;
         _selectedStartCorner = opts.StartCorner;
@@ -162,8 +303,6 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         _cutInnerHolesFirst = opts.CutInnerHolesFirst;
         _optimizeClosedStartPoint = opts.OptimizeClosedStartPoint;
         _cutPasses = Math.Clamp(opts.CutPasses, 1, 3);
-        _skipPreviewDialogOnCut = opts.SkipPreviewDialogOnCut;
-        // Always start at 0° on every new preview dialog open so a previous emergency rotation never leaks into the next job!
         _feedRotationCwDegrees = 0;
 
         MachinePaper = sourceJob.Paper.Clone();
@@ -173,8 +312,20 @@ public partial class CutOrderPreviewViewModel : ObservableObject
             new CutOrderMetrics(0, 0, 0, 0, 0),
             new PointMm(0, 0));
 
+        ReloadFleetProfiles(opts.LastSelectedProfileNames, preferredPreviewName: null);
         RecomputePreview(resetToFullView: true);
     }
+
+    private MachineProfile ActivePreviewProfile
+        => PreviewMachine?.Profile
+           ?? AllMachines.FirstOrDefault(m => m.IsChecked)?.Profile
+           ?? AllMachines.FirstOrDefault()?.Profile
+           ?? MachineProfile.CreateDefaultCcdA4Profile();
+
+    public CutJob BuildEffectiveCutJob()
+        => DisableSLineForThisCut && SourceSheet != null
+            ? SourceSheet.ToCutJob(_sourceJob.Name, useSharedPaths: false)
+            : _sourceJob;
 
     public CutOrderOptions BuildOptions() => new()
     {
@@ -184,23 +335,523 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         CutInnerHolesFirst = CutInnerHolesFirst,
         OptimizeClosedStartPoint = OptimizeClosedStartPoint,
         CutPasses = Math.Clamp(CutPasses, 1, 3),
-        SkipPreviewDialogOnCut = SkipPreviewDialogOnCut,
+        SkipPreviewDialogOnCut = false,
+        LastSelectedProfileNames = AllMachines.Where(m => m.IsChecked).Select(m => m.Profile.ProfileName).ToList(),
         FeedRotationCwDegrees = FeedRotationCwDegrees
     };
 
-    [RelayCommand]
-    private void SetFeedRotation(string? degreesText)
+    private void ReloadFleetProfiles(IReadOnlyCollection<string>? checkedNames, string? preferredPreviewName)
     {
-        if (int.TryParse(degreesText, out int deg))
-            FeedRotationCwDegrees = ((deg % 360) + 360) % 360;
+        _suppressSelectionCallback = true;
+        try
+        {
+            var profiles = _profileRepository.LoadAll();
+            var checkedSet = new HashSet<string>(
+                checkedNames ?? Array.Empty<string>(),
+                StringComparer.OrdinalIgnoreCase);
+
+            // If no previous selection matches any existing profile, pre-select the Default machine (or the first available machine)
+            if (!profiles.Any(p => checkedSet.Contains(p.ProfileName)))
+            {
+                var def = profiles.FirstOrDefault(p => p.IsDefault) ?? profiles.FirstOrDefault();
+                if (def != null)
+                    checkedSet.Add(def.ProfileName);
+            }
+
+            AllMachines.Clear();
+            foreach (var p in profiles)
+            {
+                bool check = checkedSet.Contains(p.ProfileName);
+                AllMachines.Add(new FleetMachineItem(p, check, OnMachineItemCheckedChanged));
+            }
+
+            // Rebuild group filter options
+            string prevGroup = SelectedGroupFilter;
+            GroupFilterOptions.Clear();
+            GroupFilterOptions.Add(AllGroupsLabel);
+            foreach (var grp in profiles
+                         .Select(p => p.GroupName?.Trim())
+                         .Where(g => !string.IsNullOrWhiteSpace(g))
+                         .Distinct(StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(g => g))
+            {
+                GroupFilterOptions.Add(grp!);
+            }
+
+            SelectedGroupFilter = GroupFilterOptions.Contains(prevGroup) ? prevGroup : AllGroupsLabel;
+            OnPropertyChanged(nameof(HasNoMachines));
+
+            ApplyMachineFilter();
+
+            PreviewMachine = AllMachines.FirstOrDefault(m =>
+                                 !string.IsNullOrWhiteSpace(preferredPreviewName) &&
+                                 string.Equals(m.Profile.ProfileName, preferredPreviewName, StringComparison.OrdinalIgnoreCase))
+                             ?? AllMachines.FirstOrDefault(m => m.IsChecked)
+                             ?? AllMachines.FirstOrDefault();
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
+        }
+
+        RefreshFleetPreflightStates();
     }
+
+    private void ApplyMachineFilter()
+    {
+        string q = (SearchQuery ?? string.Empty).Trim();
+        bool filterGroup = !string.IsNullOrWhiteSpace(SelectedGroupFilter) &&
+                           !string.Equals(SelectedGroupFilter, AllGroupsLabel, StringComparison.OrdinalIgnoreCase);
+
+        FilteredMachines.Clear();
+        foreach (var item in AllMachines)
+        {
+            if (filterGroup && !string.Equals(item.Profile.GroupName?.Trim(), SelectedGroupFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (!string.IsNullOrEmpty(q) &&
+                !item.Profile.ProfileName.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !item.EndpointText.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !(item.Profile.GroupName ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            FilteredMachines.Add(item);
+        }
+    }
+
+    private void OnMachineItemCheckedChanged(FleetMachineItem item)
+    {
+        if (_suppressSelectionCallback)
+            return;
+
+        if (item.IsChecked && PreviewMachine == null)
+            PreviewMachine = item;
+
+        RefreshFleetPreflightStates();
+    }
+
+    private void RefreshFleetPreflightStates()
+    {
+        var job = BuildEffectiveCutJob();
+        var opts = BuildOptions();
+        var markType = job.RegistrationMarks.Type;
+        string markLabel = markType == RegistrationMarkType.CornerL ? "Bon chữ L" : "Bon tròn Ø5mm";
+
+        var checkedMachines = AllMachines.Where(m => m.IsChecked).ToList();
+        var endpointCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in checkedMachines)
+        {
+            string key = m.Profile.GetNormalizedEndpointKey();
+            endpointCounts[key] = endpointCounts.TryGetValue(key, out int c) ? c + 1 : 1;
+        }
+
+        int readyChecked = 0;
+        int warnChecked = 0;
+        int blockedChecked = 0;
+
+        foreach (var item in AllMachines)
+        {
+            bool hasMarkProto = item.Profile.HasProtocolForMarkType(markType);
+            item.CanQuickImportMissingMark = !hasMarkProto;
+
+            if (item.IsChecked && endpointCounts.TryGetValue(item.Profile.GetNormalizedEndpointKey(), out int epCount) && epCount > 1)
+            {
+                item.StatusKind = "DuplicateEndpoint";
+                item.StatusText = "⛔ Trùng IP/Cổng với máy đang chọn!";
+                blockedChecked++;
+                continue;
+            }
+
+            if (!hasMarkProto)
+            {
+                item.StatusKind = "MissingMark";
+                item.StatusText = $"❌ Thiếu cấu hình {markLabel}";
+                if (item.IsChecked) blockedChecked++;
+                continue;
+            }
+
+            var machinePaper = ProfileCommandGenerator.TransformPaperForMachineFeed(
+                job.Paper, item.Profile.PortraitFeedMode, opts.FeedRotationCwDegrees);
+            var (overW, overL, _, _, limitWarn) = item.Profile.EvaluateMachineSheetLimits(machinePaper);
+            if (overW || overL)
+            {
+                item.StatusKind = "Oversized";
+                item.StatusText = $"⚠ {limitWarn}";
+                if (item.IsChecked) warnChecked++;
+                continue;
+            }
+
+            item.StatusKind = "Ready";
+            item.StatusText = item.IsChecked ? "● Đã chọn — Sẵn sàng" : "Sẵn sàng";
+            if (item.IsChecked) readyChecked++;
+        }
+
+        FailedMachineCount = 0;
+        OnPropertyChanged(nameof(HasFailedMachines));
+        OnPropertyChanged(nameof(SendButtonLabel));
+
+        if (checkedMachines.Count == 0)
+        {
+            FleetSummaryText = $"Chưa chọn máy nào (Tổng {AllMachines.Count} máy)";
+        }
+        else
+        {
+            string extra = blockedChecked > 0
+                ? $" · {blockedChecked} lỗi cấu hình"
+                : (warnChecked > 0 ? $" · {warnChecked} vượt khổ" : " · Tất cả hợp lệ");
+            FleetSummaryText = $"Đã chọn {checkedMachines.Count}/{AllMachines.Count} máy{extra}";
+        }
+    }
+
+    partial void OnPreviewMachineChanged(FleetMachineItem? value) => RecomputePreview(resetToFullView: false);
+    partial void OnSelectedGroupFilterChanged(string value) => ApplyMachineFilter();
+    partial void OnSearchQueryChanged(string value) => ApplyMachineFilter();
 
     partial void OnSelectedModeChanged(CutOrderMode value) => RecomputePreview(resetToFullView: true);
     partial void OnSelectedStartCornerChanged(CutStartCorner value) => RecomputePreview(resetToFullView: true);
     partial void OnCutInnerHolesFirstChanged(bool value) => RecomputePreview(resetToFullView: true);
     partial void OnOptimizeClosedStartPointChanged(bool value) => RecomputePreview(resetToFullView: true);
     partial void OnCutPassesChanged(int value) => RecomputePreview(resetToFullView: true);
-    partial void OnFeedRotationCwDegreesChanged(int value) => RecomputePreview(resetToFullView: true);
+
+    partial void OnDisableSLineForThisCutChanged(bool value)
+    {
+        RefreshFleetPreflightStates();
+        RecomputePreview(resetToFullView: true);
+    }
+
+    partial void OnFeedRotationCwDegreesChanged(int value)
+    {
+        RefreshFleetPreflightStates();
+        RecomputePreview(resetToFullView: true);
+    }
+
+    [RelayCommand]
+    private void SetFeedRotation(string? degParam)
+    {
+        if (int.TryParse(degParam, out int deg))
+        {
+            int normalized = ((deg % 360) + 360) % 360;
+            if (normalized is 0 or 90 or 180 or 270 && FeedRotationCwDegrees != normalized)
+                FeedRotationCwDegrees = normalized;
+        }
+    }
+
+    [RelayCommand]
+    private void SelectVisibleMachines()
+    {
+        if (IsDispatching) return;
+        _suppressSelectionCallback = true;
+        try
+        {
+            foreach (var item in FilteredMachines)
+                item.IsChecked = true;
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
+        }
+        RefreshFleetPreflightStates();
+    }
+
+    [RelayCommand]
+    private void ClearVisibleSelection()
+    {
+        if (IsDispatching) return;
+        _suppressSelectionCallback = true;
+        try
+        {
+            foreach (var item in FilteredMachines)
+                item.IsChecked = false;
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
+        }
+        RefreshFleetPreflightStates();
+    }
+
+    [RelayCommand]
+    private void OpenProfileManagerInDialog()
+    {
+        if (IsDispatching) return;
+
+        var checkedNames = AllMachines.Where(m => m.IsChecked).Select(m => m.Profile.ProfileName).ToList();
+        string? previewName = PreviewMachine?.Profile.ProfileName;
+
+        var vm = new ProfileManagerViewModel(_profileRepository, previewName);
+        var window = new Views.ProfileManagerWindow(vm)
+        {
+            Owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive) ?? Application.Current?.MainWindow
+        };
+        window.ShowDialog();
+
+        ReloadFleetProfiles(checkedNames, vm.LastSavedProfileName ?? previewName);
+        RecomputePreview(resetToFullView: false);
+    }
+
+    [RelayCommand]
+    private void AddNewMachineFromPlt()
+    {
+        if (IsDispatching) return;
+
+        var checkedNames = AllMachines.Where(m => m.IsChecked).Select(m => m.Profile.ProfileName).ToList();
+        var vm = new ImportProfileFromPltViewModel(_profileRepository);
+        var window = new Views.ImportProfileFromPltWindow(vm)
+        {
+            Owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive) ?? Application.Current?.MainWindow
+        };
+
+        if (window.ShowDialog() == true && vm.SavedProfile != null)
+        {
+            checkedNames.Add(vm.SavedProfile.ProfileName);
+            ReloadFleetProfiles(checkedNames, vm.SavedProfile.ProfileName);
+            RecomputePreview(resetToFullView: false);
+        }
+    }
+
+    [RelayCommand]
+    private void QuickImportMissingMark(FleetMachineItem? item)
+    {
+        if (item == null || IsDispatching)
+            return;
+
+        var markType = _sourceJob.RegistrationMarks.Type;
+        string markLabel = markType == RegistrationMarkType.CornerL ? "Bon góc chữ L" : "Bon tròn Ø5mm";
+
+        var dialog = new OpenFileDialog
+        {
+            Title = $"Chọn file .PLT mẫu được xuất với {markLabel} cho máy '{item.Profile.ProfileName}'",
+            Filter = "Plotter / Cut Files (*.plt;*.prn;*.hpgl;*.bin;*.txt)|*.plt;*.prn;*.hpgl;*.bin;*.txt|All Files (*.*)|*.*"
+        };
+
+        if (dialog.ShowDialog() != true)
+            return;
+
+        try
+        {
+            var analyzed = PltProfileAnalyzer.AnalyzeFile(dialog.FileName, item.Profile.ProfileName);
+            item.Profile.SetProtocolForMarkType(markType, analyzed.SuggestedProfile.Protocol);
+            _profileRepository.Save(item.Profile);
+
+            item.RefreshProfileMetadata();
+            RefreshFleetPreflightStates();
+            LastDispatchSummary = $"✓ Đã nạp cấu hình {markLabel} cho máy '{item.Profile.ProfileName}'!";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Không thể đọc file .PLT {markLabel}: {ex.Message}", "Lỗi", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    [RelayCommand]
+    private async Task StartDispatchAsync()
+    {
+        if (IsDispatching)
+            return;
+
+        var checkedItems = AllMachines.Where(m => m.IsChecked).ToList();
+        if (checkedItems.Count == 0)
+        {
+            MessageBox.Show(
+                AllMachines.Count == 0
+                    ? "Chưa có máy cắt nào trong danh sách. Hãy bấm '+ Thêm máy' ở cột bên trái để thêm máy cắt từ file .PLT."
+                    : "Vui lòng tích chọn ít nhất 1 máy cắt ở cột bên trái trước khi gửi lệnh.",
+                "Chưa chọn máy cắt",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        var effectiveJob = BuildEffectiveCutJob();
+        var opts = BuildOptions();
+        var preflight = _dispatchService.ValidateSelection(effectiveJob, checkedItems.Select(i => i.Profile).ToList(), opts);
+
+        // 1. Hard block on duplicate physical IP:Port / COM / Printer among selected machines
+        if (preflight.HasDuplicateEndpoints)
+        {
+            var conflictLines = preflight.DuplicateEndpoints
+                .Select(c => $"• {c.EndpointDisplay}: {string.Join(", ", c.ProfileNames)}");
+            MessageBox.Show(
+                "Phát hiện các máy đang tích chọn dùng trùng địa chỉ kết nối vật lý:\n\n" +
+                string.Join("\n", conflictLines) +
+                "\n\nVui lòng bỏ tích máy trùng hoặc bấm '⚙ Quản lý máy' để sửa lại IP / Cổng trước khi gửi đồng loạt.",
+                "Chặn trùng địa chỉ kết nối",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            return;
+        }
+
+        // 2. Filter out machines missing current registration mark protocol
+        string markLabel = effectiveJob.RegistrationMarks.Type == RegistrationMarkType.CornerL ? "Bon chữ L" : "Bon tròn Ø5mm";
+        if (preflight.HasMissingMarkProtocols)
+        {
+            if (preflight.ProtocolReadyProfiles.Count == 0)
+            {
+                MessageBox.Show(
+                    $"Các máy đang chọn chưa có cấu hình cho {markLabel}.\nHãy bấm nút '+ Nạp .PLT' ngay trên dòng máy ở cột bên trái để nạp cấu hình {markLabel}.",
+                    "Thiếu cấu hình kiểu Bon cắt",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            string skippedNames = string.Join(", ", preflight.MissingMarkProtocolProfiles.Select(p => p.ProfileName));
+            var confirmSkipMark = MessageBox.Show(
+                $"Có {preflight.MissingMarkProtocolProfiles.Count} máy chưa có cấu hình {markLabel} ({skippedNames}) sẽ được bỏ qua.\n\n" +
+                $"Tiếp tục gửi lệnh cắt cho {preflight.ProtocolReadyProfiles.Count} máy hợp lệ còn lại?",
+                "Bỏ qua máy thiếu cấu hình Bon",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirmSkipMark != MessageBoxResult.Yes)
+                return;
+        }
+
+        // 3. Guard 2D cutting dimension limits (MaxCarriageWidthMm & MaxFeedLengthMm)
+        List<MachineProfile> targetProfiles;
+        if (preflight.HasOversizedProfiles)
+        {
+            var overLines = preflight.OversizedProfiles
+                .Take(8)
+                .Select(o => $"• {o.Profile.ProfileName}: {o.WarningText}");
+
+            if (preflight.StrictlyReadyProfiles.Count > 0)
+            {
+                var choice = MessageBox.Show(
+                    $"Có {preflight.OversizedProfiles.Count} máy bị vượt khổ cắt tối đa đã cài đặt:\n" +
+                    string.Join("\n", overLines) +
+                    $"\n\n• Bấm [Yes]: Chỉ gửi an toàn cho {preflight.StrictlyReadyProfiles.Count} máy vừa khổ (Khuyên dùng)\n" +
+                    $"• Bấm [No]: Vẫn ép gửi cho tất cả {preflight.ProtocolReadyProfiles.Count} máy\n" +
+                    "• Bấm [Cancel]: Hủy để kiểm tra lại hướng xoay giấy",
+                    "Cảnh báo vượt khổ máy cắt",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Warning);
+
+                if (choice == MessageBoxResult.Cancel)
+                    return;
+
+                targetProfiles = choice == MessageBoxResult.Yes
+                    ? preflight.StrictlyReadyProfiles.ToList()
+                    : preflight.ProtocolReadyProfiles.ToList();
+            }
+            else
+            {
+                var choice = MessageBox.Show(
+                    "Khổ giấy nạp hiện tại vượt quá giới hạn khổ cắt tối đa của máy đã chọn:\n\n" +
+                    string.Join("\n", overLines) +
+                    "\n\nBạn có chắc chắn vẫn muốn gửi lệnh cắt này không?",
+                    "Cảnh báo vượt khổ máy cắt",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (choice != MessageBoxResult.Yes)
+                    return;
+
+                targetProfiles = preflight.ProtocolReadyProfiles.ToList();
+            }
+        }
+        else
+        {
+            targetProfiles = preflight.StrictlyReadyProfiles.ToList();
+        }
+
+        if (targetProfiles.Count == 0)
+            return;
+
+        // Persist options & auto-save project once before firing fleet dispatch
+        _onSaveOptions?.Invoke(opts);
+        if (!_hasTriggeredAutoSave)
+        {
+            _hasTriggeredAutoSave = true;
+            _onBeforeFirstDispatch?.Invoke();
+        }
+
+        bool isSingleMachineCall = checkedItems.Count == 1 && targetProfiles.Count == 1;
+        await ExecuteFleetBatchAsync(effectiveJob, opts, targetProfiles, autoCloseOnSingleSuccess: isSingleMachineCall);
+    }
+
+    [RelayCommand]
+    private async Task RetryFailedMachinesAsync()
+    {
+        if (IsDispatching)
+            return;
+
+        var failedProfiles = AllMachines
+            .Where(m => m.IsChecked && m.StatusKind == "Failed")
+            .Select(m => m.Profile)
+            .ToList();
+
+        if (failedProfiles.Count == 0)
+            return;
+
+        await ExecuteFleetBatchAsync(BuildEffectiveCutJob(), BuildOptions(), failedProfiles, autoCloseOnSingleSuccess: false);
+    }
+
+    [RelayCommand]
+    private void CancelDispatch()
+    {
+        _dispatchCts?.Cancel();
+    }
+
+    private async Task ExecuteFleetBatchAsync(
+        CutJob effectiveJob,
+        CutOrderOptions opts,
+        IReadOnlyList<MachineProfile> targetProfiles,
+        bool autoCloseOnSingleSuccess)
+    {
+        IsDispatching = true;
+        _dispatchCts?.Dispose();
+        _dispatchCts = new CancellationTokenSource();
+
+        var itemByName = AllMachines.ToDictionary(m => m.Profile.ProfileName, m => m, StringComparer.OrdinalIgnoreCase);
+        LastDispatchSummary = $"⏳ Đang mã hóa & gửi song song tới {targetProfiles.Count} máy cắt...";
+
+        try
+        {
+            var batchResult = await _dispatchService.DispatchBatchAsync(
+                effectiveJob,
+                targetProfiles,
+                opts,
+                onMachineProgress: progress =>
+                {
+                    Application.Current?.Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!itemByName.TryGetValue(progress.Profile.ProfileName, out var row))
+                            return;
+
+                        row.StatusText = progress.StatusText;
+                        row.StatusKind = progress.State switch
+                        {
+                            MachineDispatchState.Succeeded => "Succeeded",
+                            MachineDispatchState.Failed => "Failed",
+                            MachineDispatchState.Cancelled => "Failed",
+                            _ => "Sending"
+                        };
+                    });
+                },
+                maxConcurrency: 8,
+                cancellationToken: _dispatchCts.Token);
+
+            HasCompletedAtLeastOneBatch = true;
+            OnPropertyChanged(nameof(CloseButtonLabel));
+
+            LastDispatchSummary = batchResult.SummaryMessage;
+            FailedMachineCount = AllMachines.Count(m => m.IsChecked && m.StatusKind == "Failed");
+            OnPropertyChanged(nameof(HasFailedMachines));
+
+            if (autoCloseOnSingleSuccess && batchResult.SucceededCount == 1 && batchResult.FailedCount == 0)
+            {
+                RequestCloseSingleSuccess?.Invoke(this, EventArgs.Empty);
+            }
+        }
+        finally
+        {
+            IsDispatching = false;
+            OnPropertyChanged(nameof(HasFailedMachines));
+        }
+    }
 
     partial void OnStripWidthMmChanged(double value)
     {
@@ -231,16 +882,21 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     private void RecomputePreview(bool resetToFullView)
     {
         IsPlaying = false;
+        var profile = ActivePreviewProfile;
+        MachineHeaderText = AllMachines.Count == 0
+            ? "Chưa có máy cắt nào — bấm '+ Thêm máy' ở cột trái"
+            : $"Đang xem hệ quy chiếu: {profile.ToolbarDisplayName} · {profile.EndpointDisplayText}";
+
         var opts = BuildOptions();
-        var (machinePaper, result, _) = ProfileCommandGenerator.PrepareMachineSpacePreview(_sourceJob, _profile, opts);
+        var effectiveJob = BuildEffectiveCutJob();
+        var (machinePaper, result, _) = ProfileCommandGenerator.PrepareMachineSpacePreview(effectiveJob, profile, opts);
         MachinePaper = machinePaper;
         OptimizationResult = result;
 
-        TotalCcwSteps = ProfileCommandGenerator.ComputeTotalCcwSteps(_sourceJob.Paper, _profile.PortraitFeedMode, opts.FeedRotationCwDegrees);
-        // Exact visual CW rotation of original printed artwork so Bottom edge = machine X=0 and Bottom-Right = Home (0,0)
+        TotalCcwSteps = ProfileCommandGenerator.ComputeTotalCcwSteps(_sourceJob.Paper, profile.PortraitFeedMode, opts.FeedRotationCwDegrees);
         VisualSheetCwDegrees = ((3 - TotalCcwSteps) * 90 + 360) % 360;
 
-        string leadingEdgeDesc = VisualSheetCwDegrees switch
+        PlacementEdgeInstruction = VisualSheetCwDegrees switch
         {
             90 => "Mép PHẢI của bản thiết kế đưa vào máy trước",
             180 => "Mép TRÊN của bản thiết kế đưa vào máy trước (quay ngược đầu)",
@@ -248,17 +904,16 @@ public partial class CutOrderPreviewViewModel : ObservableObject
             _ => "Mép DƯỚI của bản thiết kế đưa vào máy trước (đặt xuôi chiều)"
         };
 
-        PlacementEdgeInstruction = leadingEdgeDesc;
         PlacementSizeSummary = $"Ngang thanh dao (Y): {machinePaper.HeightMm:0.#} mm  ·  Dài kéo giấy (X): {machinePaper.WidthMm:0.#} mm";
 
-        double limitY = _profile.MaxCarriageWidthMm;
-        IsExceedingCarriageWidth = limitY > 1.0 && machinePaper.HeightMm > limitY + 0.5;
-        CarriageWidthWarningText = IsExceedingCarriageWidth
-            ? $"⛔ Chiều ngang ({machinePaper.HeightMm:0.#} mm) vượt quá khổ thanh dao tối đa của '{_profile.ProfileName}' ({limitY:0.#} mm)! Có thể bị kẹt đầu cắt nếu gửi lệnh này."
+        var (overW, overL, _, _, limitWarn) = profile.EvaluateMachineSheetLimits(machinePaper);
+        IsExceedingMachineSize = overW || overL;
+        MachineSizeWarningText = IsExceedingMachineSize
+            ? $"⛔ Máy '{profile.ProfileName}': {limitWarn}!"
             : string.Empty;
 
         string rotTag = opts.FeedRotationCwDegrees == 0 ? "Chuẩn 0°" : $"Đã xoay {opts.FeedRotationCwDegrees}°";
-        FeedDirectionBanner = $"▼ Chiều nạp giấy ({rotTag}): Ngang {machinePaper.HeightMm:0.#} mm × Dài {machinePaper.WidthMm:0.#} mm · Góc Home: Dưới-Phải (0,0)";
+        FeedDirectionBanner = $"▼ [{profile.ProfileName}] ({rotTag}): Ngang {machinePaper.HeightMm:0.#} × Dài {machinePaper.WidthMm:0.#} mm · Home: Dưới-Phải (0,0)";
         OnPropertyChanged(nameof(FeedDirectionBanner));
 
         TotalSteps = result.OrderedPaths.Count;
@@ -276,8 +931,8 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         FeedBacktrackText = FormatMetricWithDelta(m.TotalFeedBacktrackMm, baseM.TotalFeedBacktrackMm);
 
         StatusBannerText = opts.Mode == CutOrderMode.None
-            ? "Chế độ None: cắt từng hàng 1 chiều từ góc đã chọn (không zíc-zắc, giữ nguyên điểm hạ dao) · tọa độ khớp 100% (0.00 mm)."
-            : $"Sẵn sàng cắt từ góc {(opts.StartCorner is CutStartCorner.LeadingHome or CutStartCorner.LeadingFar ? "ĐẦU TỜ (X=0)" : "CUỐI TỜ")} · tọa độ khớp 100% (0.00 mm).";
+            ? "Chế độ None: cắt từng hàng 1 chiều từ góc đã chọn (không zíc-zắc) · mã hóa riêng đúng Profile từng máy."
+            : $"Sẵn sàng cắt từ góc {(opts.StartCorner is CutStartCorner.LeadingHome or CutStartCorner.LeadingFar ? "ĐẦU TỜ (X=0)" : "CUỐI TỜ")} · mã hóa độc lập đúng hệ quy chiếu từng máy.";
 
         SimulationRenderRequested?.Invoke(this, EventArgs.Empty);
     }
@@ -337,12 +992,19 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [RelayCommand]
     private void SaveOrderedPlt()
     {
+        if (AllMachines.Count == 0)
+        {
+            MessageBox.Show("Hãy thêm ít nhất 1 máy cắt để xuất file .PLT đúng hệ quy chiếu máy.", "PrintCutStudio", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var profile = ActivePreviewProfile;
         string rotSuffix = FeedRotationCwDegrees == 0 ? string.Empty : $"_Rot{FeedRotationCwDegrees}";
         var dialog = new SaveFileDialog
         {
-            Title = "Lưu file .PLT đã sắp xếp thứ tự cắt",
+            Title = $"Lưu file .PLT theo hệ quy chiếu máy '{profile.ProfileName}'",
             Filter = "PLT Plotter File (*.plt)|*.plt|All Files (*.*)|*.*",
-            FileName = $"Cut_{ProfileRepository.SanitizeFileName(_profile.ProfileName)}_{SelectedMode}{rotSuffix}_{DateTime.Now:HHmmss}.plt"
+            FileName = $"Cut_{ProfileRepository.SanitizeFileName(profile.ProfileName)}_{SelectedMode}{rotSuffix}_{DateTime.Now:HHmmss}.plt"
         };
 
         if (dialog.ShowDialog() != true)
@@ -350,9 +1012,9 @@ public partial class CutOrderPreviewViewModel : ObservableObject
 
         try
         {
-            var payload = _generator.Generate(_sourceJob, _profile, BuildOptions());
+            var payload = _generator.Generate(BuildEffectiveCutJob(), profile, BuildOptions());
             File.WriteAllBytes(dialog.FileName, payload.RawBytes);
-            StatusBannerText = $"Đã lưu file .PLT ({payload.RawBytes.Length:N0} bytes): {Path.GetFileName(dialog.FileName)}";
+            StatusBannerText = $"Đã lưu file .PLT cho máy '{profile.ProfileName}' ({payload.RawBytes.Length:N0} bytes): {Path.GetFileName(dialog.FileName)}";
         }
         catch (Exception ex)
         {

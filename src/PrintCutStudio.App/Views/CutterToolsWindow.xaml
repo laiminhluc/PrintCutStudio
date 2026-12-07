@@ -12,10 +12,15 @@
 
     <StackPanel Margin="14">
 
-        <!-- 1. Active Machine Connection Check -->
+        <!-- 1. Target Machine Selection & Connection Check -->
         <Border Style="{StaticResource CardBorder}">
             <StackPanel>
-                <TextBlock Text="1. Kiểm tra kết nối máy cắt hiện tại" Style="{StaticResource SectionHeader}"/>
+                <TextBlock Text="1. Chọn máy cắt cần kiểm thử kỹ thuật" Style="{StaticResource SectionHeader}"/>
+                <ComboBox ItemsSource="{Binding Profiles}"
+                          SelectedItem="{Binding SelectedProfile}"
+                          DisplayMemberPath="DisplayNameWithDefault"
+                          Margin="0,0,0,8"
+                          ToolTip="Chọn chiếc máy cụ thể trong dàn máy cần test kết nối hoặc cắt ô vuông 50×50 mm"/>
                 <Border Background="{DynamicResource PanelBg}"
                         BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="1"

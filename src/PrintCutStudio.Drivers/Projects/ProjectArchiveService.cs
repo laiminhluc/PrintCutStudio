@@ -148,6 +148,8 @@ public sealed class ProjectArchiveService
                 IncludeInnerHoles = d.IncludeInnerHoles,
                 ShapeMode = d.ShapeMode,
                 CornerRadiusMm = d.CornerRadiusMm,
+                DetectedShape = d.DetectedShape,
+                DetectedCornerRadiusMm = d.DetectedCornerRadiusMm,
                 DetectedShapeLabel = d.DetectedShapeLabel,
                 CutContoursMm = d.CutContoursMm.Select(c => c.Clone()).ToList(),
                 OpaquePixelMask = null,
@@ -202,6 +204,7 @@ public sealed class ProjectArchiveService
             SheetCount = cleanDoc.Sheets.Count,
             NestModeLabel = cleanDoc.NestMode switch
             {
+                NestingMode.SLineContinuous => "S-Line liên tục",
                 NestingMode.GridSharedCut => "Kẻ ô cắt thẳng",
                 NestingMode.TrueShapeSaving => "Tiết kiệm giấy",
                 _ => "Khung chữ nhật"

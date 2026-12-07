@@ -156,8 +156,21 @@ internal static class NativePdfWriter
                 }
 
                 var (a, b, c, d, e, f) = ComputeUnitPlacementMatrixPt(paper, pl);
-                content.Append("q ")
-                       .Append(Fmt(a)).Append(' ').Append(Fmt(b)).Append(' ')
+                content.Append("q ");
+                if (sheet.ClipArtworkToCutBounds)
+                {
+                    var (cMinX, cMinY, cMaxX, cMaxY) = pl.GetCutBoundsMm();
+                    if (cMaxX > cMinX && cMaxY > cMinY)
+                    {
+                        double cx = (paper.MarginLeftMm + cMinX) * PointsPerMm;
+                        double cy = (paper.MarginBottomMm + cMinY) * PointsPerMm;
+                        double cw = (cMaxX - cMinX) * PointsPerMm;
+                        double ch = (cMaxY - cMinY) * PointsPerMm;
+                        content.Append(Fmt(cx)).Append(' ').Append(Fmt(cy)).Append(' ')
+                               .Append(Fmt(cw)).Append(' ').Append(Fmt(ch)).Append(" re W n ");
+                    }
+                }
+                content.Append(Fmt(a)).Append(' ').Append(Fmt(b)).Append(' ')
                        .Append(Fmt(c)).Append(' ').Append(Fmt(d)).Append(' ')
                        .Append(Fmt(e)).Append(' ').Append(Fmt(f)).Append(" cm /")
                        .Append(resName).Append(" Do Q\n");
@@ -222,7 +235,8 @@ internal static class NativePdfWriter
         ArtworkRenderAsset asset,
         double targetWidthMm,
         double targetHeightMm,
-        PdfExportOptions options)
+        PdfExportOptions options,
+        (double U0, double V0, double U1, double V1)? normalizedClip = null)
     {
         var builder = new PdfObjectBuilder();
         int catalogId = builder.ReserveId();
@@ -232,8 +246,18 @@ internal static class NativePdfWriter
         double wPt = Math.Max(1.0, targetWidthMm * PointsPerMm);
         double hPt = Math.Max(1.0, targetHeightMm * PointsPerMm);
 
+        string clipOp = string.Empty;
+        if (normalizedClip is { } nc && nc.U1 > nc.U0 && nc.V1 > nc.V0)
+        {
+            double cx = nc.U0 * wPt;
+            double cy = nc.V0 * hPt;
+            double cw = (nc.U1 - nc.U0) * wPt;
+            double ch = (nc.V1 - nc.V0) * hPt;
+            clipOp = $"{Fmt(cx)} {Fmt(cy)} {Fmt(cw)} {Fmt(ch)} re W n ";
+        }
+
         string streamText = imgId.HasValue
-            ? $"q {Fmt(wPt)} 0 0 {Fmt(hPt)} 0 0 cm /Im1 Do Q\n"
+            ? $"q {clipOp}{Fmt(wPt)} 0 0 {Fmt(hPt)} 0 0 cm /Im1 Do Q\n"
             : string.Empty;
         int contentId = builder.AddStreamObject(string.Empty, Encoding.ASCII.GetBytes(streamText), compressFlate: true);
 
@@ -300,12 +324,12 @@ internal static class NativePdfWriter
                         if (pdfPageBmp != null)
                         {
                             using var tempAsset = new ArtworkRenderAsset { Bitmap = pdfPageBmp };
-                            PrintPdfExporter.DrawPlacementArtwork(canvas, paper, pl, tempAsset, actualScale, originScreenY: bmpH, highQuality: true);
+                            PrintPdfExporter.DrawPlacementArtwork(canvas, paper, pl, tempAsset, actualScale, originScreenY: bmpH, highQuality: true, clipToCutBounds: sheet.ClipArtworkToCutBounds);
                             continue;
                         }
                     }
 
-                    PrintPdfExporter.DrawPlacementArtwork(canvas, paper, pl, asset, actualScale, originScreenY: bmpH, highQuality: true);
+                    PrintPdfExporter.DrawPlacementArtwork(canvas, paper, pl, asset, actualScale, originScreenY: bmpH, highQuality: true, clipToCutBounds: sheet.ClipArtworkToCutBounds);
                 }
             }
 

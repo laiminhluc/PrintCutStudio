@@ -147,14 +147,22 @@ internal static class PdfiumImpositionComposer
             return false;
         }
 
-        // Compute max placed size per design (for any raster/SVG mini-PDF synthesis)
+        // Compute max placed size per design (for any raster/SVG mini-PDF synthesis) and optional normalized [0..1] cut-bounds clip
         var maxPlacedMm = new Dictionary<Guid, (double W, double H)>();
+        var designNormClip = new Dictionary<Guid, (double U0, double V0, double U1, double V1)>();
         foreach (var sheet in sheets)
         {
             foreach (var pl in sheet.Placements)
             {
                 if (!maxPlacedMm.TryGetValue(pl.DesignId, out var cur) || pl.ArtworkWidthMm > cur.W || pl.ArtworkHeightMm > cur.H)
                     maxPlacedMm[pl.DesignId] = (Math.Max(cur.W, pl.ArtworkWidthMm), Math.Max(cur.H, pl.ArtworkHeightMm));
+
+                if (sheet.ClipArtworkToCutBounds && !designNormClip.ContainsKey(pl.DesignId))
+                {
+                    var norm = ComputeNormalizedLocalCutClip(pl);
+                    if (norm.HasValue)
+                        designNormClip[pl.DesignId] = norm.Value;
+                }
             }
         }
 
@@ -200,14 +208,16 @@ internal static class PdfiumImpositionComposer
                     // SVG -> compact 1-page vector PDF via SkiaSharp -> shared Form XObject
                     srcWPt = Math.Max(1.0, maxSize.W * PointsPerMm);
                     srcHPt = Math.Max(1.0, maxSize.H * PointsPerMm);
-                    srcPdfBytes = BuildSvgVectorMiniPdf(asset.VectorPicture, srcWPt, srcHPt, options.Dpi);
+                    designNormClip.TryGetValue(designId, out var svgClip);
+                    srcPdfBytes = BuildSvgVectorMiniPdf(asset.VectorPicture, srcWPt, srcHPt, options.Dpi, designNormClip.ContainsKey(designId) ? svgClip : null);
                 }
                 else
                 {
                     // PNG / JPG mixed on same sheet -> lossless/CMYK/DCT-passthrough mini-PDF -> shared Form XObject
                     srcWPt = Math.Max(1.0, maxSize.W * PointsPerMm);
                     srcHPt = Math.Max(1.0, maxSize.H * PointsPerMm);
-                    srcPdfBytes = NativePdfWriter.BuildSingleArtworkMiniPdf(asset, maxSize.W, maxSize.H, options);
+                    designNormClip.TryGetValue(designId, out var imgClip);
+                    srcPdfBytes = NativePdfWriter.BuildSingleArtworkMiniPdf(asset, maxSize.W, maxSize.H, options, designNormClip.ContainsKey(designId) ? imgClip : null);
                 }
 
                 if (srcPdfBytes == null || srcPdfBytes.Length == 0)
@@ -321,13 +331,74 @@ internal static class PdfiumImpositionComposer
         }
     }
 
-    private static byte[] BuildSvgVectorMiniPdf(SKPicture vectorPicture, double wPt, double hPt, int rasterDpi)
+    private static (double U0, double V0, double U1, double V1)? ComputeNormalizedLocalCutClip(NestedPlacement pl)
+    {
+        if (pl.ArtworkWidthMm <= 0.1 || pl.ArtworkHeightMm <= 0.1)
+            return null;
+
+        var (cMinX, cMinY, cMaxX, cMaxY) = pl.GetCutBoundsMm();
+        if (cMaxX <= cMinX || cMaxY <= cMinY)
+            return null;
+
+        double dx0 = cMinX - pl.ArtworkXMm;
+        double dx1 = cMaxX - pl.ArtworkXMm;
+        double dy0 = cMinY - pl.ArtworkYMm;
+        double dy1 = cMaxY - pl.ArtworkYMm;
+        double w = pl.ArtworkWidthMm;
+        double h = pl.ArtworkHeightMm;
+        int deg = (((int)Math.Round(pl.RotationDegrees)) % 360 + 360) % 360;
+
+        double lx0, lx1, ly0, ly1;
+        switch (deg)
+        {
+            case 90:
+                lx0 = dy0; lx1 = dy1;
+                ly0 = h - dx1; ly1 = h - dx0;
+                break;
+            case 180:
+                lx0 = w - dx1; lx1 = w - dx0;
+                ly0 = h - dy1; ly1 = h - dy0;
+                break;
+            case 270:
+                lx0 = w - dy1; lx1 = w - dy0;
+                ly0 = dx0; ly1 = dx1;
+                break;
+            default:
+                lx0 = dx0; lx1 = dx1;
+                ly0 = dy0; ly1 = dy1;
+                break;
+        }
+
+        double u0 = Math.Clamp(lx0 / w, 0.0, 1.0);
+        double u1 = Math.Clamp(lx1 / w, 0.0, 1.0);
+        double v0 = Math.Clamp(ly0 / h, 0.0, 1.0);
+        double v1 = Math.Clamp(ly1 / h, 0.0, 1.0);
+        if (u1 <= u0 || v1 <= v0)
+            return null;
+
+        return (u0, v0, u1, v1);
+    }
+
+    private static byte[] BuildSvgVectorMiniPdf(
+        SKPicture vectorPicture,
+        double wPt,
+        double hPt,
+        int rasterDpi,
+        (double U0, double V0, double U1, double V1)? normalizedClip = null)
     {
         using var ms = new MemoryStream();
         var meta = new SKDocumentPdfMetadata { RasterDpi = rasterDpi };
         using (var doc = SKDocument.CreatePdf(ms, meta))
         {
             using var canvas = doc.BeginPage((float)wPt, (float)hPt);
+            if (normalizedClip is { } nc && nc.U1 > nc.U0 && nc.V1 > nc.V0)
+            {
+                canvas.ClipRect(new SKRect(
+                    (float)(nc.U0 * wPt),
+                    (float)((1.0 - nc.V1) * hPt),
+                    (float)(nc.U1 * wPt),
+                    (float)((1.0 - nc.V0) * hPt)));
+            }
             var cull = vectorPicture.CullRect;
             if (cull.Width > 0 && cull.Height > 0)
             {

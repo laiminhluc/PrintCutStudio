@@ -58,6 +58,7 @@ public static class AutoNestingEngine
         public required double BoxHeightMm { get; init; }
         public required double PolygonAreaMm2 { get; init; }
         public required List<List<PointMm>> NormalizedPolygonsMm { get; init; }
+        public bool IsTightCutBounds { get; init; }
         public int MaskGridW { get; set; }
         public int MaskGridH { get; set; }
         public ulong[][]? BitMaskRows { get; set; }
@@ -182,15 +183,21 @@ public static class AutoNestingEngine
         // x [PrintMarginBottom..Height-PrintMarginTop] (strictly independent of registration mark margins).
         CenterAllSheetsInPrintArea(result, variantCache, printW, printH, printToCutOffsetX, printToCutOffsetY, markKeepOutShapes);
 
-        // Shared-edge straight grid cut post-pass (merges collinear touching edges, adds safe outer ExtendMm, zig-zag orders paths)
+        foreach (var sheet in result.Sheets)
+            sheet.GeneratedMode = options.Mode;
+
+        // Mode 3 (RESTORED 100% INTACT): Shared-Edge Straight Grid Cut (independent straight cuts with pen-up per row/col)
         if (options.Mode == NestingMode.GridSharedCut)
         {
             double extendMm = Math.Max(0.0, options.GridCutExtendMm);
             int totalLines = 0;
+
             foreach (var sheet in result.Sheets)
             {
-                sheet.SharedCutPathsMm = BuildSharedGridCutPaths(
-                    sheet,
+                sheet.SharedCutPathsMm = BuildSharedGridCutPathsForSubset(
+                    sheet.Paper,
+                    sheet.Placements,
+                    sheet.Placements,
                     spacing,
                     extendMm,
                     markKeepOutShapes,
@@ -200,10 +207,57 @@ public static class AutoNestingEngine
             }
 
             string markSuffix = markKeepOutShapes.Count > 0 ? " · tự né 4 bon" : "";
-            string extSuffix = extendMm > 0.005 ? $" · Extend +{extendMm:0.#} mm" : "";
+            string extSuffix = extendMm > 0.005 ? $" · lố rìa +{extendMm:0.#} mm" : "";
             string summary = result.UnplacedCount > 0
-                ? $"[Cắt kẻ ô thẳng] Đã xếp {result.TotalPlacedCount}/{result.TotalRequestedCount} tem trên {result.Sheets.Count} tờ · {totalLines} nét cắt thẳng ({result.UnplacedCount} tem không vừa khổ{extSuffix})."
-                : $"[Cắt kẻ ô thẳng] Đã xếp {result.TotalPlacedCount} tem trên {result.Sheets.Count} tờ · {totalLines} nét cắt thẳng (phủ giấy {result.AverageUtilizationPercent:0.#}%{extSuffix}{markSuffix}).";
+                ? $"[Kẻ ô cắt thẳng] Đã xếp {result.TotalPlacedCount}/{result.TotalRequestedCount} tem trên {result.Sheets.Count} tờ · {totalLines} đường cắt thẳng ({result.UnplacedCount} tem không vừa khổ{extSuffix})."
+                : $"[Kẻ ô cắt thẳng] Đã xếp {result.TotalPlacedCount} tem trên {result.Sheets.Count} tờ · {totalLines} đường cắt thẳng (phủ giấy {result.AverageUtilizationPercent:0.#}%{extSuffix}{markSuffix}).";
+            result = result with { Summary = summary };
+        }
+        // Mode 4 (NEW): True Continuous S-Line Cutting (2 unbroken serpentine paths for sharp rect grids; 2 out-of-phase waves per row for circles/ellipses/rounded-rects)
+        else if (options.Mode == NestingMode.SLineContinuous)
+        {
+            double extendMm = Math.Max(0.0, options.GridCutExtendMm);
+            var designLookup = designs.ToDictionary(d => d.Id, d => d);
+            int totalPaths = 0;
+            int totalSharp = 0;
+            int totalCurved = 0;
+            int totalCurvedWaves = 0;
+            int totalFallback = 0;
+
+            foreach (var sheet in result.Sheets)
+            {
+                var sline = SLineCutPathBuilder.Build(
+                    sheet,
+                    designLookup,
+                    spacing,
+                    extendMm,
+                    (sharpSubset, allPlacements) => BuildSharpSerpentineSLinePathsForSubset(
+                        sheet.Paper,
+                        sharpSubset,
+                        allPlacements,
+                        spacing,
+                        extendMm,
+                        markKeepOutShapes,
+                        printToCutOffsetX,
+                        printToCutOffsetY));
+
+                sheet.SharedCutPathsMm = sline.Paths;
+                sheet.ClipArtworkToCutBounds = SheetNeedsCutBoundsArtworkClip(sheet);
+                totalPaths += sline.Paths.Count;
+                totalSharp += sline.SharpRectCount;
+                totalCurved += sline.CurvedSLineCount;
+                totalCurvedWaves += sline.CurvedWaveCount;
+                totalFallback += sline.FallbackClosedCount;
+            }
+
+            string markSuffix = markKeepOutShapes.Count > 0 ? " · tự né 4 bon" : "";
+            string extSuffix = totalSharp > 0 && extendMm > 0.005 ? $" · lố rìa +{extendMm:0.#} mm" : "";
+            string fallbackSuffix = totalFallback > 0 ? $" · {totalFallback} tem cắt thường" : "";
+            string waveNote = totalCurved > 0 ? $" ({totalCurvedWaves} sóng)" : "";
+
+            string summary = result.UnplacedCount > 0
+                ? $"[S-Line liên tục] Đã xếp {result.TotalPlacedCount}/{result.TotalRequestedCount} tem trên {result.Sheets.Count} tờ · {totalPaths} nét S-Line{waveNote} ({result.UnplacedCount} tem không vừa khổ{extSuffix}{fallbackSuffix})."
+                : $"[S-Line liên tục] Đã xếp {result.TotalPlacedCount} tem trên {result.Sheets.Count} tờ · {totalPaths} nét S-Line{waveNote} (phủ giấy {result.AverageUtilizationPercent:0.#}%{extSuffix}{fallbackSuffix}{markSuffix}).";
             result = result with { Summary = summary };
         }
 
@@ -379,11 +433,16 @@ public static class AutoNestingEngine
         double artOriginY = boxPlaceY - variant.BoxMinY;
         var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(artW, artH, variant.RotationDegrees);
 
-        // Intersect rotated artwork rect [artOriginX..artOriginX+rotW] with mark outer bounds
-        double ox0 = Math.Max(artOriginX, mark.Bounds.X);
-        double oy0 = Math.Max(artOriginY, mark.Bounds.Y);
-        double ox1 = Math.Min(artOriginX + rotW, mark.Bounds.X + mark.Bounds.W);
-        double oy1 = Math.Min(artOriginY + rotH, mark.Bounds.Y + mark.Bounds.H);
+        // Intersect rotated artwork rect [artOriginX..artOriginX+rotW] with mark outer bounds (and clipped cut box when tight-packed)
+        double clipX0 = variant.IsTightCutBounds ? Math.Max(artOriginX, boxPlaceX) : artOriginX;
+        double clipY0 = variant.IsTightCutBounds ? Math.Max(artOriginY, boxPlaceY) : artOriginY;
+        double clipX1 = variant.IsTightCutBounds ? Math.Min(artOriginX + rotW, boxPlaceX + variant.BoxWidthMm) : artOriginX + rotW;
+        double clipY1 = variant.IsTightCutBounds ? Math.Min(artOriginY + rotH, boxPlaceY + variant.BoxHeightMm) : artOriginY + rotH;
+
+        double ox0 = Math.Max(clipX0, mark.Bounds.X);
+        double oy0 = Math.Max(clipY0, mark.Bounds.Y);
+        double ox1 = Math.Min(clipX1, mark.Bounds.X + mark.Bounds.W);
+        double oy1 = Math.Min(clipY1, mark.Bounds.Y + mark.Bounds.H);
         if (ox1 <= ox0 + 1e-6 || oy1 <= oy0 + 1e-6)
             return false;
 
@@ -2313,10 +2372,16 @@ public static class AutoNestingEngine
             ? design.CutContoursMm
             : AutoContourEngine.CreateFallbackRectangle(design.WidthMm, design.HeightMm, design.ContourOffsetMm, design.Name);
 
+        bool useTightCutBounds = mode == NestingMode.SLineContinuous &&
+                                 SLineCutPathBuilder.IsEligibleBasicShape(design, sourcePaths);
+
         foreach (double deg in rotations)
         {
             var (rotArtW, rotArtH) = NestedPlacement.GetRotatedBoxSize(design.WidthMm, design.HeightMm, deg);
-            double minX = 0, minY = 0, maxX = rotArtW, maxY = rotArtH;
+            double minX = useTightCutBounds ? double.MaxValue : 0;
+            double minY = useTightCutBounds ? double.MaxValue : 0;
+            double maxX = useTightCutBounds ? double.MinValue : rotArtW;
+            double maxY = useTightCutBounds ? double.MinValue : rotArtH;
 
             var rotatedPolys = new List<List<PointMm>>(sourcePaths.Count);
             foreach (var poly in sourcePaths)
@@ -2332,6 +2397,11 @@ public static class AutoNestingEngine
                     pts.Add(rp);
                 }
                 rotatedPolys.Add(pts);
+            }
+
+            if (minX > maxX || minY > maxY)
+            {
+                minX = 0; minY = 0; maxX = rotArtW; maxY = rotArtH;
             }
 
             double boxW = Math.Max(0.5, maxX - minX);
@@ -2357,7 +2427,8 @@ public static class AutoNestingEngine
                 BoxWidthMm = boxW,
                 BoxHeightMm = boxH,
                 PolygonAreaMm2 = areaSum,
-                NormalizedPolygonsMm = normPolys
+                NormalizedPolygonsMm = normPolys,
+                IsTightCutBounds = useTightCutBounds
             };
 
             if (mode == NestingMode.TrueShapeSaving)
@@ -2550,32 +2621,41 @@ public static class AutoNestingEngine
 
     private readonly record struct CutBoundsMm(double MinX, double MinY, double MaxX, double MaxY);
 
-    private static List<CutPolyline> BuildSharedGridCutPaths(
-        NestedSheet sheet,
+    private static List<CutPolyline> BuildSharedGridCutPathsForSubset(
+        PaperSheet paper,
+        IReadOnlyList<NestedPlacement> sharpPlacements,
+        IReadOnlyList<NestedPlacement> allSheetPlacements,
         double spacingMm,
         double extendMm,
         List<MarkKeepOutShape> markZones,
         double printToCutOffsetX,
         double printToCutOffsetY)
     {
-        if (sheet.Placements.Count == 0)
+        if (sharpPlacements.Count == 0)
             return new List<CutPolyline>();
 
         const double clusterTol = 0.05;
         const double interiorEps = 0.08;
 
-        // 1. Collect exact cut bounding rectangle for every placed sticker (in Cut-Area mm coordinates)
-        var cutRects = new List<CutBoundsMm>(sheet.Placements.Count);
-        var vEdges = new List<(double Coord, double Start, double End)>(sheet.Placements.Count * 2);
-        var hEdges = new List<(double Coord, double Start, double End)>(sheet.Placements.Count * 2);
+        // Collect cut bounds of ALL placements on the sheet so outer ExtendMm NEVER penetrates any neighboring sticker
+        var allCutRects = new List<CutBoundsMm>(allSheetPlacements.Count);
+        foreach (var pl in allSheetPlacements)
+        {
+            var r = GetPlacementCutBoundsMm(pl);
+            if (r.MaxX - r.MinX >= 0.2 && r.MaxY - r.MinY >= 0.2)
+                allCutRects.Add(r);
+        }
 
-        foreach (var pl in sheet.Placements)
+        // Collect straight edges strictly from sharp rectangular placements
+        var vEdges = new List<(double Coord, double Start, double End)>(sharpPlacements.Count * 2);
+        var hEdges = new List<(double Coord, double Start, double End)>(sharpPlacements.Count * 2);
+
+        foreach (var pl in sharpPlacements)
         {
             var rect = GetPlacementCutBoundsMm(pl);
             if (rect.MaxX - rect.MinX < 0.2 || rect.MaxY - rect.MinY < 0.2)
                 continue;
 
-            cutRects.Add(rect);
             vEdges.Add((rect.MinX, rect.MinY, rect.MaxY));
             vEdges.Add((rect.MaxX, rect.MinY, rect.MaxY));
             hEdges.Add((rect.MinY, rect.MinX, rect.MaxX));
@@ -2583,19 +2663,19 @@ public static class AutoNestingEngine
         }
 
         // Physical paper limits in Cut-Area mm coordinates (with 0.2 mm safety inset)
-        double paperMinX = -sheet.Paper.MarginLeftMm + 0.2;
-        double paperMaxX = sheet.Paper.WidthMm - sheet.Paper.MarginLeftMm - 0.2;
-        double paperMinY = -sheet.Paper.MarginBottomMm + 0.2;
-        double paperMaxY = sheet.Paper.HeightMm - sheet.Paper.MarginBottomMm - 0.2;
+        double paperMinX = -paper.MarginLeftMm + 0.2;
+        double paperMaxX = paper.WidthMm - paper.MarginLeftMm - 0.2;
+        double paperMinY = -paper.MarginBottomMm + 0.2;
+        double paperMaxY = paper.HeightMm - paper.MarginBottomMm - 0.2;
 
         // 2. Cluster collinear vertical & horizontal edges, merge touching/gutter intervals, and apply safe ExtendMm
         var verticalLines = ClusterAndMergeAxisLines(
             vEdges, isVertical: true, clusterTol, spacingMm, extendMm, interiorEps,
-            cutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinY, paperMaxY);
+            allCutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinY, paperMaxY);
 
         var horizontalLines = ClusterAndMergeAxisLines(
             hEdges, isVertical: false, clusterTol, spacingMm, extendMm, interiorEps,
-            cutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinX, paperMaxX);
+            allCutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinX, paperMaxX);
 
         // 3. Emit bidirectional zig-zag open straight lines (vertical L->R, then horizontal B->T)
         var result = new List<CutPolyline>(verticalLines.Sum(l => l.Segments.Count) + horizontalLines.Sum(l => l.Segments.Count));
@@ -2638,27 +2718,319 @@ public static class AutoNestingEngine
 
     private static CutBoundsMm GetPlacementCutBoundsMm(NestedPlacement pl)
     {
-        bool hasPts = false;
-        double minX = double.MaxValue, minY = double.MaxValue;
-        double maxX = double.MinValue, maxY = double.MinValue;
+        var (minX, minY, maxX, maxY) = pl.GetCutBoundsMm();
+        return new CutBoundsMm(minX, minY, maxX, maxY);
+    }
 
-        foreach (var path in pl.CutPathsMm)
+    private static bool SheetNeedsCutBoundsArtworkClip(NestedSheet sheet)
+    {
+        foreach (var pl in sheet.Placements)
         {
-            foreach (var pt in path.Points)
+            var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
+            var (cMinX, cMinY, cMaxX, cMaxY) = pl.GetCutBoundsMm();
+            if (pl.ArtworkXMm < cMinX - 0.05 ||
+                pl.ArtworkYMm < cMinY - 0.05 ||
+                pl.ArtworkXMm + rotW > cMaxX + 0.05 ||
+                pl.ArtworkYMm + rotH > cMaxY + 0.05)
             {
-                hasPts = true;
-                if (pt.X < minX) minX = pt.X;
-                if (pt.X > maxX) maxX = pt.X;
-                if (pt.Y < minY) minY = pt.Y;
-                if (pt.Y > maxY) maxY = pt.Y;
+                return true;
             }
         }
+        return false;
+    }
 
-        if (hasPts)
-            return new CutBoundsMm(minX, minY, maxX, maxY);
+    /// <summary>
+    /// True continuous serpentine S-Line generator for sharp rectangular grids:
+    /// - Stitches consecutive horizontal lines into 1 unbroken continuous serpentine path (Phase A / Red)
+    ///   with 90° turnarounds along the outer +extendMm margin (no pen-up between rows!).
+    /// - Stitches consecutive vertical lines into 1 unbroken continuous serpentine path (Phase B / Blue)
+    ///   with 90° turnarounds along the outer +extendMm margin (no pen-up between columns!).
+    /// - Automatically breaks cleanly with a pen-up whenever a turnaround would enter a corner registration mark zone,
+    ///   penetrate any sticker interior, double-cut an internal T-junction seam, or leave physical paper bounds.
+    /// </summary>
+    private static List<CutPolyline> BuildSharpSerpentineSLinePathsForSubset(
+        PaperSheet paper,
+        IReadOnlyList<NestedPlacement> sharpPlacements,
+        IReadOnlyList<NestedPlacement> allSheetPlacements,
+        double spacingMm,
+        double extendMm,
+        List<MarkKeepOutShape> markZones,
+        double printToCutOffsetX,
+        double printToCutOffsetY)
+    {
+        if (sharpPlacements.Count == 0)
+            return new List<CutPolyline>();
 
-        var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
-        return new CutBoundsMm(pl.ArtworkXMm, pl.ArtworkYMm, pl.ArtworkXMm + rotW, pl.ArtworkYMm + rotH);
+        const double clusterTol = 0.05;
+        const double interiorEps = 0.08;
+
+        var allCutRects = new List<CutBoundsMm>(allSheetPlacements.Count);
+        foreach (var pl in allSheetPlacements)
+        {
+            var r = GetPlacementCutBoundsMm(pl);
+            if (r.MaxX - r.MinX >= 0.2 && r.MaxY - r.MinY >= 0.2)
+                allCutRects.Add(r);
+        }
+
+        var vEdges = new List<(double Coord, double Start, double End)>(sharpPlacements.Count * 2);
+        var hEdges = new List<(double Coord, double Start, double End)>(sharpPlacements.Count * 2);
+
+        foreach (var pl in sharpPlacements)
+        {
+            var rect = GetPlacementCutBoundsMm(pl);
+            if (rect.MaxX - rect.MinX < 0.2 || rect.MaxY - rect.MinY < 0.2)
+                continue;
+
+            vEdges.Add((rect.MinX, rect.MinY, rect.MaxY));
+            vEdges.Add((rect.MaxX, rect.MinY, rect.MaxY));
+            hEdges.Add((rect.MinY, rect.MinX, rect.MaxX));
+            hEdges.Add((rect.MaxY, rect.MinX, rect.MaxX));
+        }
+
+        double paperMinX = -paper.MarginLeftMm + 0.2;
+        double paperMaxX = paper.WidthMm - paper.MarginLeftMm - 0.2;
+        double paperMinY = -paper.MarginBottomMm + 0.2;
+        double paperMaxY = paper.HeightMm - paper.MarginBottomMm - 0.2;
+
+        var horizontalLines = ClusterAndMergeAxisLines(
+            hEdges, isVertical: false, clusterTol, spacingMm, extendMm, interiorEps,
+            allCutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinX, paperMaxX);
+
+        var verticalLines = ClusterAndMergeAxisLines(
+            vEdges, isVertical: true, clusterTol, spacingMm, extendMm, interiorEps,
+            allCutRects, markZones, printToCutOffsetX, printToCutOffsetY, paperMinY, paperMaxY);
+
+        var result = new List<CutPolyline>(4);
+
+        // Pass 1 (Phase A - Red): Horizontal serpentine(s) first (sweeps carriage Y while feeding paper X monotonically forward on Rotate90CW machines!)
+        StitchAxisLinesIntoSerpentine(
+            horizontalLines,
+            isVertical: false,
+            namePrefix: "SLine_RectH",
+            layerName: SLineCutPathBuilder.LayerPhaseA,
+            interiorEps,
+            allCutRects,
+            markZones,
+            printToCutOffsetX,
+            printToCutOffsetY,
+            uPaperMin: paperMinX,
+            uPaperMax: paperMaxX,
+            vPaperMin: paperMinY,
+            vPaperMax: paperMaxY,
+            result);
+
+        // Pass 2 (Phase B - Blue): Vertical serpentine(s)
+        StitchAxisLinesIntoSerpentine(
+            verticalLines,
+            isVertical: true,
+            namePrefix: "SLine_RectV",
+            layerName: SLineCutPathBuilder.LayerPhaseB,
+            interiorEps,
+            allCutRects,
+            markZones,
+            printToCutOffsetX,
+            printToCutOffsetY,
+            uPaperMin: paperMinY,
+            uPaperMax: paperMaxY,
+            vPaperMin: paperMinX,
+            vPaperMax: paperMaxX,
+            result);
+
+        return result;
+    }
+
+    private sealed class SerpentineSpanNode
+    {
+        public required int LineIndex { get; init; }
+        public required double V { get; init; }
+        public required double UStart { get; init; }
+        public required double UEnd { get; init; }
+        public bool Consumed { get; set; }
+    }
+
+    private static void StitchAxisLinesIntoSerpentine(
+        List<(double Coord, List<(double Start, double End)> Segments)> lines,
+        bool isVertical,
+        string namePrefix,
+        string layerName,
+        double interiorEps,
+        List<CutBoundsMm> allCutRects,
+        List<MarkKeepOutShape> markZones,
+        double printToCutOffsetX,
+        double printToCutOffsetY,
+        double uPaperMin,
+        double uPaperMax,
+        double vPaperMin,
+        double vPaperMax,
+        List<CutPolyline> output)
+    {
+        if (lines.Count == 0)
+            return;
+
+        var byLine = new List<List<SerpentineSpanNode>>(lines.Count);
+        var flatNodes = new List<SerpentineSpanNode>();
+
+        for (int li = 0; li < lines.Count; li++)
+        {
+            double v = lines[li].Coord;
+            var segs = lines[li].Segments;
+            var rowNodes = new List<SerpentineSpanNode>(segs.Count);
+            for (int si = 0; si < segs.Count; si++)
+            {
+                var node = new SerpentineSpanNode
+                {
+                    LineIndex = li,
+                    V = v,
+                    UStart = segs[si].Start,
+                    UEnd = segs[si].End
+                };
+                rowNodes.Add(node);
+                flatNodes.Add(node);
+            }
+            byLine.Add(rowNodes);
+        }
+
+        PointMm MakePt(double u, double v) => isVertical ? new PointMm(v, u) : new PointMm(u, v);
+
+        int chainNumber = 0;
+        for (int startIdx = 0; startIdx < flatNodes.Count; startIdx++)
+        {
+            var seed = flatNodes[startIdx];
+            if (seed.Consumed)
+                continue;
+
+            seed.Consumed = true;
+            chainNumber++;
+
+            var pts = new List<PointMm>(lines.Count * 2 + 2);
+            int dir = +1; // +1: UStart -> UEnd; -1: UEnd -> UStart
+            double uEntry = seed.UStart;
+            double uCurr = seed.UEnd;
+            double vCurr = seed.V;
+            int currLine = seed.LineIndex;
+
+            pts.Add(MakePt(uEntry, vCurr));
+            pts.Add(MakePt(uCurr, vCurr));
+
+            while (currLine + 1 < byLine.Count)
+            {
+                int nextLine = currLine + 1;
+                SerpentineSpanNode? match = null;
+                double uTurnChosen = 0.0;
+
+                foreach (var cand in byLine[nextLine])
+                {
+                    if (cand.Consumed)
+                        continue;
+
+                    double uCandSameSide = dir > 0 ? cand.UEnd : cand.UStart;
+                    if (Math.Abs(uCurr - uCandSameSide) > 0.15)
+                        continue;
+
+                    double uTurn = dir > 0 ? Math.Max(uCurr, uCandSameSide) : Math.Min(uCurr, uCandSameSide);
+                    if (!IsSerpentineTurnaroundSafe(
+                            uTurn, vCurr, cand.V, dir, isVertical, interiorEps,
+                            allCutRects, markZones, printToCutOffsetX, printToCutOffsetY,
+                            uPaperMin, uPaperMax, vPaperMin, vPaperMax))
+                    {
+                        continue;
+                    }
+
+                    match = cand;
+                    uTurnChosen = uTurn;
+                    break;
+                }
+
+                if (match == null)
+                    break;
+
+                match.Consumed = true;
+                double vNext = match.V;
+                double uNextExit = dir > 0 ? match.UStart : match.UEnd;
+
+                // Ensure pure orthogonal 90° outer turnaround without cutting any corner
+                if (Math.Abs(uTurnChosen - uCurr) > 1e-4)
+                    pts[^1] = MakePt(uTurnChosen, vCurr);
+
+                pts.Add(MakePt(uTurnChosen, vNext));
+                pts.Add(MakePt(uNextExit, vNext));
+
+                dir = -dir;
+                uCurr = uNextExit;
+                vCurr = vNext;
+                currLine = nextLine;
+            }
+
+            if (pts.Count >= 2)
+            {
+                output.Add(new CutPolyline
+                {
+                    Name = $"{namePrefix}_{chainNumber}",
+                    LayerName = layerName,
+                    IsClosed = false,
+                    IsVisible = true,
+                    Points = pts
+                });
+            }
+        }
+    }
+
+    private static bool IsSerpentineTurnaroundSafe(
+        double uTurn,
+        double vA,
+        double vB,
+        int dir,
+        bool isVertical,
+        double interiorEps,
+        List<CutBoundsMm> allCutRects,
+        List<MarkKeepOutShape> markZones,
+        double printToCutOffsetX,
+        double printToCutOffsetY,
+        double uPaperMin,
+        double uPaperMax,
+        double vPaperMin,
+        double vPaperMax)
+    {
+        double v0 = Math.Min(vA, vB);
+        double v1 = Math.Max(vA, vB);
+        if (v1 - v0 <= 1e-4)
+            return false;
+
+        if (uTurn < uPaperMin || uTurn > uPaperMax || v0 < vPaperMin || v1 > vPaperMax)
+            return false;
+
+        double vEps = Math.Min(interiorEps, 0.25 * (v1 - v0));
+        foreach (var r in allCutRects)
+        {
+            double rMinU = isVertical ? r.MinY : r.MinX;
+            double rMaxU = isVertical ? r.MaxY : r.MaxX;
+            double rMinV = isVertical ? r.MinX : r.MinY;
+            double rMaxV = isVertical ? r.MaxX : r.MaxY;
+
+            if (rMaxV <= v0 + vEps || rMinV >= v1 - vEps)
+                continue;
+
+            // 1. Never slice through any sticker interior
+            if (uTurn > rMinU + interiorEps && uTurn < rMaxU - interiorEps)
+                return false;
+
+            // 2. Must be a true outer boundary (no neighboring sticker lying on the outward side of uTurn)
+            if (dir > 0 && rMaxU > uTurn + interiorEps)
+                return false;
+            if (dir < 0 && rMinU < uTurn - interiorEps)
+                return false;
+        }
+
+        // 3. Never enter any corner registration mark keep-out zone
+        // (For horizontal cut lines [!isVertical], the turnaround segment at X = uTurn from Y = v0..v1 IS vertical!)
+        return !AxisSegmentHitsMarkZones(
+            lineCoord: uTurn,
+            s0: v0,
+            s1: v1,
+            isVertical: !isVertical,
+            markZones,
+            printToCutOffsetX,
+            printToCutOffsetY);
     }
 
     private static List<(double Coord, List<(double Start, double End)> Segments)> ClusterAndMergeAxisLines(

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using PrintCutStudio.Core.Models;
 
 namespace PrintCutStudio.Drivers.Models;
@@ -11,14 +12,33 @@ namespace PrintCutStudio.Drivers.Models;
 public sealed class MachineProfile
 {
     public string ProfileName { get; set; } = "Default_CCD_Cutter_A4";
+    public string GroupName { get; set; } = string.Empty;
     public bool IsDefault { get; set; }
     public double UnitsPerMm { get; set; } = 40.0;
 
     [JsonIgnore]
-    public string DisplayNameWithDefault => IsDefault ? $"★ {ProfileName} [Mặc định]" : ProfileName;
+    public string EffectiveGroupName => string.IsNullOrWhiteSpace(GroupName) ? "Mặc định" : GroupName.Trim();
+
+    [JsonIgnore]
+    public string DisplayNameWithDefault
+    {
+        get
+        {
+            string grp = string.IsNullOrWhiteSpace(GroupName) ? "" : $" [{GroupName.Trim()}]";
+            return IsDefault ? $"★ {ProfileName}{grp} [Mặc định]" : $"{ProfileName}{grp}";
+        }
+    }
 
     [JsonIgnore]
     public string ToolbarDisplayName => IsDefault ? $"★ {ProfileName}" : ProfileName;
+
+    [JsonIgnore]
+    public string EndpointDisplayText => (Connection.Type ?? "TCP").Trim().ToUpperInvariant() switch
+    {
+        "COM" or "SERIAL" or "USB-COM" => $"COM {Connection.ComPort}",
+        "RAW_PRINTER" or "RAW" or "PRINTER" or "USB_RAW" => string.IsNullOrWhiteSpace(Connection.WindowsPrinterName) ? "USB RAW Printer" : Connection.WindowsPrinterName,
+        _ => $"{Connection.IpAddress?.Trim()}:{Connection.Port}"
+    };
     public string Origin { get; set; } = "BottomLeft";
     public bool InvertX { get; set; } = false;
     public bool InvertY { get; set; } = false;
@@ -37,6 +57,12 @@ public sealed class MachineProfile
     /// 0 disables the width warning (for unspecified/wide-format cutters).
     /// </summary>
     public double MaxCarriageWidthMm { get; set; } = 0.0;
+
+    /// <summary>
+    /// Optional maximum cutting / sheet-feed length along machine X-axis (mm), e.g., 490 mm for A3+ sheet-fed cutters.
+    /// 0 disables the length limit (for roll-fed vinyl cutters or unlimited length).
+    /// </summary>
+    public double MaxFeedLengthMm { get; set; } = 0.0;
 
     public RegistrationMarksProfile RegistrationMarks { get; set; } = new();
 
@@ -113,6 +139,124 @@ public sealed class MachineProfile
             MarginLeftMm = RegistrationMarks.MarginLeftMm ?? RegistrationMarks.MarginXMm,
             MarginRightMm = RegistrationMarks.MarginRightMm ?? RegistrationMarks.MarginXMm
         };
+    }
+
+    public string GetNormalizedEndpointKey()
+    {
+        string type = (Connection.Type ?? "TCP").Trim().ToUpperInvariant();
+        return type switch
+        {
+            "COM" or "SERIAL" or "USB-COM" => $"COM:{(Connection.ComPort ?? string.Empty).Trim().ToUpperInvariant()}",
+            "RAW_PRINTER" or "RAW" or "PRINTER" or "USB_RAW" => $"RAW:{(Connection.WindowsPrinterName ?? string.Empty).Trim().ToUpperInvariant()}",
+            _ => $"TCP:{(Connection.IpAddress ?? string.Empty).Trim().ToUpperInvariant()}:{Connection.Port}"
+        };
+    }
+
+    /// <summary>
+    /// Evaluates a transformed machine-space paper sheet (WidthMm = X feed length, HeightMm = Y carriage width)
+    /// against this cutter's customer-configured MaxCarriageWidthMm and MaxFeedLengthMm limits.
+    /// </summary>
+    public (bool ExceedsWidth, bool ExceedsLength, double CarriageWidthMm, double FeedLengthMm, string WarningText) EvaluateMachineSheetLimits(PaperSheet machinePaper)
+    {
+        double carriageW = machinePaper.HeightMm;
+        double feedL = machinePaper.WidthMm;
+        bool overW = MaxCarriageWidthMm > 1.0 && carriageW > MaxCarriageWidthMm + 0.5;
+        bool overL = MaxFeedLengthMm > 1.0 && feedL > MaxFeedLengthMm + 0.5;
+
+        if (!overW && !overL)
+            return (false, false, carriageW, feedL, string.Empty);
+
+        if (overW && overL)
+        {
+            return (true, true, carriageW, feedL,
+                $"Vượt khổ ngang ({carriageW:0.#} > {MaxCarriageWidthMm:0.#} mm) & chiều dài ({feedL:0.#} > {MaxFeedLengthMm:0.#} mm)");
+        }
+
+        if (overW)
+        {
+            return (true, false, carriageW, feedL,
+                $"Vượt khổ ngang thanh dao ({carriageW:0.#} > {MaxCarriageWidthMm:0.#} mm)");
+        }
+
+        return (false, true, carriageW, feedL,
+            $"Vượt chiều dài cắt tối đa ({feedL:0.#} > {MaxFeedLengthMm:0.#} mm)");
+    }
+
+    /// <summary>
+    /// Clones this profile (keeping both Circle &amp; Corner-L protocols, coordinate reference system, group, and max cutting size)
+    /// while auto-incrementing the machine name (e.g. "K8 Pro 01" -> "K8 Pro 02") and IPv4 last octet (.201 -> .202)
+    /// so print shops can add dozens of cutters of the same model in seconds.
+    /// </summary>
+    public MachineProfile CreateIncrementedClone(IReadOnlyCollection<MachineProfile> existingProfiles)
+    {
+        var clone = Clone();
+        clone.IsDefault = false;
+
+        var usedNames = new HashSet<string>(
+            existingProfiles.Select(p => p.ProfileName.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+
+        string rawName = string.IsNullOrWhiteSpace(ProfileName) ? "Machine" : ProfileName.Trim();
+        var nameMatch = Regex.Match(rawName, @"^(.*?)(?:[\s_#-]+)(\d+)$");
+        string baseName;
+        int nextNum;
+        int padDigits;
+
+        if (nameMatch.Success && !string.IsNullOrWhiteSpace(nameMatch.Groups[1].Value))
+        {
+            baseName = nameMatch.Groups[1].Value.Trim();
+            string numStr = nameMatch.Groups[2].Value;
+            padDigits = numStr.Length;
+            nextNum = int.TryParse(numStr, out int parsed) ? parsed + 1 : 2;
+        }
+        else
+        {
+            baseName = rawName;
+            padDigits = 2;
+            nextNum = 2;
+        }
+
+        string candidateName;
+        do
+        {
+            string formattedNum = nextNum.ToString().PadLeft(padDigits, '0');
+            candidateName = $"{baseName} {formattedNum}";
+            nextNum++;
+        }
+        while (usedNames.Contains(candidateName));
+
+        clone.ProfileName = candidateName;
+
+        // Auto-increment last IPv4 octet when using TCP so the cloned machine doesn't collide with existing machines' IP:Port
+        if (string.Equals(clone.Connection.Type, "TCP", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(clone.Connection.IpAddress))
+        {
+            var parts = clone.Connection.IpAddress.Trim().Split('.');
+            if (parts.Length == 4 &&
+                int.TryParse(parts[0], out int o0) && o0 is >= 1 and <= 255 &&
+                int.TryParse(parts[1], out int o1) && o1 is >= 0 and <= 255 &&
+                int.TryParse(parts[2], out int o2) && o2 is >= 0 and <= 255 &&
+                int.TryParse(parts[3], out int o3) && o3 is >= 1 and <= 253)
+            {
+                string prefix = $"{o0}.{o1}.{o2}.";
+                int port = clone.Connection.Port;
+                var usedEndpoints = new HashSet<string>(
+                    existingProfiles.Select(p => p.GetNormalizedEndpointKey()),
+                    StringComparer.OrdinalIgnoreCase);
+
+                for (int candOctet = o3 + 1; candOctet <= 254; candOctet++)
+                {
+                    string candIp = prefix + candOctet;
+                    if (!usedEndpoints.Contains($"TCP:{candIp}:{port}"))
+                    {
+                        clone.Connection.IpAddress = candIp;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return clone;
     }
 
     public MachineProfile Clone()

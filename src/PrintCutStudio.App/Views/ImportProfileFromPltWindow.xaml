@@ -21,7 +21,7 @@
             <CheckBox Content="Hiển thị file .PLT mẫu lên Canvas"
                       IsChecked="{Binding LoadPltPreviewToCanvas}"/>
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="Lưu &amp; Chọn máy này"
+                <Button Content="Lưu máy cắt mới"
                         Command="{Binding SaveAndUseProfileCommand}"
                         IsEnabled="{Binding CanSave}"
                         Style="{StaticResource PrimaryButton}"
@@ -131,15 +131,25 @@
 
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.8*"/>
+                                <ColumnDefinition Width="1.35*"/>
                                 <ColumnDefinition Width="10"/>
-                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1.15*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="0.95*"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
                                 <TextBlock Text="Tên máy cắt" Style="{StaticResource FieldLabel}"/>
                                 <TextBox Text="{Binding ProfileName, UpdateSourceTrigger=PropertyChanged}"/>
                             </StackPanel>
                             <StackPanel Grid.Column="2">
+                                <TextBlock Text="Nhóm / Dàn máy (tùy chọn)"
+                                           Style="{StaticResource FieldLabel}"
+                                           ToolTip="Đặt tên dàn máy (vd: Dàn K8, Dàn B13, Tầng 1) để tích chọn nhanh cả dàn khi gửi lệnh cắt."/>
+                                <ComboBox ItemsSource="{Binding ExistingGroupOptions}"
+                                          Text="{Binding GroupName, UpdateSourceTrigger=PropertyChanged}"
+                                          IsEditable="True"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="4">
                                 <TextBlock Text="Kiểu kết nối" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox ItemsSource="{Binding ConnectionTypeOptions}" SelectedItem="{Binding ConnectionType}"/>
                             </StackPanel>
@@ -212,7 +222,28 @@
                                    Foreground="{DynamicResource TextSecondary}"
                                    TextWrapping="Wrap"
                                    FontSize="11.5"
-                                   Margin="0,2,0,0"/>
+                                   Margin="0,2,0,10"/>
+
+                        <!-- Customer-Configured Max Cutting Size (2D: Carriage Width Y & Feed Length X) -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Khổ ngang thanh dao tối đa (mm, 0 = KGH)"
+                                           Style="{StaticResource FieldLabel}"
+                                           ToolTip="Chiều ngang trục Y tối đa máy cắt được (vd: 330 mm cho K8 Pro / B13 Plus; nhập 0 nếu không giới hạn)."/>
+                                <TextBox Text="{Binding MaxCarriageWidthMm, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Chiều dài cắt tối đa (mm, 0 = KGH / Cuộn)"
+                                           Style="{StaticResource FieldLabel}"
+                                           ToolTip="Chiều dài trục X tối đa máy kéo được (vd: 490 mm cho khay A3+; nhập 0 nếu máy cắt cuộn dài không giới hạn)."/>
+                                <TextBox Text="{Binding MaxFeedLengthMm, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                        </Grid>
                     </StackPanel>
                 </Border>
 

@@ -17,6 +17,7 @@ public partial class ImportProfileFromPltViewModel : ObservableObject
 
     public ObservableCollection<string> AvailableComPorts { get; } = new();
     public ObservableCollection<string> AvailablePrinters { get; } = new();
+    public ObservableCollection<string> ExistingGroupOptions { get; } = new();
     public IReadOnlyList<string> ConnectionTypeOptions { get; } = new[] { "TCP", "COM", "RAW_PRINTER" };
     public IReadOnlyList<int> BaudRateOptions { get; } = new[] { 9600, 19200, 38400, 57600, 115200 };
 
@@ -42,10 +43,14 @@ public partial class ImportProfileFromPltViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanRunTwoFileCalibration))]
     private string _square100PltPath = string.Empty;
 
-    // Step 2: Machine Name & Connection (IP saved with Profile)
+    // Step 2: Machine Name, Group, Max Cutting Dimensions & Connection (IP saved with Profile)
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSave))]
     private string _profileName = string.Empty;
+
+    [ObservableProperty] private string _groupName = string.Empty;
+    [ObservableProperty] private double _maxCarriageWidthMm = 0.0;
+    [ObservableProperty] private double _maxFeedLengthMm = 0.0;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsTcpSelected))]
@@ -87,6 +92,15 @@ public partial class ImportProfileFromPltViewModel : ObservableObject
 
         foreach (var p in WindowsRawPrinterTransport.GetInstalledPrinters())
             AvailablePrinters.Add(p);
+
+        foreach (var grp in _repository.LoadAll()
+                     .Select(p => p.GroupName?.Trim())
+                     .Where(g => !string.IsNullOrWhiteSpace(g))
+                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                     .OrderBy(g => g))
+        {
+            ExistingGroupOptions.Add(grp!);
+        }
     }
 
     [RelayCommand]
@@ -113,10 +127,11 @@ public partial class ImportProfileFromPltViewModel : ObservableObject
             _extractedProfile = result.SuggestedProfile;
             AnalyzedPreviewJob = result.PreviewCutJob;
 
-            if (string.IsNullOrWhiteSpace(ProfileName))
-                ProfileName = _extractedProfile.ProfileName;
-            else
-                ProfileName = _extractedProfile.ProfileName;
+            ProfileName = _extractedProfile.ProfileName;
+            if (MaxCarriageWidthMm <= 0 && _extractedProfile.MaxCarriageWidthMm > 0)
+                MaxCarriageWidthMm = _extractedProfile.MaxCarriageWidthMm;
+            if (MaxFeedLengthMm <= 0 && _extractedProfile.MaxFeedLengthMm > 0)
+                MaxFeedLengthMm = _extractedProfile.MaxFeedLengthMm;
 
             HasAnalyzed = true;
 
@@ -264,6 +279,9 @@ public partial class ImportProfileFromPltViewModel : ObservableObject
         {
             var profile = _extractedProfile.Clone();
             profile.ProfileName = ProfileName.Trim();
+            profile.GroupName = (GroupName ?? string.Empty).Trim();
+            profile.MaxCarriageWidthMm = Math.Max(0.0, MaxCarriageWidthMm);
+            profile.MaxFeedLengthMm = Math.Max(0.0, MaxFeedLengthMm);
             profile.Connection = BuildConnection();
 
             _repository.Save(profile);

@@ -59,7 +59,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
     public double PrintMarginRightMm { get; set; } = 5.0;
 
     public NestingMode NestMode { get; set; } = NestingMode.RectangularMaxRects;
-    public double GridCutExtendMm { get; set; } = 1.0;
+    public double GridCutExtendMm { get; set; } = 1.5;
     public bool FillSingleSheetMode { get; set; } = true;
     public bool AvoidRegistrationMarks { get; set; } = true;
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;

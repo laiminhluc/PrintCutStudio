@@ -37,6 +37,12 @@ public sealed class CutOrderOptions
     public bool SkipPreviewDialogOnCut { get; set; } = false;
 
     /// <summary>
+    /// Remembers the fleet of cutter profile names checked during the most recent dispatch so multi-cutter shops
+    /// keep their active production bank pre-selected across sheets.
+    /// </summary>
+    public List<string> LastSelectedProfileNames { get; set; } = new();
+
+    /// <summary>
     /// Transient per-cut clockwise feed rotation (0, 90, 180, 270 degrees) applied ONLY at PLT generation time
     /// without mutating Canvas, Print PDF, or .pcs projects. Intentionally JsonIgnore so it always resets to 0° for the next job.
     /// </summary>
@@ -52,6 +58,7 @@ public sealed class CutOrderOptions
         OptimizeClosedStartPoint = OptimizeClosedStartPoint,
         CutPasses = CutPasses,
         SkipPreviewDialogOnCut = SkipPreviewDialogOnCut,
+        LastSelectedProfileNames = new List<string>(LastSelectedProfileNames ?? new List<string>()),
         FeedRotationCwDegrees = FeedRotationCwDegrees
     };
 }

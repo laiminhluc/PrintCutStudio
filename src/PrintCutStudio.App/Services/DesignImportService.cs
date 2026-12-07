@@ -84,6 +84,8 @@ public static class DesignImportService
             contourNamePrefix: d.Name);
 
         d.CutContoursMm = gen.Contours;
+        d.DetectedShape = gen.DetectedShape;
+        d.DetectedCornerRadiusMm = gen.DetectedCornerRadiusMm;
         d.DetectedShapeLabel = gen.ShapeLabel;
 
         var (opaqueMask, maskW, maskH) = AutoContourEngine.BuildCompactOpaquePixelMask(

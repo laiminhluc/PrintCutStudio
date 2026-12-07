@@ -20,6 +20,7 @@ public partial class ProfileManagerViewModel : ObservableObject
     public ObservableCollection<MachineProfile> Profiles { get; } = new();
     public ObservableCollection<string> AvailableComPorts { get; } = new();
     public ObservableCollection<string> AvailablePrinters { get; } = new();
+    public ObservableCollection<string> ExistingGroupOptions { get; } = new();
 
     public sealed record PortraitFeedModeOption(string Value, string Label);
 
@@ -38,6 +39,7 @@ public partial class ProfileManagerViewModel : ObservableObject
     private MachineProfile? _selectedProfile;
 
     [ObservableProperty] private string _profileName = string.Empty;
+    [ObservableProperty] private string _groupName = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsTcpSelected))]
@@ -52,6 +54,7 @@ public partial class ProfileManagerViewModel : ObservableObject
     [ObservableProperty] private string _windowsPrinterName = string.Empty;
     [ObservableProperty] private string _portraitFeedMode = "None";
     [ObservableProperty] private double _maxCarriageWidthMm = 0.0;
+    [ObservableProperty] private double _maxFeedLengthMm = 0.0;
 
     [ObservableProperty] private string _circleMarkStatusText = "Chưa có cấu hình";
     [ObservableProperty] private string _cornerLMarkStatusText = "Chưa có cấu hình";
@@ -100,8 +103,19 @@ public partial class ProfileManagerViewModel : ObservableObject
     private void ReloadProfiles(string? selectName = null)
     {
         Profiles.Clear();
-        foreach (var p in _repository.LoadAll())
+        ExistingGroupOptions.Clear();
+        var loaded = _repository.LoadAll();
+        foreach (var p in loaded)
             Profiles.Add(p);
+
+        foreach (var grp in loaded
+                     .Select(p => p.GroupName?.Trim())
+                     .Where(g => !string.IsNullOrWhiteSpace(g))
+                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                     .OrderBy(g => g))
+        {
+            ExistingGroupOptions.Add(grp!);
+        }
 
         SelectedProfile = Profiles.FirstOrDefault(p =>
                               string.Equals(p.ProfileName, selectName, StringComparison.OrdinalIgnoreCase))
@@ -129,6 +143,7 @@ public partial class ProfileManagerViewModel : ObservableObject
         _workingProfile = value.Clone();
 
         ProfileName = value.ProfileName;
+        GroupName = value.GroupName ?? string.Empty;
         ConnectionType = value.Connection.Type;
         IpAddress = value.Connection.IpAddress;
         Port = value.Connection.Port;
@@ -137,6 +152,7 @@ public partial class ProfileManagerViewModel : ObservableObject
         WindowsPrinterName = value.Connection.WindowsPrinterName;
         PortraitFeedMode = string.IsNullOrWhiteSpace(value.PortraitFeedMode) ? "None" : value.PortraitFeedMode;
         MaxCarriageWidthMm = Math.Max(0.0, value.MaxCarriageWidthMm);
+        MaxFeedLengthMm = Math.Max(0.0, value.MaxFeedLengthMm);
 
         RefreshMarkStatusTexts();
         OnPropertyChanged(nameof(CanSetDefaultSelected));
@@ -152,6 +168,7 @@ public partial class ProfileManagerViewModel : ObservableObject
 
         var conn = BuildConnection();
         return !string.Equals(SelectedProfile.ProfileName, ProfileName?.Trim(), StringComparison.Ordinal) ||
+               !string.Equals(SelectedProfile.GroupName ?? string.Empty, GroupName?.Trim() ?? string.Empty, StringComparison.Ordinal) ||
                !string.Equals(SelectedProfile.Connection.Type, conn.Type, StringComparison.OrdinalIgnoreCase) ||
                !string.Equals(SelectedProfile.Connection.IpAddress, conn.IpAddress, StringComparison.Ordinal) ||
                SelectedProfile.Connection.Port != conn.Port ||
@@ -159,7 +176,8 @@ public partial class ProfileManagerViewModel : ObservableObject
                SelectedProfile.Connection.BaudRate != conn.BaudRate ||
                !string.Equals(SelectedProfile.Connection.WindowsPrinterName, conn.WindowsPrinterName, StringComparison.Ordinal) ||
                !string.Equals(SelectedProfile.PortraitFeedMode ?? "None", PortraitFeedMode ?? "None", StringComparison.OrdinalIgnoreCase) ||
-               Math.Abs(SelectedProfile.MaxCarriageWidthMm - Math.Max(0.0, MaxCarriageWidthMm)) > 0.01;
+               Math.Abs(SelectedProfile.MaxCarriageWidthMm - Math.Max(0.0, MaxCarriageWidthMm)) > 0.01 ||
+               Math.Abs(SelectedProfile.MaxFeedLengthMm - Math.Max(0.0, MaxFeedLengthMm)) > 0.01;
     }
 
     [RelayCommand]
@@ -175,6 +193,33 @@ public partial class ProfileManagerViewModel : ObservableObject
             ReloadProfiles(targetName);
             OnPropertyChanged(nameof(CanSetDefaultSelected));
             StatusMessage = $"Đã đặt '{targetName}' làm máy cắt mặc định khi mở phần mềm.";
+        }
+    }
+
+    [RelayCommand]
+    private void CloneSelectedProfile()
+    {
+        if (SelectedProfile == null)
+            return;
+
+        if (HasUnsavedEdits())
+            SaveProfile();
+
+        if (SelectedProfile == null)
+            return;
+
+        try
+        {
+            var cloned = SelectedProfile.CreateIncrementedClone(Profiles.ToList());
+            _repository.Save(cloned);
+            HasChangesSaved = true;
+            LastSavedProfileName = cloned.ProfileName;
+            ReloadProfiles(cloned.ProfileName);
+            StatusMessage = $"Đã nhân bản sang '{cloned.ProfileName}' ({cloned.EndpointDisplayText}). Có thể đổi IP/Tên rồi bấm Lưu.";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Không thể nhân bản máy cắt: {ex.Message}", "Lỗi", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -264,9 +309,11 @@ public partial class ProfileManagerViewModel : ObservableObject
 
             // Auto-save immediately so switching marks in Tab 2 works right away
             _workingProfile.ProfileName = ProfileName.Trim();
+            _workingProfile.GroupName = (GroupName ?? string.Empty).Trim();
             _workingProfile.Connection = BuildConnection();
             _workingProfile.PortraitFeedMode = string.IsNullOrWhiteSpace(PortraitFeedMode) ? "None" : PortraitFeedMode;
             _workingProfile.MaxCarriageWidthMm = Math.Max(0.0, MaxCarriageWidthMm);
+            _workingProfile.MaxFeedLengthMm = Math.Max(0.0, MaxFeedLengthMm);
             _repository.Save(_workingProfile);
 
             HasChangesSaved = true;
@@ -316,9 +363,11 @@ public partial class ProfileManagerViewModel : ObservableObject
         {
             var draft = _workingProfile.Clone();
             draft.ProfileName = ProfileName.Trim();
+            draft.GroupName = (GroupName ?? string.Empty).Trim();
             draft.Connection = BuildConnection();
             draft.PortraitFeedMode = string.IsNullOrWhiteSpace(PortraitFeedMode) ? "None" : PortraitFeedMode;
             draft.MaxCarriageWidthMm = Math.Max(0.0, MaxCarriageWidthMm);
+            draft.MaxFeedLengthMm = Math.Max(0.0, MaxFeedLengthMm);
 
             if (!string.IsNullOrWhiteSpace(_originalProfileName) &&
                 !string.Equals(_originalProfileName, draft.ProfileName, StringComparison.OrdinalIgnoreCase))

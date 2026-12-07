@@ -435,7 +435,8 @@ public partial class SkiaCanvasControl : UserControl
                     canvas, paper, placement, asset,
                     pxPerMm, _originScreenX, _originScreenY,
                     highQuality: false,
-                    reusablePaint: fastPaint);
+                    reusablePaint: fastPaint,
+                    clipToCutBounds: sheet.ClipArtworkToCutBounds);
             }
         }
 

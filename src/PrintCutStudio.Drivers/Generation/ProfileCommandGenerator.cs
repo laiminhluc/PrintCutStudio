@@ -296,6 +296,12 @@ public sealed class ProfileCommandGenerator : ICommandGenerator
         return (baseCcw + extraCcw) % 4;
     }
 
+    public static PaperSheet TransformPaperForMachineFeed(
+        PaperSheet sourcePaper,
+        string? portraitFeedMode,
+        int feedRotationCwDegrees)
+        => TransformJobForMachineFeed(sourcePaper, Array.Empty<CutPolyline>(), portraitFeedMode, feedRotationCwDegrees).Paper;
+
     private static (PaperSheet Paper, IReadOnlyList<CutPolyline> CutPaths) TransformJobForMachineFeed(
         PaperSheet sourcePaper,
         IReadOnlyList<CutPolyline> sourcePaths,

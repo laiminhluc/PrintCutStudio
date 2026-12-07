@@ -31,6 +31,17 @@ public partial class CutOrderPreviewWindow : Window
             PlacementGuideCanvas.InvalidateVisual();
         };
         _vm.PlaybackStateChanged += (_, _) => SyncPlaybackTimer();
+        _vm.RequestCloseSingleSuccess += (_, _) =>
+        {
+            _playbackTimer.Stop();
+            DialogResult = true;
+            Close();
+        };
+        Closing += (_, _) =>
+        {
+            if (_vm.IsDispatching)
+                _vm.CancelDispatchCommand.Execute(null);
+        };
         Closed += (_, _) =>
         {
             _playbackTimer.Stop();
@@ -82,7 +93,8 @@ public partial class CutOrderPreviewWindow : Window
                     originScreenX: 0f,
                     originScreenY: bmpH,
                     highQuality: true,
-                    reusablePaint: hqPaint);
+                    reusablePaint: hqPaint,
+                    clipToCutBounds: sourceSheet.ClipArtworkToCutBounds);
             }
         }
 
@@ -125,30 +137,10 @@ public partial class CutOrderPreviewWindow : Window
             _playbackTimer.Start();
     }
 
-    private void OnAcceptCutClick(object sender, RoutedEventArgs e)
-    {
-        // Safety guard: warn + confirm when carriage width exceeds machine MaxCarriageWidthMm, while still allowing intentional override
-        if (_vm.IsExceedingCarriageWidth)
-        {
-            var confirm = MessageBox.Show(
-                $"{_vm.CarriageWidthWarningText}\n\nBạn có chắc chắn vẫn muốn gửi lệnh cắt này xuống máy '{_vm.ProfileName}' không?",
-                "Cảnh báo vượt khổ thanh dao máy cắt",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning);
-
-            if (confirm != MessageBoxResult.Yes)
-                return;
-        }
-
-        _playbackTimer.Stop();
-        DialogResult = true;
-        Close();
-    }
-
-    private void OnCancelClick(object sender, RoutedEventArgs e)
+    private void OnCloseClick(object sender, RoutedEventArgs e)
     {
         _playbackTimer.Stop();
-        DialogResult = false;
+        DialogResult = _vm.HasCompletedAtLeastOneBatch;
         Close();
     }
 
@@ -408,7 +400,7 @@ public partial class CutOrderPreviewWindow : Window
         canvas.Restore();
 
         // 2. Highlight leading edge (bottom) in bright green & Home corner (Bottom-Right)
-        var accentColor = _vm.IsExceedingCarriageWidth
+        var accentColor = _vm.IsExceedingMachineSize
             ? new SKColor(0xEF, 0x44, 0x44)
             : new SKColor(0x22, 0xC5, 0x5E);
 

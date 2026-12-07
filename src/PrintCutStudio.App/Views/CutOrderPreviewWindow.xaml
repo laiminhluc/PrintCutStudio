@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:skia="clr-namespace:SkiaSharp.Views.WPF;assembly=SkiaSharp.Views.WPF"
         xmlns:controls="clr-namespace:PrintCutStudio.App.Controls"
-        Title="Xem trước đường dao, Xoay bản cắt &amp; Sắp xếp thứ tự cắt"
-        Width="1120" Height="730"
-        MinWidth="940" MinHeight="630"
+        Title="Trung tâm Gửi lệnh cắt, Điều phối dàn máy &amp; Mô phỏng đường dao"
+        Width="1360" Height="760"
+        MinWidth="1100" MinHeight="640"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource WindowBg}"
         Foreground="{DynamicResource TextPrimary}">
@@ -63,27 +63,28 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Header & Machine Badge -->
-        <DockPanel Grid.Row="0" Margin="0,0,0,10">
+        <!-- Row 0: Header & Active Preview Machine Reference Badge -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,8">
             <Border DockPanel.Dock="Right"
                     Background="{DynamicResource CardBg}"
                     BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="5"
-                    Padding="10,4">
+                    Padding="10,4"
+                    VerticalAlignment="Center">
                 <TextBlock Text="{Binding MachineHeaderText}" FontSize="12" FontWeight="SemiBold"/>
             </Border>
             <StackPanel>
-                <TextBlock Text="Xem trước &amp; Tối ưu thứ tự cắt" FontSize="15" FontWeight="Bold"/>
-                <TextBlock Text="Xoay hướng nạp giấy &amp; sắp xếp thứ tự cắt thuần theo tọa độ máy — bảo toàn 100% độ chính xác 0.00 mm và giữ nguyên Canvas chính"
+                <TextBlock Text="Trung tâm Gửi lệnh cắt &amp; Điều phối dàn máy" FontSize="15" FontWeight="Bold"/>
+                <TextBlock Text="Chọn 1 hoặc hàng loạt máy cắt — phần mềm tự động mã hóa riêng đúng Profile &amp; hệ quy chiếu của từng máy"
                            Foreground="{DynamicResource TextSecondary}" FontSize="11.5" Margin="0,2,0,0"/>
             </StackPanel>
         </DockPanel>
 
         <!-- Row 1: Cut Order Controls Card -->
-        <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="12,10" Margin="0,0,0,10">
+        <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="12,9" Margin="0,0,0,8" IsEnabled="{Binding IsNotDispatching}">
             <StackPanel>
-                <Grid Margin="0,0,0,8">
+                <Grid Margin="0,0,0,6">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="1.45*"/>
                         <ColumnDefinition Width="10"/>
@@ -101,7 +102,6 @@
                                   SelectedValue="{Binding SelectedMode}"/>
                     </StackPanel>
 
-                    <!-- Conditional Strip Width (shown ONLY in StripMode) -->
                     <StackPanel Grid.Column="2"
                                 Width="116"
                                 Margin="0,0,10,0"
@@ -138,19 +138,257 @@
                     <CheckBox Content="Tối ưu điểm hạ dao trên vòng kín (giảm quãng đường nhấc dao)"
                               IsChecked="{Binding OptimizeClosedStartPoint}"/>
                 </StackPanel>
+
+                <!-- Conditional S-Line / GridSharedCut Status & Per-Cut Fallback Override -->
+                <Border Background="{DynamicResource PanelBg}"
+                        BorderBrush="{DynamicResource AccentBrush}"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        Padding="10,4"
+                        Margin="0,6,0,0"
+                        Visibility="{Binding HasSLinePaths, Converter={StaticResource BoolToVis}}">
+                    <DockPanel>
+                        <CheckBox DockPanel.Dock="Right"
+                                  Content="{Binding SLineOverrideCheckboxLabel}"
+                                  IsChecked="{Binding DisableSLineForThisCut}"
+                                  FontSize="11.5"
+                                  VerticalAlignment="Center"
+                                  ToolTip="Chỉ áp dụng cho lần gửi lệnh cắt này, không thay đổi bố cục trên Canvas hay file .pcs"/>
+                        <TextBlock Text="{Binding SLineStatusBadgeText}"
+                                   Foreground="{DynamicResource AccentBrush}"
+                                   FontWeight="SemiBold"
+                                   FontSize="11.5"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   Margin="0,0,12,0"/>
+                    </DockPanel>
+                </Border>
             </StackPanel>
         </Border>
 
-        <!-- Row 2: Dual Side-by-Side Panels (Left 60%: Cut Order Simulation | Right 40%: Live Printed-Sheet Placement Guide) -->
+        <!-- Row 2: 3-Column Workspace (Left: Multi-Cutter Fleet | Center: Machine-Space Simulation | Right: Printed-Sheet Placement Guide) -->
         <Grid Grid.Row="2" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="6*"/>
+                <ColumnDefinition Width="320" MinWidth="275"/>
                 <ColumnDefinition Width="10"/>
-                <ColumnDefinition Width="4*" MinWidth="290"/>
+                <ColumnDefinition Width="5.6*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="4*" MinWidth="275"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Left Pane: Live Machine-Space Cut-Order Simulation Canvas -->
+            <!-- Column 0: Multi-Cutter Fleet Selection, Grouping & Live Dispatch Status -->
             <Border Grid.Column="0" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
+                <DockPanel>
+                    <!-- Fleet Header + Manage / Add Buttons -->
+                    <Border DockPanel.Dock="Top"
+                            Background="{DynamicResource ToolbarBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,7">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Content="+ Thêm"
+                                        Command="{Binding AddNewMachineFromPltCommand}"
+                                        IsEnabled="{Binding IsNotDispatching}"
+                                        Padding="7,3"
+                                        FontSize="11"
+                                        Margin="0,0,4,0"
+                                        ToolTip="Thêm máy cắt mới từ file .PLT mẫu"/>
+                                <Button Content="⚙ Quản lý"
+                                        Command="{Binding OpenProfileManagerInDialogCommand}"
+                                        IsEnabled="{Binding IsNotDispatching}"
+                                        Padding="7,3"
+                                        FontSize="11"
+                                        ToolTip="Quản lý danh sách máy, nhân bản máy theo dải IP, đặt nhóm &amp; khổ cắt tối đa"/>
+                            </StackPanel>
+                            <TextBlock Text="1. Chọn máy cắt"
+                                       FontWeight="Bold"
+                                       FontSize="12"
+                                       VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Group Filter + Search + Bulk Select/Clear -->
+                    <Border DockPanel.Dock="Top"
+                            Background="{DynamicResource PanelBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="8,6"
+                            IsEnabled="{Binding IsNotDispatching}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.05*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="1.15*"/>
+                                </Grid.ColumnDefinitions>
+                                <ComboBox Grid.Column="0"
+                                          ItemsSource="{Binding GroupFilterOptions}"
+                                          SelectedItem="{Binding SelectedGroupFilter}"
+                                          FontSize="11.5"
+                                          ToolTip="Lọc theo Nhóm / Dàn máy"/>
+                                <TextBox Grid.Column="2"
+                                         Text="{Binding SearchQuery, UpdateSourceTrigger=PropertyChanged}"
+                                         FontSize="11.5"
+                                         ToolTip="Tìm nhanh theo tên máy, địa chỉ IP hoặc tên nhóm"/>
+                            </Grid>
+
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Content="Chọn hết"
+                                            Command="{Binding SelectVisibleMachinesCommand}"
+                                            Padding="6,2"
+                                            FontSize="10.5"
+                                            Margin="0,0,4,0"
+                                            ToolTip="Tích chọn toàn bộ các máy đang hiển thị trong danh sách lọc"/>
+                                    <Button Content="Bỏ chọn"
+                                            Command="{Binding ClearVisibleSelectionCommand}"
+                                            Padding="6,2"
+                                            FontSize="10.5"
+                                            ToolTip="Bỏ tích các máy đang hiển thị"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding FleetSummaryText}"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           FontSize="10.5"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,0,4,0"/>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Bottom tip -->
+                    <Border DockPanel.Dock="Bottom"
+                            Background="{DynamicResource PanelBg}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="0,1,0,0"
+                            Padding="8,5">
+                        <TextBlock Text="💡 Bấm vào dòng máy bất kỳ để xem mô phỏng đường dao &amp; hướng đặt giấy theo đúng hệ quy chiếu của máy đó."
+                                   Foreground="{DynamicResource TextMuted}"
+                                   FontSize="10"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
+                    <!-- Machine Fleet List -->
+                    <Grid>
+                        <ListBox x:Name="FleetListBox"
+                                 ItemsSource="{Binding FilteredMachines}"
+                                 SelectedItem="{Binding PreviewMachine}"
+                                 BorderThickness="0"
+                                 Background="Transparent"
+                                 HorizontalContentAlignment="Stretch"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 Padding="4">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Padding="5,5"
+                                            Margin="0,1"
+                                            CornerRadius="4"
+                                            Background="{DynamicResource CardBg}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <CheckBox Grid.Column="0"
+                                                      IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                                      IsEnabled="{Binding DataContext.IsNotDispatching, ElementName=FleetListBox}"
+                                                      VerticalAlignment="Center"
+                                                      Margin="2,0,8,0"/>
+
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <DockPanel>
+                                                    <Border DockPanel.Dock="Right"
+                                                            Background="{DynamicResource PanelBg}"
+                                                            BorderBrush="{DynamicResource BorderBrush}"
+                                                            BorderThickness="1"
+                                                            CornerRadius="3"
+                                                            Padding="4,0"
+                                                            Margin="4,0,0,0"
+                                                            Visibility="{Binding HasGroupBadge, Converter={StaticResource BoolToVis}}">
+                                                        <TextBlock Text="{Binding GroupBadgeText}"
+                                                                   Foreground="{DynamicResource TextSecondary}"
+                                                                   FontSize="9.5"
+                                                                   FontWeight="SemiBold"/>
+                                                    </Border>
+                                                    <TextBlock Text="{Binding DisplayName}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="12"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </DockPanel>
+
+                                                <TextBlock FontSize="10.5"
+                                                           Foreground="{DynamicResource TextMuted}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           Margin="0,1,0,1">
+                                                    <Run Text="{Binding EndpointText, Mode=OneWay}"/>
+                                                    <Run Text=" · "/>
+                                                    <Run Text="{Binding SizeLimitText, Mode=OneWay}"/>
+                                                </TextBlock>
+
+                                                <TextBlock Text="{Binding StatusText}"
+                                                           FontSize="10.5"
+                                                           FontWeight="SemiBold"
+                                                           TextWrapping="Wrap">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsStatusSuccess}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#16A34A"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsStatusWarning}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#F59E0B"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsStatusSending}" Value="True">
+                                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsStatusError}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#EF4444"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </StackPanel>
+
+                                            <Button Grid.Column="2"
+                                                    Content="+ Nạp PLT"
+                                                    Command="{Binding DataContext.QuickImportMissingMarkCommand, ElementName=FleetListBox}"
+                                                    CommandParameter="{Binding}"
+                                                    Visibility="{Binding CanQuickImportMissingMark, Converter={StaticResource BoolToVis}}"
+                                                    VerticalAlignment="Center"
+                                                    Padding="6,3"
+                                                    Margin="6,0,0,0"
+                                                    FontSize="10"
+                                                    ToolTip="Nạp bổ sung file .PLT mẫu cho kiểu bon hiện tại vào máy này"/>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock Text="Chưa có máy cắt nào.&#x0a;Bấm '+ Thêm' ở góc trên cột này để nạp máy cắt đầu tiên từ file .PLT."
+                                   Visibility="{Binding HasNoMachines, Converter={StaticResource BoolToVis}}"
+                                   Foreground="{DynamicResource TextMuted}"
+                                   FontSize="11.5"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   Margin="16"
+                                   IsHitTestVisible="False"/>
+                    </Grid>
+                </DockPanel>
+            </Border>
+
+            <!-- Column 2: Live Machine-Space Cut-Order Simulation Canvas -->
+            <Border Grid.Column="2" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
                 <DockPanel>
                     <Border DockPanel.Dock="Top"
                             Background="{DynamicResource ToolbarBg}"
@@ -178,17 +416,17 @@
                 </DockPanel>
             </Border>
 
-            <!-- Right Pane: Feed Rotation Controls + Live Artwork Placement Guide -->
-            <Border Grid.Column="2" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
+            <!-- Column 4: Feed Rotation Controls + Live Artwork Placement Guide -->
+            <Border Grid.Column="4" Style="{StaticResource CardBorder}" Padding="0" Margin="0">
                 <DockPanel>
-                    <!-- Header + 4 Quick Rotation Buttons -->
                     <Border DockPanel.Dock="Top"
                             Background="{DynamicResource ToolbarBg}"
                             BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="0,0,0,1"
-                            Padding="10,7">
+                            Padding="10,7"
+                            IsEnabled="{Binding IsNotDispatching}">
                         <StackPanel>
-                            <TextBlock Text="Hướng dẫn đặt bản in vào máy"
+                            <TextBlock Text="2. Hướng dẫn đặt bản in vào máy đang xem"
                                        FontWeight="SemiBold"
                                        FontSize="12"
                                        Margin="0,0,0,6"/>
@@ -228,7 +466,7 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Bottom Guide Text + Red Carriage-Width Warning -->
+                    <!-- Bottom Guide Text + Red 2D Machine Size Warning -->
                     <Border DockPanel.Dock="Bottom"
                             Background="{DynamicResource PanelBg}"
                             BorderBrush="{DynamicResource BorderBrush}"
@@ -251,8 +489,8 @@
                                     CornerRadius="4"
                                     Padding="8,5"
                                     Margin="0,6,0,0"
-                                    Visibility="{Binding IsExceedingCarriageWidth, Converter={StaticResource BoolToVis}}">
-                                <TextBlock Text="{Binding CarriageWidthWarningText}"
+                                    Visibility="{Binding IsExceedingMachineSize, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="{Binding MachineSizeWarningText}"
                                            Foreground="#FCA5A5"
                                            FontSize="11"
                                            FontWeight="SemiBold"
@@ -261,7 +499,6 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Live Rotated Printed-Sheet Snapshot + Feed Arrows -->
                     <skia:SKElement x:Name="PlacementGuideCanvas" PaintSurface="OnPaintPlacementGuideSurface"/>
                 </DockPanel>
             </Border>
@@ -307,7 +544,7 @@
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1"
                 CornerRadius="6"
-                Padding="10,7"
+                Padding="10,6"
                 Margin="0,0,0,8">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
@@ -358,34 +595,51 @@
                        TextWrapping="Wrap"/>
         </Border>
 
-        <!-- Row 6: Bottom Action Bar -->
+        <!-- Row 6: Bottom Fleet Dispatch Action Bar -->
         <DockPanel Grid.Row="6">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button Content="Lưu .PLT..."
                         Command="{Binding SaveOrderedPltCommand}"
+                        IsEnabled="{Binding IsNotDispatching}"
                         Padding="12,6"
                         Margin="0,0,8,0"
-                        ToolTip="Xuất file .PLT đã áp dụng đúng thứ tự cắt và góc xoay này ra ổ đĩa"/>
-                <Button Content="Bắt đầu cắt ngay"
-                        Click="OnAcceptCutClick"
+                        ToolTip="Xuất file .PLT theo đúng hệ quy chiếu máy đang chọn xem, thứ tự cắt và góc xoay"/>
+                <Button Content="⏹ Dừng gửi"
+                        Command="{Binding CancelDispatchCommand}"
+                        Visibility="{Binding IsDispatching, Converter={StaticResource BoolToVis}}"
+                        Style="{StaticResource DangerButton}"
+                        Padding="12,6"
+                        Margin="0,0,8,0"/>
+                <Button Content="{Binding RetryFailedButtonLabel}"
+                        Command="{Binding RetryFailedMachinesCommand}"
+                        Visibility="{Binding HasFailedMachines, Converter={StaticResource BoolToVis}}"
+                        Padding="12,6"
+                        Margin="0,0,8,0"
+                        ToolTip="Chỉ gửi lại cho đúng các máy vừa bị lỗi mạng, không gửi đè lại các máy đã nhận lệnh thành công"/>
+                <Button Content="{Binding SendButtonLabel}"
+                        Command="{Binding StartDispatchCommand}"
+                        IsEnabled="{Binding IsNotDispatching}"
                         Style="{StaticResource PrimaryButton}"
                         Padding="16,6"
                         Margin="0,0,8,0"/>
-                <Button Content="Hủy"
-                        Click="OnCancelClick"
+                <Button Content="{Binding CloseButtonLabel}"
+                        Click="OnCloseClick"
+                        IsEnabled="{Binding IsNotDispatching}"
                         MinWidth="78"
                         Padding="12,6"/>
             </StackPanel>
 
             <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
-                <CheckBox Content="Lần sau cắt nhanh không cần mở hộp thoại này (mở lại trong Menu Máy cắt)"
-                          IsChecked="{Binding SkipPreviewDialogOnCut}"
-                          FontSize="11.5"/>
+                <TextBlock Text="{Binding LastDispatchSummary}"
+                           Foreground="{DynamicResource AccentBrush}"
+                           FontWeight="SemiBold"
+                           FontSize="12"
+                           TextTrimming="CharacterEllipsis"/>
                 <TextBlock Text="{Binding StatusBannerText}"
                            Foreground="{DynamicResource TextSecondary}"
                            FontSize="11"
                            TextTrimming="CharacterEllipsis"
-                           Margin="0,2,0,0"/>
+                           Margin="0,1,0,0"/>
             </StackPanel>
         </DockPanel>
     </Grid>

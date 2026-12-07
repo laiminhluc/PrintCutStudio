@@ -1,9 +1,9 @@
 <Window x:Class="PrintCutStudio.App.Views.ProfileManagerWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Quản lý máy cắt (Bon tròn &amp; Bon chữ L)"
-        Width="780" Height="560"
-        MinWidth="700" MinHeight="510"
+        Title="Quản lý dàn máy cắt (Nhóm máy, Khổ cắt &amp; Kiểu bon)"
+        Width="860" Height="620"
+        MinWidth="760" MinHeight="550"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource WindowBg}"
         Foreground="{DynamicResource TextPrimary}">
@@ -26,13 +26,18 @@
         <!-- Left: Machine List -->
         <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource CardBorder}" Margin="0">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="Danh sách máy cắt (double-click để chọn)" Style="{StaticResource SectionHeader}"/>
+                <TextBlock DockPanel.Dock="Top" Text="Danh sách máy cắt" Style="{StaticResource SectionHeader}"/>
 
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                    <Button Content="⧉ Nhân bản máy đang chọn (tự tăng IP)"
+                            Command="{Binding CloneSelectedProfileCommand}"
+                            IsEnabled="{Binding HasSelectedProfile}"
+                            ToolTip="Copy toàn bộ cấu hình .PLT, kiểu bon, nhóm &amp; khổ cắt sang máy mới và tự động tăng số đuôi IP +1"
+                            Margin="0,0,0,6"/>
                     <Button Content="★ Đặt làm mặc định"
                             Command="{Binding SetDefaultSelectedCommand}"
                             IsEnabled="{Binding CanSetDefaultSelected}"
-                            ToolTip="Tự động chọn máy này làm máy cắt đầu ra mỗi khi mở phần mềm"
+                            ToolTip="Đặt làm máy ưu tiên mặc định khi chưa có lịch sử chọn dàn máy"
                             Margin="0,0,0,6"/>
                     <Button Content="+ Thêm máy từ file .PLT"
                             Command="{Binding ImportFromPltCommand}"
@@ -62,24 +67,35 @@
         </Border>
 
         <!-- Right: Friendly Machine Settings + Dual Mark Config -->
-        <StackPanel Grid.Row="0" Grid.Column="2">
+        <ScrollViewer Grid.Row="0" Grid.Column="2" VerticalScrollBarVisibility="Auto">
+        <StackPanel>
 
-            <!-- 1. Machine Name & Connection -->
+            <!-- 1. Machine Name, Group & Connection -->
             <Border Style="{StaticResource CardBorder}">
                 <StackPanel IsEnabled="{Binding HasSelectedProfile}">
-                    <TextBlock Text="1. Thông tin máy cắt &amp; Địa chỉ kết nối" Style="{StaticResource SectionHeader}"/>
+                    <TextBlock Text="1. Thông tin máy cắt, Nhóm máy &amp; Địa chỉ kết nối" Style="{StaticResource SectionHeader}"/>
 
                     <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.8*"/>
+                            <ColumnDefinition Width="1.35*"/>
                             <ColumnDefinition Width="10"/>
-                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="1.15*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="0.95*"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Tên máy cắt" Style="{StaticResource FieldLabel}"/>
                             <TextBox Text="{Binding ProfileName, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
                         <StackPanel Grid.Column="2">
+                            <TextBlock Text="Nhóm / Dàn máy (tùy chọn)"
+                                       Style="{StaticResource FieldLabel}"
+                                       ToolTip="Đặt tên dàn/khu vực (vd: Dàn K8, Dàn B13, Tầng 1) để lọc và tích chọn nhanh cả dàn khi gửi lệnh cắt."/>
+                            <ComboBox ItemsSource="{Binding ExistingGroupOptions}"
+                                      Text="{Binding GroupName, UpdateSourceTrigger=PropertyChanged}"
+                                      IsEditable="True"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
                             <TextBlock Text="Kiểu kết nối" Style="{StaticResource FieldLabel}"/>
                             <ComboBox ItemsSource="{Binding ConnectionTypeOptions}" SelectedItem="{Binding ConnectionType}"/>
                         </StackPanel>
@@ -145,29 +161,37 @@
                                FontSize="11.5"
                                Margin="0,0,0,8"/>
 
-                    <!-- Portrait Sheet Feed Orientation & Carriage Width Limit -->
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="10"/>
-                            <ColumnDefinition Width="150"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="Chiều nạp khổ dọc (khi Cao &gt; Rộng, vd: 320×420 mm)"
-                                       Style="{StaticResource FieldLabel}"
-                                       ToolTip="Với máy kéo tờ ngang như K8 Pro / B13 Plus (cạnh dài trục X, cạnh ngắn trục Y), tùy chọn này tự xoay lệnh cắt 270° để giữ nguyên bố cục trên Canvas và file in PDF."/>
-                            <ComboBox ItemsSource="{Binding PortraitFeedModeOptions}"
-                                      DisplayMemberPath="Label"
-                                      SelectedValuePath="Value"
-                                      SelectedValue="{Binding PortraitFeedMode}"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="Khổ thanh dao tối đa (mm)"
-                                       Style="{StaticResource FieldLabel}"
-                                       ToolTip="Giới hạn chiều ngang trục Y của máy (vd: 330 mm cho K8 Pro / B13 Plus; nhập 0 để không giới hạn). Dùng để cảnh báo khi xoay ngang tờ lớn."/>
-                            <TextBox Text="{Binding MaxCarriageWidthMm, UpdateSourceTrigger=LostFocus}"/>
-                        </StackPanel>
-                    </Grid>
+                    <!-- Portrait Sheet Feed Orientation & 2D Max Cutting Dimensions -->
+                    <StackPanel>
+                        <TextBlock Text="Chiều nạp khổ dọc (khi Cao &gt; Rộng, vd: 320×420 mm)"
+                                   Style="{StaticResource FieldLabel}"
+                                   ToolTip="Với máy kéo tờ ngang như K8 Pro / B13 Plus (cạnh dài trục X, cạnh ngắn trục Y), tùy chọn này tự xoay lệnh cắt 270° để giữ nguyên bố cục trên Canvas và file in PDF."/>
+                        <ComboBox ItemsSource="{Binding PortraitFeedModeOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding PortraitFeedMode}"
+                                  Margin="0,0,0,8"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Khổ ngang thanh dao tối đa (mm, 0 = KGH)"
+                                           Style="{StaticResource FieldLabel}"
+                                           ToolTip="Giới hạn chiều ngang trục Y của máy (vd: 330 mm cho K8 Pro / B13 Plus; nhập 0 để không giới hạn)."/>
+                                <TextBox Text="{Binding MaxCarriageWidthMm, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Chiều dài cắt tối đa (mm, 0 = KGH / Cuộn)"
+                                           Style="{StaticResource FieldLabel}"
+                                           ToolTip="Giới hạn chiều dài kéo giấy trục X (vd: 490 mm cho khay tờ rời A3+; nhập 0 nếu máy kéo cuộn dài không giới hạn)."/>
+                                <TextBox Text="{Binding MaxFeedLengthMm, UpdateSourceTrigger=LostFocus}"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
                 </StackPanel>
             </Border>
 
@@ -218,22 +242,18 @@
                 </StackPanel>
             </Border>
         </StackPanel>
+        </ScrollViewer>
 
         <!-- Bottom Action Bar -->
         <DockPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,12,0,0">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" Margin="12,0,0,0">
-                <Button Content="Chọn máy này"
-                        Command="{Binding SelectAndApplyCommand}"
-                        IsEnabled="{Binding HasSelectedProfile}"
-                        Style="{StaticResource PrimaryButton}"
-                        Margin="0,0,8,0"
-                        MinWidth="115"/>
                 <Button Content="Lưu thay đổi"
                         Command="{Binding SaveProfileCommand}"
                         IsEnabled="{Binding HasSelectedProfile}"
+                        Style="{StaticResource PrimaryButton}"
                         Margin="0,0,8,0"
-                        MinWidth="108"/>
-                <Button Content="Đóng" Click="OnCloseClicked" MinWidth="76"/>
+                        MinWidth="120"/>
+                <Button Content="Đóng" Click="OnCloseClicked" MinWidth="80"/>
             </StackPanel>
             <TextBlock Text="{Binding StatusMessage}"
                        Foreground="{DynamicResource TextSecondary}"

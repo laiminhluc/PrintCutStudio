@@ -84,7 +84,8 @@ public enum NestingMode
 {
     RectangularMaxRects,
     TrueShapeSaving,
-    GridSharedCut
+    GridSharedCut,
+    SLineContinuous
 }
 
 public enum NestingRotationMode
@@ -115,9 +116,9 @@ public sealed class NestingOptions
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;
     /// <summary>
     /// Over-extension (mm) added to outer endpoints of straight shared-edge grid cut lines
-    /// in <see cref="NestingMode.GridSharedCut"/> mode to guarantee clean corner release.
+    /// for sharp rectangular shapes in <see cref="NestingMode.GridSharedCut"/> (S-Line) mode to guarantee clean corner release.
     /// </summary>
-    public double GridCutExtendMm { get; set; } = 1.0;
+    public double GridCutExtendMm { get; set; } = 1.5;
     public PaperSheet Paper { get; set; } = PaperSheet.CreateDefaultA4();
     public RegistrationMarkSpec RegistrationMarks { get; set; } = new();
 }
@@ -145,6 +146,8 @@ public sealed class StickerDesign
     public bool IncludeInnerHoles { get; set; }
     public ContourShapeMode ShapeMode { get; set; } = ContourShapeMode.AutoDetect;
     public double CornerRadiusMm { get; set; } = 0.0;
+    public ContourShapeMode DetectedShape { get; set; } = ContourShapeMode.Freeform;
+    public double DetectedCornerRadiusMm { get; set; } = 0.0;
     public string DetectedShapeLabel { get; set; } = string.Empty;
 
     /// <summary>
@@ -197,6 +200,8 @@ public sealed class StickerDesign
         IncludeInnerHoles = IncludeInnerHoles,
         ShapeMode = ShapeMode,
         CornerRadiusMm = CornerRadiusMm,
+        DetectedShape = DetectedShape,
+        DetectedCornerRadiusMm = DetectedCornerRadiusMm,
         DetectedShapeLabel = DetectedShapeLabel,
         CutContoursMm = CutContoursMm.Select(c => c.Clone()).ToList(),
         OpaquePixelMask = OpaquePixelMask?.ToArray(),
@@ -279,6 +284,31 @@ public sealed class NestedPlacement
         return deg is 90 or 270 ? (heightMm, widthMm) : (widthMm, heightMm);
     }
 
+    public (double MinX, double MinY, double MaxX, double MaxY) GetCutBoundsMm()
+    {
+        bool hasPts = false;
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+
+        foreach (var path in CutPathsMm)
+        {
+            foreach (var pt in path.Points)
+            {
+                hasPts = true;
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.Y > maxY) maxY = pt.Y;
+            }
+        }
+
+        if (hasPts)
+            return (minX, minY, maxX, maxY);
+
+        var (rotW, rotH) = GetRotatedBoxSize(ArtworkWidthMm, ArtworkHeightMm, RotationDegrees);
+        return (ArtworkXMm, ArtworkYMm, ArtworkXMm + rotW, ArtworkYMm + rotH);
+    }
+
     public NestedPlacement Clone() => new()
     {
         DesignId = DesignId,
@@ -304,15 +334,26 @@ public sealed class NestedSheet
     public double UtilizationPercent { get; init; }
 
     /// <summary>
-    /// Sheet-level merged straight cut lines generated in <see cref="NestingMode.GridSharedCut"/> mode.
+    /// Sheet-level shared/continuous cut lines generated in <see cref="NestingMode.GridSharedCut"/> or <see cref="NestingMode.SLineContinuous"/> mode.
     /// When non-empty, replaces per-placement contours for canvas rendering, PDF export, and cutter output.
     /// </summary>
     public List<CutPolyline>? SharedCutPathsMm { get; set; }
 
-    public CutJob ToCutJob(string? jobName = null)
+    /// <summary>
+    /// Records which nesting mode produced this sheet so UI badges and per-cut override toggles distinguish GridSharedCut vs SLineContinuous.
+    /// </summary>
+    public NestingMode GeneratedMode { get; set; } = NestingMode.RectangularMaxRects;
+
+    /// <summary>
+    /// True in <see cref="NestingMode.SLineContinuous"/> when at least one placement is packed tighter than its full raster/vector artwork box,
+    /// instructing Canvas and PDF exporters to clip each placement's artwork to its tight cut-contour bounding box.
+    /// </summary>
+    public bool ClipArtworkToCutBounds { get; set; }
+
+    public CutJob ToCutJob(string? jobName = null, bool useSharedPaths = true)
     {
         var cutPaths = new List<CutPolyline>();
-        if (SharedCutPathsMm is { Count: > 0 })
+        if (useSharedPaths && SharedCutPathsMm is { Count: > 0 })
         {
             foreach (var path in SharedCutPathsMm)
                 cutPaths.Add(path.Clone());
@@ -344,7 +385,9 @@ public sealed class NestedSheet
         RegistrationMarks = RegistrationMarks.Clone(),
         Placements = Placements.Select(p => p.Clone()).ToList(),
         UtilizationPercent = UtilizationPercent,
-        SharedCutPathsMm = SharedCutPathsMm?.Select(p => p.Clone()).ToList()
+        SharedCutPathsMm = SharedCutPathsMm?.Select(p => p.Clone()).ToList(),
+        GeneratedMode = GeneratedMode,
+        ClipArtworkToCutBounds = ClipArtworkToCutBounds
     };
 }
 

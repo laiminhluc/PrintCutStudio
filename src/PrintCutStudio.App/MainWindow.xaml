@@ -31,7 +31,7 @@
                 <MenuItem Header="Mở file bài cắt (.pcs)..." InputGestureText="Ctrl+O" Command="{Binding OpenProjectFromFileCommand}"/>
                 <Separator/>
                 <MenuItem Header="Xuất PDF in 1:1 kèm bon cắt..." Command="{Binding ExportPrintPdfCommand}"/>
-                <MenuItem Header="Lưu lệnh cắt tờ hiện tại ra .PLT..." Command="{Binding SaveGeneratedPltCommand}"/>
+                <MenuItem Header="Gửi lệnh cắt / Xuất .PLT theo máy..." Command="{Binding CutActiveSheetCommand}"/>
                 <Separator/>
                 <MenuItem Header="Thoát" Click="OnExitMenuClick"/>
             </MenuItem>
@@ -52,18 +52,13 @@
                 <MenuItem Header="Đảo chiều Ngang / Dọc" Command="{Binding SwapPaperOrientationCommand}" IsEnabled="{Binding IsLayoutEditable}"/>
             </MenuItem>
             <MenuItem Header="_Máy cắt">
-                <MenuItem Header="+ Thêm máy cắt mới từ file .PLT..." Command="{Binding ImportProfileFromPltCommand}"/>
-                <MenuItem Header="Quản lý máy cắt &amp; kết nối..." Command="{Binding OpenProfileManagerCommand}"/>
+                <MenuItem Header="Gửi lệnh cắt &amp; Điều phối dàn máy..." Command="{Binding CutActiveSheetCommand}"/>
                 <Separator/>
-                <MenuItem Header="Xem trước &amp; Sắp xếp thứ tự cắt..." Command="{Binding OpenCutOrderPreviewCommand}"/>
-                <MenuItem Header="Cắt tờ hiện tại" Command="{Binding CutActiveSheetCommand}"/>
-                <MenuItem Header="Test kết nối máy cắt" Command="{Binding TestConnectionCommand}"/>
+                <MenuItem Header="Quản lý dàn máy cắt &amp; Nhân bản IP..." Command="{Binding OpenProfileManagerCommand}"/>
+                <MenuItem Header="+ Thêm máy cắt mới từ file .PLT..." Command="{Binding ImportProfileFromPltCommand}"/>
             </MenuItem>
             <MenuItem Header="_Công cụ">
-                <MenuItem Header="Công cụ kỹ thuật &amp; Kiểm thử máy cắt..." Command="{Binding OpenCutterToolsCommand}"/>
-                <Separator/>
-                <MenuItem Header="Cắt hình vuông test 50×50 mm" Command="{Binding GenerateAndCutSquare50x50Command}"/>
-                <MenuItem Header="Gửi file .PLT có sẵn..." Command="{Binding SendExistingPltFileCommand}"/>
+                <MenuItem Header="Công cụ kỹ thuật &amp; Kiểm thử từng máy..." Command="{Binding OpenCutterToolsCommand}"/>
             </MenuItem>
             <MenuItem Header="_Cài đặt">
                 <MenuItem Header="Mật khẩu &amp; Khóa bài cắt..." Command="{Binding OpenSecuritySettingsCommand}"/>
@@ -92,37 +87,16 @@
 
                     <Border Width="1" Background="{DynamicResource BorderBrush}" Margin="2,3,10,3"/>
 
-                    <TextBlock Text="Máy cắt:" Foreground="{DynamicResource TextSecondary}" Margin="0,0,6,0" FontSize="12"/>
-                    <ComboBox ItemsSource="{Binding Profiles}"
-                              SelectedItem="{Binding SelectedProfile}"
-                              DisplayMemberPath="ToolbarDisplayName"
-                              Width="185"
-                              Margin="0,0,5,0"/>
-
-                    <Button Content="⚙"
-                            Command="{Binding OpenProfileManagerCommand}"
-                            ToolTip="Quản lý máy cắt, địa chỉ IP và kiểu bon"
-                            Padding="8,4"
-                            Margin="0,0,5,0"/>
-
-                    <Button Content="+ Thêm máy"
-                            Command="{Binding ImportProfileFromPltCommand}"
-                            Visibility="{Binding HasNoProfiles, Converter={StaticResource BoolToVis}}"
-                            ToolTip="Nạp file .PLT mẫu để thêm máy cắt đầu tiên"
-                            Margin="0,0,5,0"/>
-
-                    <Border Width="1" Background="{DynamicResource BorderBrush}" Margin="5,3,10,3"/>
-
                     <Button Content="Xuất PDF in 1:1"
                             Command="{Binding ExportPrintPdfCommand}"
                             ToolTip="Xuất file PDF in chuẩn tỷ lệ 1:1 kèm 4 bon cắt"
                             Margin="0,0,6,0"/>
 
-                    <Button Content="Cắt tờ hiện tại"
+                    <Button Content="Gửi lệnh cắt..."
                             Command="{Binding CutActiveSheetCommand}"
                             IsEnabled="{Binding IsNotBusy}"
                             Style="{StaticResource PrimaryButton}"
-                            ToolTip="Gửi lệnh cắt tờ đang hiển thị tới máy cắt"/>
+                            ToolTip="Mở Trung tâm Gửi lệnh cắt để chọn 1 hoặc hàng loạt máy cắt, xem mô phỏng đường dao và bắn lệnh cắt"/>
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
@@ -608,6 +582,9 @@
                                 <RadioButton Style="{StaticResource ColorSwatchRadio}" Background="#111827"
                                              Command="{Binding SetCutPathColorCommand}" CommandParameter="#111827"
                                              ToolTip="Đen (nổi rõ trên nền sáng/vàng)"/>
+                                <RadioButton Style="{StaticResource ColorSwatchRadio}" Background="#2563EB"
+                                             Command="{Binding SetCutPathColorCommand}" CommandParameter="#2563EB"
+                                             ToolTip="Xanh dương đậm (nổi rõ trên nền sáng/vàng/trắng)"/>
                             </StackPanel>
 
                             <Grid>
@@ -923,37 +900,57 @@
                                         <RadioButton Content="Xếp kẻ ô cắt thẳng (Vuông / Chữ nhật)"
                                                      IsChecked="{Binding UseGridSharedCutNesting}"
                                                      GroupName="NestMode"
-                                                     ToolTip="Xếp sát cạnh và cắt bằng các đường thẳng dọc/ngang chung ranh giới — cắt cực nhanh, tiết kiệm giấy tối đa."
+                                                     ToolTip="Cắt từng đường thẳng băng qua cạnh chung theo hàng và cột (có nhấc dao cuối mỗi hàng/cột)."
+                                                     Margin="0,0,0,5"/>
+                                        <RadioButton Content="Xếp sát cạnh cắt liên tục S-Line (Hình học cơ bản)"
+                                                     IsChecked="{Binding UseSLineContinuousNesting}"
+                                                     GroupName="NestMode"
+                                                     ToolTip="Vuông/CN: nối toàn bộ thành 2 đường S-Line ngang &amp; dọc liên tục không nhấc dao (+1.5 mm lố rìa); Tròn/Elip/Bo góc: 2 sóng S-Line ngược pha mượt mỗi hàng."
                                                      Margin="0,0,0,8"/>
 
-                                        <!-- Cắt lố rìa (Extend) — chỉ hiển thị khi bật chế độ Cắt kẻ ô thẳng -->
+                                        <!-- Cắt lố rìa góc vuông (Extend) — hiển thị khi bật Kẻ ô cắt thẳng hoặc Cắt liên tục S-Line -->
                                         <Border Background="{DynamicResource PanelBg}"
                                                 BorderBrush="{DynamicResource BorderBrush}"
                                                 BorderThickness="1"
                                                 CornerRadius="5"
                                                 Padding="8,6"
                                                 Margin="0,0,0,8"
-                                                Visibility="{Binding IsGridSharedCutMode, Converter={StaticResource BoolToVis}}">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="8"/>
-                                                    <ColumnDefinition Width="92"/>
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                    <TextBlock Text="Cắt lố rìa (Extend)" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0"/>
-                                                    <TextBlock Text="Kéo dài nét cắt ra ngoài rìa để đứt rời góc"
-                                                               Foreground="{DynamicResource TextMuted}"
-                                                               FontSize="10.5"
-                                                               TextWrapping="Wrap"/>
-                                                </StackPanel>
-                                                <controls:NumericUpDownControl Grid.Column="2"
-                                                                               Value="{Binding GridCutExtendMm}"
-                                                                               Minimum="0" Maximum="5"
-                                                                               Step="0.1" Decimals="1" Suffix="mm"
-                                                                               VerticalAlignment="Center"
-                                                                               ToolTip="Độ cắt lố ra ngoài mép rìa (mặc định 1.0 mm). Tự động chặn tại khớp chữ T để không đâm vào tem kế bên."/>
-                                            </Grid>
+                                                Visibility="{Binding ShowGridCutExtendPanel, Converter={StaticResource BoolToVis}}">
+                                            <StackPanel>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="8"/>
+                                                        <ColumnDefinition Width="92"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                        <TextBlock Text="Cắt lố rìa góc vuông (mm)" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0"/>
+                                                        <TextBlock Text="Cắt lố ra ngoài biên cho hình góc vuông (mặc định 1.5 mm)"
+                                                                   Foreground="{DynamicResource TextMuted}"
+                                                                   FontSize="10.5"
+                                                                   TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                    <controls:NumericUpDownControl Grid.Column="2"
+                                                                                   Value="{Binding GridCutExtendMm}"
+                                                                                   Minimum="0" Maximum="5"
+                                                                                   Step="0.1" Decimals="1" Suffix="mm"
+                                                                                   VerticalAlignment="Center"
+                                                                                   ToolTip="Độ cắt lố ra ngoài mép biên cho hình vuông/chữ nhật góc vuông (mặc định 1.5 mm). Tự chặn tại khớp chữ T và bon định vị."/>
+                                                </Grid>
+                                                <TextBlock Text="• Vuông/CN: nối thành 2 nét S-Line ngang &amp; dọc liên tục không nhấc dao. Tròn/Elip/Bo góc: 2 sóng lượn ngược pha mỗi hàng. Hình tự do giữ cắt thường."
+                                                           Visibility="{Binding IsSLineMode, Converter={StaticResource BoolToVis}}"
+                                                           Foreground="{DynamicResource TextMuted}"
+                                                           FontSize="10"
+                                                           TextWrapping="Wrap"
+                                                           Margin="0,5,0,0"/>
+                                                <TextBlock Text="⚠ Đặt khoảng cách tem = 0 mm để tem Tròn / Elip / Bo góc chạm cạnh và nối sóng S-Line liên tục."
+                                                           Visibility="{Binding ShowSLineSpacingHint, Converter={StaticResource BoolToVis}}"
+                                                           Foreground="#F59E0B"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="10"
+                                                           TextWrapping="Wrap"
+                                                           Margin="0,4,0,0"/>
+                                            </StackPanel>
                                         </Border>
 
                                         <Border Background="{DynamicResource PanelBg}"
@@ -1033,26 +1030,6 @@
                                                          IsChecked="{Binding UseCornerLMarks}"
                                                          GroupName="MarkType"/>
                                         </StackPanel>
-
-                                        <!-- Missing Mark Protocol Warning + 1-Click PLT Import -->
-                                        <Border Background="{DynamicResource WarningBannerBg}"
-                                                BorderBrush="{DynamicResource WarningBannerBorder}"
-                                                BorderThickness="1"
-                                                CornerRadius="5"
-                                                Padding="8"
-                                                Margin="0,8,0,0"
-                                                Visibility="{Binding IsActiveMarkProtocolMissing, Converter={StaticResource BoolToVis}}">
-                                            <StackPanel>
-                                                <TextBlock Text="{Binding MissingMarkProtocolMessage}"
-                                                           Foreground="{DynamicResource WarningBrush}"
-                                                           TextWrapping="Wrap"
-                                                           FontSize="11.5"
-                                                           Margin="0,0,0,6"/>
-                                                <Button Content="+ Nạp file .PLT mẫu cho kiểu bon này..."
-                                                        Command="{Binding ImportMissingMarkProtocolCommand}"
-                                                        Style="{StaticResource PrimaryButton}"/>
-                                            </StackPanel>
-                                        </Border>
                                     </StackPanel>
                                 </Border>
 
