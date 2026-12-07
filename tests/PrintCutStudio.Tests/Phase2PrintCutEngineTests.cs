@@ -3092,4 +3092,71 @@ public sealed class Phase2PrintCutEngineTests
         Assert.NotNull(origAsset.VectorPicture);
         Assert.Equal(64f, origAsset.VectorPicture!.CullRect.Width);
     }
+
+    // ==================== SHIPPED DEFAULT PROFILES SEED-ONCE & RESTORE TESTS ====================
+
+    [Fact]
+    public void ProfileRepository_SeedDefaultProfilesOnce_RespectsUserDeletesAndEditsAndSupportsRestore()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"PrintCutStudio_SeedTest_{Guid.NewGuid():N}");
+        string userProfilesDir = Path.Combine(tempRoot, "UserProfiles");
+        string bundledDefaultsDir = Path.Combine(tempRoot, "DefaultProfiles");
+
+        try
+        {
+            Directory.CreateDirectory(bundledDefaultsDir);
+            var k8Seed = MachineProfile.CreateDefaultCcdA4Profile();
+            k8Seed.ProfileName = "K8 Pro";
+            k8Seed.Connection.IpAddress = "192.168.1.100";
+            var b13Seed = MachineProfile.CreateDefaultCcdA4Profile();
+            b13Seed.ProfileName = "B13 Plus";
+            b13Seed.Connection.IpAddress = "192.168.1.100";
+
+            new ProfileRepository(bundledDefaultsDir).Save(k8Seed);
+            new ProfileRepository(bundledDefaultsDir).Save(b13Seed);
+
+            // 1. First launch on clean machine seeds both defaults
+            var repo1 = new ProfileRepository(userProfilesDir, bundledDefaultsDir);
+            var loaded1 = repo1.LoadAll();
+            Assert.Equal(2, loaded1.Count);
+
+            // 2. User customizes K8 IP and deletes B13 Plus
+            var k8User = loaded1.Single(p => p.ProfileName == "K8 Pro");
+            k8User.Connection.IpAddress = "192.168.1.205";
+            repo1.Save(k8User);
+            Assert.True(repo1.Delete("B13 Plus"));
+
+            // 3. Next launch: B13 Plus must NOT respawn and K8 IP must NOT be overwritten!
+            var repo2 = new ProfileRepository(userProfilesDir, bundledDefaultsDir);
+            var loaded2 = repo2.LoadAll();
+            var onlyK8 = Assert.Single(loaded2);
+            Assert.Equal("K8 Pro", onlyK8.ProfileName);
+            Assert.Equal("192.168.1.205", onlyK8.Connection.IpAddress);
+
+            // 4. App upgrade ships a 3rd default profile -> seeds ONLY the new 3rd profile
+            var v2Seed = MachineProfile.CreateDefaultCcdA4Profile();
+            v2Seed.ProfileName = "Cutter V2";
+            new ProfileRepository(bundledDefaultsDir).Save(v2Seed);
+
+            var repo3 = new ProfileRepository(userProfilesDir, bundledDefaultsDir);
+            var loaded3 = repo3.LoadAll();
+            Assert.Equal(2, loaded3.Count);
+            Assert.Contains(loaded3, p => p.ProfileName == "K8 Pro" && p.Connection.IpAddress == "192.168.1.205");
+            Assert.Contains(loaded3, p => p.ProfileName == "Cutter V2");
+            Assert.DoesNotContain(loaded3, p => p.ProfileName == "B13 Plus");
+
+            // 5. Explicit RestoreDefaultProfiles(overwriteExisting: false) restores deleted B13 Plus without clobbering K8 IP!
+            var (restored, existing) = repo3.RestoreDefaultProfiles(overwriteExisting: false);
+            Assert.Equal(1, restored);
+            Assert.Equal(2, existing);
+            var loaded4 = repo3.LoadAll();
+            Assert.Equal(3, loaded4.Count);
+            Assert.Equal("192.168.1.205", loaded4.Single(p => p.ProfileName == "K8 Pro").Connection.IpAddress);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

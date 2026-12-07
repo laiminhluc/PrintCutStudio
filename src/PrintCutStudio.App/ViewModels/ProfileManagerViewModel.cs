@@ -60,6 +60,7 @@ public partial class ProfileManagerViewModel : ObservableObject
 
     public bool HasSelectedProfile => SelectedProfile != null;
     public bool CanSetDefaultSelected => SelectedProfile != null && !SelectedProfile.IsDefault;
+    public bool HasBundledDefaults => _repository.HasBundledDefaults;
     public bool IsTcpSelected => string.Equals(ConnectionType, "TCP", StringComparison.OrdinalIgnoreCase);
     public bool IsComSelected => string.Equals(ConnectionType, "COM", StringComparison.OrdinalIgnoreCase);
     public bool IsRawPrinterSelected => string.Equals(ConnectionType, "RAW_PRINTER", StringComparison.OrdinalIgnoreCase);
@@ -352,6 +353,49 @@ public partial class ProfileManagerViewModel : ObservableObject
         HasChangesSaved = true;
         ReloadProfiles();
         StatusMessage = $"Đã xóa máy '{name}'.";
+    }
+
+    [RelayCommand]
+    private void RestoreDefaultProfiles()
+    {
+        if (!_repository.HasBundledDefaults)
+        {
+            StatusMessage = "Không tìm thấy thư mục máy mẫu đi kèm bộ cài.";
+            return;
+        }
+
+        try
+        {
+            var (restored, existing) = _repository.RestoreDefaultProfiles(overwriteExisting: false);
+            if (restored > 0)
+            {
+                HasChangesSaved = true;
+                ReloadProfiles(SelectedProfile?.ProfileName);
+                StatusMessage = $"Đã khôi phục {restored} máy mẫu (giữ nguyên các máy đang có).";
+                return;
+            }
+
+            if (existing > 0)
+            {
+                var confirm = MessageBox.Show(
+                    "Tất cả máy cắt mẫu đã có sẵn trong danh sách.\nBạn có muốn ghi đè chúng về cấu hình gốc mặc định không? (IP sẽ đặt lại về 192.168.1.100)",
+                    "Khôi phục máy cắt mẫu",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+
+                if (confirm != MessageBoxResult.Yes)
+                    return;
+
+                var (overwritten, _) = _repository.RestoreDefaultProfiles(overwriteExisting: true);
+                HasChangesSaved = true;
+                ReloadProfiles(SelectedProfile?.ProfileName);
+                StatusMessage = $"Đã đặt lại {overwritten} máy mẫu về cấu hình gốc mặc định.";
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Không thể khôi phục máy mẫu: {ex.Message}", "Lỗi", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     [RelayCommand]

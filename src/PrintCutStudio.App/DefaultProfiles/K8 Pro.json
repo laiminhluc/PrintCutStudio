@@ -1,0 +1,43 @@
+{
+  "ProfileName": "K8 Pro",
+  "IsDefault": true,
+  "UnitsPerMm": 40,
+  "Origin": "BottomLeft",
+  "InvertX": false,
+  "InvertY": false,
+  "OvercutMm": 0.4,
+  "PortraitFeedMode": "Rotate90CW",
+  "RegistrationMarks": {
+    "Type": "Circle",
+    "DiameterMm": 5,
+    "MarginXMm": 8,
+    "MarginYMm": 8,
+    "MarginTopMm": null,
+    "MarginBottomMm": null,
+    "MarginLeftMm": null,
+    "MarginRightMm": null
+  },
+  "Protocol": {
+    "HeaderTemplate": "IN FSIZE{cut_w},{cut_h} CMD:32,{paper_w},{paper_h},{margin_x},{margin_y};CMD:18,1;CMD:103,5;CMD:35,2,1,0;TB26,{cut_w},{cut_h} ",
+    "PenUpCmd": "U{x},{y} ",
+    "PenDownCmd": "D{x},{y} ",
+    "FooterTemplate": "U{cut_w},0 @ @ ",
+    "PrefixHex": "",
+    "SuffixHex": "",
+    "PayloadEncoding": "Plain",
+    "CipherKey": 0,
+    "EncodedSubstitutions": {},
+    "MagicPrefix": "",
+    "MultiPointPenDown": false
+  },
+  "CircleMarkProtocol": null,
+  "CornerLMarkProtocol": null,
+  "Connection": {
+    "Type": "TCP",
+    "IpAddress": "192.168.1.100",
+    "Port": 8080,
+    "ComPort": "COM3",
+    "BaudRate": 9600,
+    "WindowsPrinterName": ""
+  }
+}

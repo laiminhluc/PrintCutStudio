@@ -2,6 +2,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text.Json;
 using PrintCutStudio.Core.Models;
+using PrintCutStudio.Core.Services;
 using PrintCutStudio.Drivers.Export;
 using SkiaSharp;
 
@@ -36,7 +37,7 @@ public sealed class ProjectArchiveService
     public ProjectArchiveService(string? settingsFilePath = null)
     {
         _settingsFilePath = string.IsNullOrWhiteSpace(settingsFilePath)
-            ? Path.Combine(AppContext.BaseDirectory, "ProjectLibrarySettings.json")
+            ? AppDataPaths.ResolveUserFilePath("ProjectLibrarySettings.json")
             : settingsFilePath;
     }
 

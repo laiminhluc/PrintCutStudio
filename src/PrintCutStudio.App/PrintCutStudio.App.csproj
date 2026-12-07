@@ -24,4 +24,10 @@
     <PackageReference Include="Svg.Skia" Version="2.0.0.4" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="DefaultProfiles\*.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>

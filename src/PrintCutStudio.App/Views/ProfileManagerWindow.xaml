@@ -38,7 +38,7 @@
                             Command="{Binding ImportFromPltCommand}"
                             Style="{StaticResource PrimaryButton}"
                             Margin="0,0,0,6"/>
-                    <Grid>
+                    <Grid Margin="0,0,0,6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="6"/>
@@ -47,6 +47,10 @@
                         <Button Grid.Column="0" Content="Xóa máy" Command="{Binding DeleteProfileCommand}" IsEnabled="{Binding HasSelectedProfile}" Style="{StaticResource DangerButton}"/>
                         <Button Grid.Column="2" Content="Mở thư mục" Command="{Binding OpenProfilesFolderCommand}"/>
                     </Grid>
+                    <Button Content="↺ Khôi phục máy mẫu"
+                            Command="{Binding RestoreDefaultProfilesCommand}"
+                            Visibility="{Binding HasBundledDefaults, Converter={StaticResource BoolToVis}}"
+                            ToolTip="Khôi phục lại các profile máy mẫu đi kèm bộ cài (K8 Pro, B13 Plus) nếu đã lỡ xóa"/>
                 </StackPanel>
 
                 <ListBox ItemsSource="{Binding Profiles}"

@@ -29,7 +29,7 @@ public sealed class PaperPresetRepository
     public PaperPresetRepository(string? presetsFilePath = null)
     {
         PresetsFilePath = string.IsNullOrWhiteSpace(presetsFilePath)
-            ? Path.Combine(AppContext.BaseDirectory, "PaperPresets.json")
+            ? AppDataPaths.ResolveUserFilePath("PaperPresets.json")
             : presetsFilePath;
     }
 

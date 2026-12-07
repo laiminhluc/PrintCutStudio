@@ -1,32 +1,159 @@
 using System.Text.Json;
+using PrintCutStudio.Core.Services;
 using PrintCutStudio.Drivers.Models;
 
 namespace PrintCutStudio.Drivers.Profiles;
 
 /// <summary>
-/// Persists and discovers MachineProfile JSON files in the Profiles/*.json directory.
-/// Starts empty by design — machine profiles are created dynamically by importing customer .plt files.
+/// Persists and discovers MachineProfile JSON files in the writable per-user %AppData%\PrintCutStudio\Profiles
+/// directory, seeding bundled DefaultProfiles/*.json once per shipped profile without ever overwriting user edits
+/// or respawning deleted profiles.
 /// </summary>
 public sealed class ProfileRepository
 {
+    private const string SeedMarkerFileName = ".seeded_profiles.json";
+
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true
     };
 
-    public string ProfilesDirectory { get; }
+    private readonly string? _bundledDefaultsDirectory;
 
-    public ProfileRepository(string? profilesDirectory = null)
+    public string ProfilesDirectory { get; }
+    public bool HasBundledDefaults => !string.IsNullOrWhiteSpace(_bundledDefaultsDirectory) && Directory.Exists(_bundledDefaultsDirectory);
+
+    public ProfileRepository(string? profilesDirectory = null, string? bundledDefaultsDirectory = null)
     {
-        ProfilesDirectory = string.IsNullOrWhiteSpace(profilesDirectory)
-            ? Path.Combine(AppContext.BaseDirectory, "Profiles")
-            : profilesDirectory;
+        if (string.IsNullOrWhiteSpace(profilesDirectory))
+        {
+            ProfilesDirectory = AppDataPaths.ResolveProfilesDirectory();
+            _bundledDefaultsDirectory = string.IsNullOrWhiteSpace(bundledDefaultsDirectory)
+                ? AppDataPaths.BundledDefaultProfilesDirectory
+                : bundledDefaultsDirectory;
+            SeedDefaultProfilesIfNeeded();
+        }
+        else
+        {
+            ProfilesDirectory = profilesDirectory;
+            _bundledDefaultsDirectory = bundledDefaultsDirectory;
+            if (!string.IsNullOrWhiteSpace(_bundledDefaultsDirectory))
+                SeedDefaultProfilesIfNeeded();
+        }
     }
 
     public void EnsureDirectory()
     {
         Directory.CreateDirectory(ProfilesDirectory);
+    }
+
+    /// <summary>
+    /// Seeds each shipped DefaultProfiles/*.json file at most once per user machine.
+    /// Existing user files (including migrated custom IPs) are never overwritten, and deleted profiles never respawn.
+    /// </summary>
+    public void SeedDefaultProfilesIfNeeded()
+    {
+        if (!HasBundledDefaults)
+            return;
+
+        EnsureDirectory();
+        string markerPath = Path.Combine(ProfilesDirectory, SeedMarkerFileName);
+        var seeded = LoadSeededFileSet(markerPath);
+        bool markerChanged = false;
+
+        foreach (string src in Directory.EnumerateFiles(_bundledDefaultsDirectory!, "*.json"))
+        {
+            string fileName = Path.GetFileName(src);
+            if (fileName.StartsWith(".", StringComparison.Ordinal))
+                continue;
+
+            if (!seeded.Add(fileName))
+                continue;
+
+            markerChanged = true;
+            string dst = Path.Combine(ProfilesDirectory, fileName);
+            if (!File.Exists(dst))
+            {
+                try { File.Copy(src, dst, overwrite: false); }
+                catch { /* Non-fatal */ }
+            }
+        }
+
+        if (markerChanged)
+            SaveSeededFileSet(markerPath, seeded);
+    }
+
+    /// <summary>
+    /// Restores bundled starter machine profiles (e.g., K8 Pro, B13 Plus) into the user's Profiles directory.
+    /// </summary>
+    public (int RestoredCount, int ExistingCount) RestoreDefaultProfiles(bool overwriteExisting = false)
+    {
+        if (!HasBundledDefaults)
+            return (0, 0);
+
+        EnsureDirectory();
+        string markerPath = Path.Combine(ProfilesDirectory, SeedMarkerFileName);
+        var seeded = LoadSeededFileSet(markerPath);
+        int restored = 0;
+        int existing = 0;
+
+        foreach (string src in Directory.EnumerateFiles(_bundledDefaultsDirectory!, "*.json"))
+        {
+            string fileName = Path.GetFileName(src);
+            if (fileName.StartsWith(".", StringComparison.Ordinal))
+                continue;
+
+            seeded.Add(fileName);
+            string dst = Path.Combine(ProfilesDirectory, fileName);
+            if (File.Exists(dst) && !overwriteExisting)
+            {
+                existing++;
+                continue;
+            }
+
+            File.Copy(src, dst, overwrite: true);
+            restored++;
+        }
+
+        SaveSeededFileSet(markerPath, seeded);
+        return (restored, existing);
+    }
+
+    private static HashSet<string> LoadSeededFileSet(string markerPath)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (File.Exists(markerPath))
+            {
+                var list = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(markerPath), SerializerOptions);
+                if (list != null)
+                {
+                    foreach (var item in list)
+                        if (!string.IsNullOrWhiteSpace(item))
+                            set.Add(item);
+                }
+            }
+        }
+        catch
+        {
+            // Treat unreadable marker as empty
+        }
+        return set;
+    }
+
+    private static void SaveSeededFileSet(string markerPath, HashSet<string> seeded)
+    {
+        try
+        {
+            var sorted = seeded.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+            File.WriteAllText(markerPath, JsonSerializer.Serialize(sorted, SerializerOptions));
+        }
+        catch
+        {
+            // Non-fatal
+        }
     }
 
     public IReadOnlyList<MachineProfile> LoadAll()
@@ -36,6 +163,9 @@ public sealed class ProfileRepository
         var profiles = new List<MachineProfile>();
         foreach (var file in Directory.GetFiles(ProfilesDirectory, "*.json").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
         {
+            if (Path.GetFileName(file).StartsWith(".", StringComparison.Ordinal))
+                continue;
+
             try
             {
                 var json = File.ReadAllText(file);

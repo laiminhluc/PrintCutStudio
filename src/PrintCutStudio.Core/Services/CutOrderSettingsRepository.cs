@@ -21,7 +21,7 @@ public sealed class CutOrderSettingsRepository
     public CutOrderSettingsRepository(string? settingsFilePath = null)
     {
         SettingsFilePath = string.IsNullOrWhiteSpace(settingsFilePath)
-            ? Path.Combine(AppContext.BaseDirectory, "CutOrderSettings.json")
+            ? AppDataPaths.ResolveUserFilePath("CutOrderSettings.json")
             : settingsFilePath;
     }
 

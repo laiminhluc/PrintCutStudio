@@ -21,7 +21,7 @@ public sealed class PdfExportSettingsRepository
     public PdfExportSettingsRepository(string? settingsFilePath = null)
     {
         SettingsFilePath = string.IsNullOrWhiteSpace(settingsFilePath)
-            ? Path.Combine(AppContext.BaseDirectory, "PdfExportSettings.json")
+            ? AppDataPaths.ResolveUserFilePath("PdfExportSettings.json")
             : settingsFilePath;
     }
 
