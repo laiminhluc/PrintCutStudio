@@ -65,6 +65,12 @@ public static class AutoContourEngine
         if (pixelBytes.Length < pixelWidth * pixelHeight * 4)
             throw new ArgumentException("Pixel buffer size does not match width * height * 4.");
 
+        // Explicit Rectangle / Square mode: strip ONLY real Alpha transparency (if present);
+        // NEVER flood-fill remove light/white opaque JPG/BMP backdrops (otherwise a square cream-backdrop logo
+        // shrinks tightly to text and its leftover opaque backdrop overwrites neighboring stickers when nested!).
+        if (options.ShapeMode == ContourShapeMode.Rectangle)
+            return GenerateForcedRectangleContour(pixelBytes, pixelWidth, pixelHeight, widthMm, heightMm, options, contourNamePrefix);
+
         // 1. Build 1-px padded clean foreground mask (Alpha 50% default for PNG/SVG/PDF; chroma-aware flood-fill for JPG)
         bool[] paddedMask = BuildForegroundMask(pixelBytes, pixelWidth, pixelHeight, isBgra, options.BackgroundThreshold);
 
@@ -269,6 +275,79 @@ public static class AutoContourEngine
                 0.0);
     }
 
+    private static ContourGenerationResult GenerateForcedRectangleContour(
+        byte[] pixels,
+        int pixelWidth,
+        int pixelHeight,
+        double widthMm,
+        double heightMm,
+        AutoContourOptions options,
+        string contourNamePrefix)
+    {
+        double minX = 0.0, minY = 0.0, maxX = widthMm, maxY = heightMm;
+
+        if (HasMeaningfulAlphaTransparency(pixels, pixelWidth, pixelHeight))
+        {
+            int alphaCutoff = Math.Clamp(128 - (options.BackgroundThreshold - 240) * 2, 16, 235);
+            int minPxX = pixelWidth, maxPxX = -1, minPxY = pixelHeight, maxPxY = -1;
+
+            for (int y = 0; y < pixelHeight; y++)
+            {
+                int row = y * pixelWidth;
+                for (int x = 0; x < pixelWidth; x++)
+                {
+                    if (pixels[(row + x) * 4 + 3] >= alphaCutoff)
+                    {
+                        if (x < minPxX) minPxX = x;
+                        if (x > maxPxX) maxPxX = x;
+                        if (y < minPxY) minPxY = y;
+                        if (y > maxPxY) maxPxY = y;
+                    }
+                }
+            }
+
+            if (maxPxX >= minPxX && maxPxY >= minPxY)
+            {
+                double mmPerPxX = widthMm / pixelWidth;
+                double mmPerPxY = heightMm / pixelHeight;
+                minX = minPxX * mmPerPxX;
+                maxX = (maxPxX + 1) * mmPerPxX;
+                minY = (pixelHeight - 1 - maxPxY) * mmPerPxY;
+                maxY = (pixelHeight - minPxY) * mmPerPxY;
+            }
+        }
+
+        var rectPts = new List<PointMm>
+        {
+            new(minX, minY),
+            new(maxX, minY),
+            new(maxX, maxY),
+            new(minX, maxY)
+        };
+
+        var fit = PrimitiveShapeFitter.TryFit(
+            rectPts,
+            ContourShapeMode.Rectangle,
+            options.OffsetMm,
+            options.CornerRadiusMm,
+            $"{contourNamePrefix}_1");
+
+        if (fit != null)
+        {
+            return new ContourGenerationResult(
+                new List<CutPolyline> { fit.Contour },
+                fit.Label,
+                fit.Shape,
+                fit.DetectedCornerRadiusMm);
+        }
+
+        return new ContourGenerationResult(
+            CreateFallbackRectangle(widthMm, heightMm, options.OffsetMm, contourNamePrefix),
+            "Khung chữ nhật mặc định",
+            ContourShapeMode.Rectangle,
+            0.0);
+    }
+
     private static List<PointMm> ComputeSimpleConvexHull(List<PointMm> pts)
     {
         if (pts.Count <= 3) return pts;
@@ -353,6 +432,22 @@ public static class AutoContourEngine
         return (compact, outW, outH);
     }
 
+    public static bool HasMeaningfulAlphaTransparency(byte[] pixelBytes, int pixelWidth, int pixelHeight)
+    {
+        if (pixelBytes == null || pixelWidth < 1 || pixelHeight < 1 || pixelBytes.Length < pixelWidth * pixelHeight * 4)
+            return false;
+
+        int transparentCount = 0;
+        int totalPixels = pixelWidth * pixelHeight;
+        for (int i = 0; i < totalPixels; i++)
+        {
+            if (pixelBytes[i * 4 + 3] < 245)
+                transparentCount++;
+        }
+
+        return transparentCount >= Math.Max(4, totalPixels / 200);
+    }
+
     private static bool[] BuildForegroundMask(byte[] pixels, int w, int h, bool isBgra, int bgThreshold)
     {
         int pw = w + 2;
@@ -360,15 +455,7 @@ public static class AutoContourEngine
         var mask = new bool[pw * ph];
 
         // Check if image uses meaningful alpha transparency (PNG / SVG / PDF)
-        int transparentCount = 0;
-        int totalPixels = w * h;
-        for (int i = 0; i < totalPixels; i++)
-        {
-            if (pixels[i * 4 + 3] < 245)
-                transparentCount++;
-        }
-
-        bool hasTransparency = transparentCount >= Math.Max(4, totalPixels / 200);
+        bool hasTransparency = HasMeaningfulAlphaTransparency(pixels, w, h);
 
         if (hasTransparency)
         {

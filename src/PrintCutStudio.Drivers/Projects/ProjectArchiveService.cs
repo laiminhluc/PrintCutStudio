@@ -152,6 +152,7 @@ public sealed class ProjectArchiveService
                 DetectedCornerRadiusMm = d.DetectedCornerRadiusMm,
                 DetectedShapeLabel = d.DetectedShapeLabel,
                 CutContoursMm = d.CutContoursMm.Select(c => c.Clone()).ToList(),
+                HasAlphaTransparency = d.HasAlphaTransparency,
                 OpaquePixelMask = null,
                 OpaquePixelMaskWidth = 0,
                 OpaquePixelMaskHeight = 0

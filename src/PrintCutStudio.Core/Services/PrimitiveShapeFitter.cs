@@ -18,6 +18,17 @@ public static class PrimitiveShapeFitter
     private const double Kappa = 0.552284749831;
 
     /// <summary>
+    /// Computes a practical default corner radius (~6% of the shorter side, rounded UP to integer mm)
+    /// when the operator enables manual 4-corner rounding on a rectangular/forced-rectangular contour.
+    /// </summary>
+    public static double ComputeRecommendedCornerRadiusMm(double widthMm, double heightMm)
+    {
+        double minSide = Math.Min(Math.Max(1.0, widthMm), Math.Max(1.0, heightMm));
+        double maxSafe = Math.Max(1.0, Math.Floor(minSide * 0.45));
+        return Math.Clamp(Math.Ceiling(minSide * 0.06), 1.0, maxSafe);
+    }
+
+    /// <summary>
     /// Attempts to fit a primitive shape according to <paramref name="requestedMode"/>.
     /// In <see cref="ContourShapeMode.AutoDetect"/>, applies strict geometric guards so freeform stickers
     /// with protruding ears/leaves/caps are never clipped. In manual modes, always produces the requested shape.
@@ -46,7 +57,8 @@ public static class PrimitiveShapeFitter
             if (TryFitCircle(sampled, polyArea, offsetMm, contourName, strict: true) is { } circle)
                 return circle;
 
-            if (TryFitRectangle(sampled, polyArea, offsetMm, manualCornerRadiusMm: null, contourName, strict: true) is { } rect)
+            double? autoOverrideR = manualCornerRadiusMm > 0.02 ? manualCornerRadiusMm : null;
+            if (TryFitRectangle(sampled, polyArea, offsetMm, manualCornerRadiusMm: null, contourName, strict: true, overrideCornerRadiusMm: autoOverrideR) is { } rect)
                 return rect;
 
             if (TryFitEllipse(sampled, polyArea, offsetMm, contourName, strict: true) is { } ellipse)
@@ -66,7 +78,7 @@ public static class PrimitiveShapeFitter
         {
             ContourShapeMode.Circle => TryFitCircle(sampled, polyArea, offsetMm, contourName, strict: false),
             ContourShapeMode.Ellipse => TryFitEllipse(sampled, polyArea, offsetMm, contourName, strict: false),
-            ContourShapeMode.Rectangle => TryFitRectangle(sampled, polyArea, offsetMm, Math.Max(0.0, manualCornerRadiusMm), contourName, strict: false),
+            ContourShapeMode.Rectangle => TryFitRectangle(boundaryMm, polyArea, offsetMm, Math.Max(0.0, manualCornerRadiusMm), contourName, strict: false),
             ContourShapeMode.Triangle => TryFitConvexKgon(sampled, polyArea, k: 3, offsetMm, contourName, strict: false),
             ContourShapeMode.Hexagon => TryFitConvexKgon(sampled, polyArea, k: 6, offsetMm, contourName, strict: false),
             _ => null
@@ -398,13 +410,54 @@ public static class PrimitiveShapeFitter
     // ==================== 3. RECTANGLE / SQUARE / ROUNDED RECT / CAPSULE ====================
 
     private static PrimitiveFitResult? TryFitRectangle(
-        List<PointMm> pts,
+        IReadOnlyList<PointMm> pts,
         double polyArea,
         double offsetMm,
         double? manualCornerRadiusMm,
         string contourName,
-        bool strict)
+        bool strict,
+        double? overrideCornerRadiusMm = null)
     {
+        if (pts.Count < 3)
+            return null;
+
+        // Manual / Forced Rectangle ("Cưỡng ép bế bo tròn"): always wrap an upright axis-aligned
+        // bounding box [minX..maxX] x [minY..maxY] around the foreground silhouette after Alpha/background removal.
+        if (!strict)
+        {
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var p = pts[i];
+                if (p.X < minX) minX = p.X;
+                if (p.X > maxX) maxX = p.X;
+                if (p.Y < minY) minY = p.Y;
+                if (p.Y > maxY) maxY = p.Y;
+            }
+
+            double fw = maxX - minX;
+            double fh = maxY - minY;
+            if (fw < 1.0 || fh < 1.0)
+                return null;
+
+            double fcx = 0.5 * (minX + maxX);
+            double fcy = 0.5 * (minY + maxY);
+            double fOutW = Math.Max(1.0, fw + 2.0 * offsetMm);
+            double fOutH = Math.Max(1.0, fh + 2.0 * offsetMm);
+            double fMaxR = 0.5 * Math.Min(fOutW, fOutH);
+            double reqR = manualCornerRadiusMm ?? 0.0;
+            double fOutR = reqR <= 0.02 ? 0.0 : Math.Clamp(reqR, 0.0, fMaxR);
+
+            var fContour = BuildRoundedRectContour(fcx, fcy, fOutW, fOutH, angleRad: 0.0, fOutR, fOutR, contourName);
+            bool fIsSquare = Math.Abs(fOutW - fOutH) / Math.Max(fOutW, fOutH) <= 0.03;
+            string fShapeName = fOutR > 0.05
+                ? (fIsSquare ? $"Hình vuông bo góc (R{fOutR:0.#}mm)" : $"Hình chữ nhật bo góc (R{fOutR:0.#}mm)")
+                : (fIsSquare ? "Hình vuông" : "Hình chữ nhật");
+            string fLabel = $"{fShapeName} (ép khuôn) · {fContour.VectorNodeCount} node";
+            return new PrimitiveFitResult(ContourShapeMode.Rectangle, fContour, 100.0, Math.Round(fOutR, 1), fLabel);
+        }
+
         var hull = ComputeConvexHull(pts);
         if (hull.Count < 3)
             return null;
@@ -592,8 +645,18 @@ public static class PrimitiveShapeFitter
 
         double outW = Math.Max(1.0, w + 2.0 * offsetMm);
         double outH = Math.Max(1.0, h + 2.0 * offsetMm);
-        double outRx = chosenRx <= 0.02 ? 0.0 : Math.Clamp(chosenRx + offsetMm, 0.0, 0.5 * outW);
-        double outRy = chosenRy <= 0.02 ? 0.0 : Math.Clamp(chosenRy + offsetMm, 0.0, 0.5 * outH);
+        double outRx, outRy;
+        if (overrideCornerRadiusMm.HasValue && overrideCornerRadiusMm.Value > 0.02)
+        {
+            double maxOutR = 0.5 * Math.Min(outW, outH);
+            outRx = outRy = Math.Clamp(overrideCornerRadiusMm.Value, 0.0, maxOutR);
+            chosenRx = chosenRy = outRx;
+        }
+        else
+        {
+            outRx = chosenRx <= 0.02 ? 0.0 : Math.Clamp(chosenRx + offsetMm, 0.0, 0.5 * outW);
+            outRy = chosenRy <= 0.02 ? 0.0 : Math.Clamp(chosenRy + offsetMm, 0.0, 0.5 * outH);
+        }
 
         var contour = BuildRoundedRectContour(cx, cy, outW, outH, bestAngle, outRx, outRy, contourName);
 

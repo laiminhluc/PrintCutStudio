@@ -70,4 +70,27 @@ public partial class MainWindow : Window
 
     private void OnExitMenuClick(object sender, RoutedEventArgs e)
         => Close();
+
+    private void OnWindowPreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            files.Any(MainViewModel.IsSupportedDropFile))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+    }
+
+    private void OnWindowPreviewDrop(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            files.Any(MainViewModel.IsSupportedDropFile))
+        {
+            e.Handled = true;
+            CommitFocusedTextBox();
+            _viewModel.HandleDroppedFiles(files);
+        }
+    }
 }

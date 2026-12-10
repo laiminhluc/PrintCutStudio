@@ -98,6 +98,10 @@ public static class DesignImportService
         d.OpaquePixelMask = opaqueMask;
         d.OpaquePixelMaskWidth = maskW;
         d.OpaquePixelMaskHeight = maskH;
+        d.HasAlphaTransparency = AutoContourEngine.HasMeaningfulAlphaTransparency(
+            package.ContourPixelBuffer,
+            package.ContourPixelWidth,
+            package.ContourPixelHeight);
     }
 
     private static ImportedDesignPackage ImportBitmapFile(string filePath, string fileType)
@@ -391,6 +395,7 @@ public static class DesignImportService
         savedDesign.OpaquePixelMask = opaqueMask;
         savedDesign.OpaquePixelMaskWidth = maskW;
         savedDesign.OpaquePixelMaskHeight = maskH;
+        savedDesign.HasAlphaTransparency = AutoContourEngine.HasMeaningfulAlphaTransparency(buf, cw, ch);
 
         return new ImportedDesignPackage
         {
@@ -403,7 +408,7 @@ public static class DesignImportService
         };
     }
 
-    public static byte[]? EncodeThumbnailPngBytes(SKBitmap? sourceBitmap, int maxEdge = 128)
+    public static byte[]? EncodeThumbnailPngBytes(SKBitmap? sourceBitmap, int maxEdge = 240)
     {
         if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
             return null;

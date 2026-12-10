@@ -6,6 +6,9 @@
         Width="1480" Height="880"
         MinWidth="1120" MinHeight="680"
         WindowStartupLocation="CenterScreen"
+        AllowDrop="True"
+        PreviewDragOver="OnWindowPreviewDragOver"
+        PreviewDrop="OnWindowPreviewDrop"
         Background="{DynamicResource WindowBg}"
         Foreground="{DynamicResource TextPrimary}">
 
@@ -14,6 +17,8 @@
     </Window.Resources>
 
     <Window.InputBindings>
+        <KeyBinding Key="I" Modifiers="Control" Command="{Binding ImportDesignFilesCommand}"/>
+        <KeyBinding Key="E" Modifiers="Control" Command="{Binding ExportPrintPdfCommand}"/>
         <KeyBinding Key="S" Modifiers="Control" Command="{Binding SaveProjectCommand}"/>
         <KeyBinding Key="O" Modifiers="Control" Command="{Binding OpenProjectFromFileCommand}"/>
         <KeyBinding Key="L" Modifiers="Control" Command="{Binding ToggleLayoutLockCommand}"/>
@@ -24,13 +29,13 @@
         <!-- TOP MENU BAR -->
         <Menu DockPanel.Dock="Top">
             <MenuItem Header="_Tệp">
-                <MenuItem Header="Nhập file thiết kế (PNG, JPG, SVG, PDF)..." Command="{Binding ImportDesignFilesCommand}"/>
+                <MenuItem Header="Nhập file thiết kế (PNG, JPG, SVG, PDF)..." InputGestureText="Ctrl+I" Command="{Binding ImportDesignFilesCommand}"/>
                 <Separator/>
                 <MenuItem Header="Lưu bài vào thư viện" InputGestureText="Ctrl+S" Command="{Binding SaveProjectCommand}"/>
                 <MenuItem Header="Lưu thành file bài cắt (.pcs)..." Command="{Binding SaveProjectAsCommand}"/>
                 <MenuItem Header="Mở file bài cắt (.pcs)..." InputGestureText="Ctrl+O" Command="{Binding OpenProjectFromFileCommand}"/>
                 <Separator/>
-                <MenuItem Header="Xuất PDF in 1:1 kèm bon cắt..." Command="{Binding ExportPrintPdfCommand}"/>
+                <MenuItem Header="Xuất PDF in 1:1 kèm bon cắt..." InputGestureText="Ctrl+E" Command="{Binding ExportPrintPdfCommand}"/>
                 <MenuItem Header="Gửi lệnh cắt / Xuất .PLT theo máy..." Command="{Binding CutActiveSheetCommand}"/>
                 <Separator/>
                 <MenuItem Header="Thoát" Click="OnExitMenuClick"/>
@@ -76,7 +81,7 @@
                     <Button Content="+ Nhập file"
                             Command="{Binding ImportDesignFilesCommand}"
                             Style="{StaticResource PrimaryButton}"
-                            ToolTip="Nhập file thiết kế PNG, JPG, SVG, PDF"
+                            ToolTip="Nhập file thiết kế PNG, JPG, SVG, PDF (Ctrl+I · hoặc kéo thả file vào cửa sổ)"
                             Margin="0,0,6,0"/>
 
                     <Button Content="Lưu bài"
@@ -89,7 +94,7 @@
 
                     <Button Content="Xuất PDF in 1:1"
                             Command="{Binding ExportPrintPdfCommand}"
-                            ToolTip="Xuất file PDF in chuẩn tỷ lệ 1:1 kèm 4 bon cắt"
+                            ToolTip="Xuất file PDF in chuẩn tỷ lệ 1:1 kèm 4 bon cắt (Ctrl+E)"
                             Margin="0,0,6,0"/>
 
                     <Button Content="Gửi lệnh cắt..."
@@ -321,42 +326,46 @@
                                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
-                                                <Grid Margin="2,3" ToolTip="Bấm để nạp lại đúng nguyên vị trí và đường cắt của bài này">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="46"/>
-                                                        <ColumnDefinition Width="8"/>
-                                                        <ColumnDefinition Width="*"/>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Width="46" Height="46" Background="White" CornerRadius="4" Padding="2">
-                                                        <Image Source="{Binding Thumbnail}" Stretch="Uniform"/>
-                                                    </Border>
-                                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                                        <DockPanel>
-                                                            <Path DockPanel.Dock="Left"
-                                                                  Data="M4,6 V4 A2.5,2.5 0 0,1 9,4 V6 H10.5 V11.5 H2.5 V6 Z M5.2,6 H7.8 V4 A1.3,1.3 0 0,0 5.2,4 Z"
+                                                <Border Height="88"
+                                                        Margin="0,3"
+                                                        Background="White"
+                                                        BorderBrush="{DynamicResource SubtleBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="6"
+                                                        Cursor="Hand"
+                                                        ToolTip="{Binding TooltipSummary}">
+                                                    <Grid>
+                                                        <Image Source="{Binding Thumbnail}"
+                                                               Stretch="Uniform"
+                                                               RenderOptions.BitmapScalingMode="HighQuality"
+                                                               HorizontalAlignment="Center"
+                                                               VerticalAlignment="Center"/>
+
+                                                        <Border HorizontalAlignment="Left"
+                                                                VerticalAlignment="Top"
+                                                                Background="#CCFFFFFF"
+                                                                CornerRadius="4"
+                                                                Padding="4,3"
+                                                                Visibility="{Binding IsLocked, Converter={StaticResource BoolToVis}}"
+                                                                ToolTip="Bài này đã được khóa bảo vệ in &amp; cắt">
+                                                            <Path Data="M4,6 V4 A2.5,2.5 0 0,1 9,4 V6 H10.5 V11.5 H2.5 V6 Z M5.2,6 H7.8 V4 A1.3,1.3 0 0,0 5.2,4 Z"
                                                                   Fill="{DynamicResource WarningBrush}"
                                                                   Width="11" Height="11"
-                                                                  Stretch="Uniform"
-                                                                  Margin="0,0,4,0"
-                                                                  VerticalAlignment="Center"
-                                                                  ToolTip="Bài này đã được khóa bảo vệ in &amp; cắt"
-                                                                  Visibility="{Binding IsLocked, Converter={StaticResource BoolToVis}}"/>
-                                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" TextTrimming="CharacterEllipsis"/>
-                                                        </DockPanel>
-                                                        <TextBlock Text="{Binding DetailLine}" Foreground="{DynamicResource TextSecondary}" FontSize="10.5" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                                        <TextBlock Text="{Binding TimestampLine}" Foreground="{DynamicResource TextMuted}" FontSize="10" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-                                                    </StackPanel>
-                                                    <Button Grid.Column="3"
-                                                            Content="✕"
-                                                            Command="{Binding DataContext.DeleteSavedProjectCommand, ElementName=SavedProjectsListBox}"
-                                                            CommandParameter="{Binding}"
-                                                            VerticalAlignment="Top"
-                                                            Padding="5,1"
-                                                            FontSize="10"
-                                                            Margin="4,0,0,0"
-                                                            ToolTip="Xóa bài đã lưu này"/>
-                                                </Grid>
+                                                                  Stretch="Uniform"/>
+                                                        </Border>
+
+                                                        <Button HorizontalAlignment="Right"
+                                                                VerticalAlignment="Top"
+                                                                Content="✕"
+                                                                Command="{Binding DataContext.DeleteSavedProjectCommand, ElementName=SavedProjectsListBox}"
+                                                                CommandParameter="{Binding}"
+                                                                Padding="5,1"
+                                                                FontSize="10"
+                                                                Opacity="0.82"
+                                                                ToolTip="Xóa bài đã lưu này"/>
+                                                    </Grid>
+                                                </Border>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
@@ -387,23 +396,11 @@
                         BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="6,4,6,0">
-                    <DockPanel LastChildFill="True">
-                        <Button DockPanel.Dock="Right"
-                                Content="+"
-                                Command="{Binding NewTabCommand}"
-                                ToolTip="Mở tab bài cắt trống mới"
-                                FontSize="14"
-                                FontWeight="Bold"
-                                Width="28"
-                                Height="26"
-                                Padding="0"
-                                Margin="6,0,0,4"
-                                VerticalAlignment="Center"/>
-
-                        <ScrollViewer x:Name="DocumentTabsScrollViewer"
-                                      HorizontalScrollBarVisibility="Hidden"
-                                      VerticalScrollBarVisibility="Disabled"
-                                      PreviewMouseWheel="OnDocumentTabsPreviewMouseWheel">
+                    <ScrollViewer x:Name="DocumentTabsScrollViewer"
+                                  HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollBarVisibility="Disabled"
+                                  PreviewMouseWheel="OnDocumentTabsPreviewMouseWheel">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
                             <ItemsControl x:Name="DocumentTabsItemsControl"
                                           ItemsSource="{Binding OpenTabs}">
                                 <ItemsControl.ItemsPanel>
@@ -511,8 +508,19 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
-                        </ScrollViewer>
-                    </DockPanel>
+
+                            <Button Content="+"
+                                    Command="{Binding NewTabCommand}"
+                                    ToolTip="Mở tab bài cắt trống mới"
+                                    FontSize="14"
+                                    FontWeight="Bold"
+                                    Width="26"
+                                    Height="25"
+                                    Padding="0"
+                                    Margin="2,0,4,4"
+                                    VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </ScrollViewer>
                 </Border>
 
                 <Border DockPanel.Dock="Top"
@@ -731,32 +739,54 @@
                                                   SelectedValue="{Binding ContourShapeMode}"
                                                   Margin="0,0,0,8"/>
 
-                                        <!-- Bo góc (hiển thị khi chọn Hình chữ nhật / Vuông) -->
-                                        <StackPanel Visibility="{Binding ShowContourCornerRadius, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
-                                            <TextBlock Text="Bo góc (Corner Radius)"
-                                                       Style="{StaticResource FieldLabel}"
-                                                       ToolTip="Bán kính bo tròn 4 góc cho khuôn hình chữ nhật / vuông (0.0 mm = góc vuông sắc)."/>
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="8"/>
-                                                    <ColumnDefinition Width="88"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Slider Grid.Column="0"
-                                                        Minimum="0" Maximum="30"
-                                                        Value="{Binding ContourCornerRadiusMm}"
-                                                        TickFrequency="0.5"
-                                                        IsSnapToTickEnabled="True"
-                                                        VerticalAlignment="Center"
-                                                        controls:InputBehaviors.DoubleClickResetValue="0.0"
-                                                        ToolTip="Double-click để đặt lại về 0.0 mm"/>
-                                                <controls:NumericUpDownControl Grid.Column="2"
-                                                                               Value="{Binding ContourCornerRadiusMm}"
-                                                                               Minimum="0" Maximum="50"
-                                                                               Step="0.5" Decimals="1" Suffix="mm"
-                                                                               ToolTip="Nhập bán kính bo góc (mm)"/>
-                                            </Grid>
-                                        </StackPanel>
+                                        <!-- Bo góc đường bế (bật thủ công; tự ép khung tứ giác vuông trừ Alpha nếu tem không phải hình chữ nhật) -->
+                                        <Border Background="{DynamicResource PanelBg}"
+                                                BorderBrush="{DynamicResource BorderBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="5"
+                                                Padding="8,7"
+                                                Margin="0,0,0,10">
+                                            <StackPanel>
+                                                <CheckBox Content="Bo tròn 4 góc (Corner Radius)"
+                                                          IsChecked="{Binding EnableCornerRounding}"
+                                                          IsEnabled="{Binding HasSelectedSticker}"
+                                                          FontWeight="SemiBold"
+                                                          Margin="0,0,0,6"
+                                                          ToolTip="Bật thủ công để bo tròn 4 góc (tự gợi ý bán kính làm tròn lên mm). Nếu tem không phải hình chữ nhật, tự động đo kích thước vật thể sau trừ Alpha/nền, dựng khung tứ giác vuông rồi bo 4 góc."/>
+
+                                                <Grid IsEnabled="{Binding IsCornerRadiusSliderActive}" Margin="0,0,0,5">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="8"/>
+                                                        <ColumnDefinition Width="88"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Slider Grid.Column="0"
+                                                            Minimum="0"
+                                                            Maximum="{Binding ContourCornerRadiusMaxMm}"
+                                                            Value="{Binding ContourCornerRadiusMm}"
+                                                            TickFrequency="0.2"
+                                                            SmallChange="0.2"
+                                                            LargeChange="1.0"
+                                                            IsSnapToTickEnabled="True"
+                                                            VerticalAlignment="Center"
+                                                            controls:InputBehaviors.DoubleClickResetValue="0.0"
+                                                            ToolTip="Kéo chọn bán kính bo góc bước 0.2 mm (Double-click về 0.0 mm)"/>
+                                                    <controls:NumericUpDownControl Grid.Column="2"
+                                                                                   Value="{Binding ContourCornerRadiusMm}"
+                                                                                   Minimum="0"
+                                                                                   Maximum="{Binding ContourCornerRadiusMaxMm}"
+                                                                                   Step="0.2"
+                                                                                   Decimals="1"
+                                                                                   Suffix="mm"
+                                                                                   ToolTip="Nhập bán kính bo góc (1 số thập phân) hoặc bấm mũi tên tăng/giảm 0.2 mm"/>
+                                                </Grid>
+
+                                                <TextBlock Text="{Binding CornerRoundingHintText}"
+                                                           Foreground="{DynamicResource TextSecondary}"
+                                                           FontSize="10.5"
+                                                           TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
 
                                         <!-- Bù lề offset -->
                                         <TextBlock Text="Bù lề offset"
@@ -889,7 +919,7 @@
                                                 BorderThickness="1"
                                                 CornerRadius="5"
                                                 Padding="8,6">
-                                            <TextBlock Text="💡 Lưu ý: Nên xếp các tem với Khoảng cách = 0 mm (ở tab Xếp khổ) để cắt S-Line phù hợp và tối ưu nhất. Nếu tem xếp cách nhau (≤ 8 mm) hoặc xếp so le, phần mềm vẫn tự bắc cầu vòng qua phần decal thừa."
+                                            <TextBlock Text="💡 Lưu ý: Nên xếp các tem với Khoảng cách đường bế = 0 mm (ở tab Xếp khổ) để cắt S-Line phù hợp và tối ưu nhất. Nếu đường bế cách nhau (≤ 8 mm) hoặc xếp so le, phần mềm vẫn tự bắc cầu vòng qua phần decal thừa."
                                                        Foreground="{DynamicResource TextSecondary}"
                                                        FontSize="10.5"
                                                        TextWrapping="Wrap"/>
@@ -1012,17 +1042,31 @@
                                                 <ColumnDefinition Width="1.35*"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0">
-                                                <TextBlock Text="Khoảng cách tem (mm)" Style="{StaticResource FieldLabel}"/>
+                                                <TextBlock Text="Khoảng cách đường bế (mm)" Style="{StaticResource FieldLabel}"/>
                                                 <controls:NumericUpDownControl Value="{Binding NestingSpacingMm}"
                                                                                Minimum="0" Maximum="50"
                                                                                Step="0.5" Decimals="1" Suffix="mm"
-                                                                               ToolTip="Khoảng cách giữa các tem — tự động xếp lại ngay khi thay đổi"/>
+                                                                               ToolTip="Khoảng cách tính trực tiếp giữa các đường bế (0 mm = đường bế chạm khít nhau). Khung ảnh bên ngoài đường bế là vùng rác nên được phép chồng lên nhau."/>
                                             </StackPanel>
                                             <StackPanel Grid.Column="2">
                                                 <TextBlock Text="Góc xoay cho phép" Style="{StaticResource FieldLabel}"/>
                                                 <ComboBox ItemsSource="{Binding RotationOptions}" SelectedItem="{Binding SelectedRotationMode}"/>
                                             </StackPanel>
                                         </Grid>
+
+                                        <!-- Cảnh báo không chặn khi phần hình/nền đục ngoài đường bế lấn khỏi vùng rác vào trong đường bế lân cận -->
+                                        <Border Background="{DynamicResource WarningBannerBg}"
+                                                BorderBrush="{DynamicResource WarningBannerBorder}"
+                                                BorderThickness="1"
+                                                CornerRadius="5"
+                                                Padding="8,6"
+                                                Margin="0,0,0,8"
+                                                Visibility="{Binding HasContourIntrusionWarning, Converter={StaticResource BoolToVis}}">
+                                            <TextBlock Text="{Binding ContourIntrusionWarningText}"
+                                                       Foreground="{DynamicResource WarningBrush}"
+                                                       FontSize="10.8"
+                                                       TextWrapping="Wrap"/>
+                                        </Border>
 
                                         <Grid Margin="0,0,0,8">
                                             <Grid.ColumnDefinitions>

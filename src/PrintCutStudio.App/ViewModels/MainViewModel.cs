@@ -119,9 +119,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _selectedStickerLockAspect = true;
 
     // Tab 1: Auto-Contour (100% REAL)
+    private readonly Dictionary<Guid, ContourShapeMode> _preForcedShapeMode = new();
+
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowContourCornerRadius))]
+    [NotifyPropertyChangedFor(nameof(IsCornerRadiusSliderActive))]
+    [NotifyPropertyChangedFor(nameof(CornerRoundingHintText))]
     private ContourShapeMode _contourShapeMode = ContourShapeMode.AutoDetect;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsCornerRadiusSliderActive))]
+    [NotifyPropertyChangedFor(nameof(CornerRoundingHintText))]
+    private bool _enableCornerRounding;
 
     [ObservableProperty] private double _contourCornerRadiusMm = 0.0;
     [ObservableProperty] private double _contourOffsetMm = 0.0;
@@ -130,7 +138,60 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _contourIncludeInnerHoles;
     [ObservableProperty] private string _contourStatusText = "Nhập file PNG, JPG, SVG hoặc PDF để tạo đường bế tự động.";
 
-    public bool ShowContourCornerRadius => ContourShapeMode == ContourShapeMode.Rectangle;
+    private bool IsSelectedDesignRectangle
+    {
+        get
+        {
+            if (SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+                return false;
+            return ContourShapeMode == ContourShapeMode.Rectangle ||
+                   (ContourShapeMode == ContourShapeMode.AutoDetect && pkg.Design.DetectedShape == ContourShapeMode.Rectangle);
+        }
+    }
+
+    public bool IsCornerRadiusSliderActive => HasSelectedSticker && EnableCornerRounding;
+
+    public double ContourCornerRadiusMaxMm
+    {
+        get
+        {
+            if (SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+                return 30.0;
+            var (minX, minY, maxX, maxY) = pkg.Design.GetCutContourBoundsMm();
+            double minSide = Math.Min(Math.Max(2.0, maxX - minX), Math.Max(2.0, maxY - minY));
+            double maxR = Math.Floor(minSide * 0.5 * 5.0) / 5.0; // snap down to clean 0.2 mm increment
+            return Math.Clamp(maxR, 1.0, 50.0);
+        }
+    }
+
+    public string CornerRoundingHintText
+    {
+        get
+        {
+            if (SelectedSticker == null)
+                return "Chọn 1 mẫu tem để bật bo tròn 4 góc đường bế.";
+            if (EnableCornerRounding)
+                return $"Đang bo tròn 4 góc R = {ContourCornerRadiusMm:0.0} mm (bước 0.2 mm · tối đa {ContourCornerRadiusMaxMm:0.0} mm).";
+            return IsSelectedDesignRectangle
+                ? $"Tick để bo 4 góc khung chữ nhật/vuông (gợi ý R = {GetRecommendedCornerRadiusForSelected():0} mm)."
+                : "Tick để tự dựng khung tứ giác vuông quanh vật thể (trừ nền/Alpha) và bo 4 góc.";
+        }
+    }
+
+    private double GetRecommendedCornerRadiusForSelected()
+    {
+        if (SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+            return 2.0;
+        var (minX, minY, maxX, maxY) = pkg.Design.GetCutContourBoundsMm();
+        return PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(maxX - minX, maxY - minY);
+    }
+
+    private void NotifyCornerRoundingStateChanged()
+    {
+        OnPropertyChanged(nameof(IsCornerRadiusSliderActive));
+        OnPropertyChanged(nameof(ContourCornerRadiusMaxMm));
+        OnPropertyChanged(nameof(CornerRoundingHintText));
+    }
 
     // Tab 2: Paper Presets, Paper Print Margins (5mm), Auto-Nesting & Registration Mark Offsets (10mm)
     [ObservableProperty] private PaperPreset? _selectedPaperPreset;
@@ -162,6 +223,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _nestingSpacingMm = 3.0;
     [ObservableProperty] private string _selectedRotationMode = "0° / 90° / 180° / 270°";
     [ObservableProperty] private string _nestingSummaryText = "Chưa xếp khổ.";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasContourIntrusionWarning))]
+    private string _contourIntrusionWarningText = string.Empty;
+
+    public bool HasContourIntrusionWarning => !string.IsNullOrWhiteSpace(ContourIntrusionWarningText);
 
     public bool IsGridSharedCutMode => UseGridSharedCutNesting;
 
@@ -392,6 +459,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         tab.MarkDiameterMm = MarkDiameterMm;
 
         tab.NestingSummaryText = NestingSummaryText;
+        tab.ContourIntrusionWarningText = ContourIntrusionWarningText;
         tab.ContourStatusText = ContourStatusText;
         tab.SelectedStickerId = SelectedSticker?.DesignId;
 
@@ -438,6 +506,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             MarkDiameterMm = tab.MarkDiameterMm;
 
             NestingSummaryText = tab.NestingSummaryText;
+            ContourIntrusionWarningText = tab.ContourIntrusionWarningText;
             ContourStatusText = tab.ContourStatusText;
 
             StickerItems.Clear();
@@ -457,6 +526,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 SelectedStickerLockAspect = sel.LockAspectRatio;
                 ContourShapeMode = pkg.Design.ShapeMode;
                 ContourCornerRadiusMm = pkg.Design.CornerRadiusMm;
+                EnableCornerRounding = pkg.Design.CornerRadiusMm > 0.05;
                 ContourOffsetMm = pkg.Design.ContourOffsetMm;
                 ContourSmoothness = pkg.Design.ContourSmoothness;
                 ContourBgThreshold = pkg.Design.BackgroundThreshold;
@@ -472,6 +542,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ArtworkAssets));
         OnPropertyChanged(nameof(HasImportedDesigns));
         OnPropertyChanged(nameof(HasSelectedSticker));
+        NotifyCornerRoundingStateChanged();
         OnPropertyChanged(nameof(IsActiveMarkProtocolMissing));
         OnPropertyChanged(nameof(MissingMarkProtocolMessage));
         NotifyLayoutLockChanged();
@@ -868,6 +939,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             CutPaths = new List<CutPolyline>()
         };
         _nestedSheets.Clear();
+        ContourIntrusionWarningText = string.Empty;
+        ActiveTab.ContourIntrusionWarningText = string.Empty;
         HasNestedSheets = false;
         CanGoPreviousSheet = false;
         CanGoNextSheet = false;
@@ -1128,7 +1201,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(HasSelectedSticker));
         if (value == null || !_designPackages.TryGetValue(value.DesignId, out var pkg))
+        {
+            NotifyCornerRoundingStateChanged();
             return;
+        }
 
         _suppressAutoUpdate = true;
         SelectedStickerWidthMm = pkg.Design.WidthMm;
@@ -1138,12 +1214,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         ContourShapeMode = pkg.Design.ShapeMode;
         ContourCornerRadiusMm = pkg.Design.CornerRadiusMm;
+        EnableCornerRounding = pkg.Design.CornerRadiusMm > 0.05;
         ContourOffsetMm = pkg.Design.ContourOffsetMm;
         ContourSmoothness = pkg.Design.ContourSmoothness;
         ContourBgThreshold = pkg.Design.BackgroundThreshold;
         ContourIncludeInnerHoles = pkg.Design.IncludeInnerHoles;
         ContourStatusText = FormatContourStatusText(pkg.Design);
         _suppressAutoUpdate = false;
+        NotifyCornerRoundingStateChanged();
     }
 
     partial void OnSelectedStickerWidthMmChanged(double value)
@@ -1167,6 +1245,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _suppressAutoUpdate = false;
 
         DesignImportService.RecomputeContours(pkg);
+        NotifyCornerRoundingStateChanged();
         RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -1191,6 +1270,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _suppressAutoUpdate = false;
 
         DesignImportService.RecomputeContours(pkg);
+        NotifyCornerRoundingStateChanged();
         RunAutoNestingCore(refitCanvas: false);
     }
 
@@ -1251,17 +1331,100 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ApplyContourToSelectedLive();
     }
 
-    partial void OnContourShapeModeChanged(ContourShapeMode value) => ApplyContourToSelectedLive();
+    partial void OnContourShapeModeChanged(ContourShapeMode value)
+    {
+        if (_suppressAutoUpdate)
+            return;
+
+        if (SelectedSticker != null)
+            _preForcedShapeMode.Remove(SelectedSticker.DesignId);
+
+        // Manually switching to a non-rectangular shape (Freeform / Circle / Ellipse / Triangle / Hexagon) turns off 4-corner rounding
+        if (value != ContourShapeMode.Rectangle && value != ContourShapeMode.AutoDetect && EnableCornerRounding)
+        {
+            _suppressAutoUpdate = true;
+            EnableCornerRounding = false;
+            ContourCornerRadiusMm = 0.0;
+            _suppressAutoUpdate = false;
+        }
+
+        ApplyContourToSelectedLive();
+        NotifyCornerRoundingStateChanged();
+    }
+
+    partial void OnEnableCornerRoundingChanged(bool value)
+    {
+        if (_suppressAutoUpdate || IsLayoutLocked || SelectedSticker == null || !_designPackages.TryGetValue(SelectedSticker.DesignId, out var pkg))
+            return;
+
+        if (value)
+        {
+            // If current sticker is not recognized as a rectangle, automatically strip Alpha/bg and wrap an upright rectangle first
+            if (!IsSelectedDesignRectangle)
+            {
+                _preForcedShapeMode[pkg.Design.Id] = ContourShapeMode;
+                _suppressAutoUpdate = true;
+                pkg.Design.ShapeMode = ContourShapeMode.Rectangle;
+                pkg.Design.CornerRadiusMm = 0.0;
+                pkg.Design.ContourOffsetMm = Math.Round(ContourOffsetMm, 2);
+                pkg.Design.ContourSmoothness = ContourSmoothness;
+                pkg.Design.BackgroundThreshold = ContourBgThreshold;
+                pkg.Design.IncludeInnerHoles = ContourIncludeInnerHoles;
+                DesignImportService.RecomputeContours(pkg);
+
+                var (minX, minY, maxX, maxY) = pkg.Design.GetCutContourBoundsMm();
+                double fgW = Math.Max(1.0, maxX - minX);
+                double fgH = Math.Max(1.0, maxY - minY);
+                double maxR = Math.Clamp(Math.Floor(Math.Min(fgW, fgH) * 0.5 * 5.0) / 5.0, 1.0, 50.0);
+                double targetR = ContourCornerRadiusMm > 0.05
+                    ? Math.Min(ContourCornerRadiusMm, maxR)
+                    : Math.Min(PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(fgW, fgH), maxR);
+
+                ContourShapeMode = ContourShapeMode.Rectangle;
+                ContourCornerRadiusMm = Math.Round(targetR, 1);
+                _suppressAutoUpdate = false;
+
+                ApplyContourToSelectedLive();
+                return;
+            }
+
+            if (ContourCornerRadiusMm <= 0.05)
+            {
+                double rec = Math.Min(GetRecommendedCornerRadiusForSelected(), ContourCornerRadiusMaxMm);
+                ContourCornerRadiusMm = rec; // triggers live contour update
+                NotifyCornerRoundingStateChanged();
+                return;
+            }
+            ApplyContourToSelectedLive();
+        }
+        else
+        {
+            _suppressAutoUpdate = true;
+            if (_preForcedShapeMode.Remove(pkg.Design.Id, out var previousMode))
+                ContourShapeMode = previousMode;
+            ContourCornerRadiusMm = 0.0;
+            _suppressAutoUpdate = false;
+            ApplyContourToSelectedLive();
+        }
+        NotifyCornerRoundingStateChanged();
+    }
 
     partial void OnContourCornerRadiusMmChanged(double value)
     {
-        double clean = Math.Round(Math.Clamp(value, 0.0, 50.0), 1, MidpointRounding.AwayFromZero);
+        double maxR = ContourCornerRadiusMaxMm;
+        double clean = Math.Round(Math.Clamp(value, 0.0, maxR), 1, MidpointRounding.AwayFromZero);
         if (Math.Abs(clean - value) > 1e-6)
         {
             ContourCornerRadiusMm = clean;
             return;
         }
+        if (!_suppressAutoUpdate && clean > 0.05 && !EnableCornerRounding && HasSelectedSticker)
+        {
+            EnableCornerRounding = true;
+            return;
+        }
         ApplyContourToSelectedLive();
+        OnPropertyChanged(nameof(CornerRoundingHintText));
     }
 
     partial void OnContourBgThresholdChanged(int value) => ApplyContourToSelectedLive();
@@ -1273,7 +1436,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         pkg.Design.ShapeMode = ContourShapeMode;
-        pkg.Design.CornerRadiusMm = Math.Round(ContourCornerRadiusMm, 1);
+        pkg.Design.CornerRadiusMm = EnableCornerRounding ? Math.Round(ContourCornerRadiusMm, 1) : 0.0;
         pkg.Design.ContourOffsetMm = Math.Round(ContourOffsetMm, 2);
         pkg.Design.ContourSmoothness = ContourSmoothness;
         pkg.Design.BackgroundThreshold = ContourBgThreshold;
@@ -1281,16 +1444,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         DesignImportService.RecomputeContours(pkg);
         ContourStatusText = FormatContourStatusText(pkg.Design);
+        NotifyCornerRoundingStateChanged();
         RunAutoNestingCore(refitCanvas: false);
     }
 
     private static string FormatContourStatusText(StickerDesign d)
     {
+        var (cMinX, cMinY, cMaxX, cMaxY) = d.GetCutContourBoundsMm();
+        double cw = Math.Max(0.1, cMaxX - cMinX);
+        double ch = Math.Max(0.1, cMaxY - cMinY);
+        string sizeInfo = $"Kích thước bế {cw:0.#}×{ch:0.#} mm";
+
         if (!string.IsNullOrWhiteSpace(d.DetectedShapeLabel))
-            return $"{d.Name}: {d.DetectedShapeLabel} (Offset {d.ContourOffsetMm:0.0} mm).";
+            return $"{d.Name}: {d.DetectedShapeLabel} · {sizeInfo} (Offset {d.ContourOffsetMm:0.0} mm).";
 
         int totalBezierNodes = d.CutContoursMm.Sum(c => c.VectorNodeCount);
-        return $"{d.Name}: {d.CutContoursMm.Count} đường · {totalBezierNodes} node Bézier (Offset {d.ContourOffsetMm:0.0} mm).";
+        return $"{d.Name}: {d.CutContoursMm.Count} đường · {totalBezierNodes} node Bézier · {sizeInfo} (Offset {d.ContourOffsetMm:0.0} mm).";
     }
 
     partial void OnConnectionTypeChanged(string value)
@@ -1319,6 +1488,41 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // ==================== DESIGN IMPORT (PNG / JPG / SVG / PDF) ====================
 
+    private static readonly HashSet<string> SupportedDesignDropExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".bmp", ".webp"
+    };
+
+    public static bool IsSupportedDropFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return false;
+        string ext = Path.GetExtension(path);
+        return ext.Equals(".pcs", StringComparison.OrdinalIgnoreCase) || SupportedDesignDropExtensions.Contains(ext);
+    }
+
+    public void HandleDroppedFiles(IEnumerable<string> filePaths)
+    {
+        var pcsFiles = new List<string>();
+        var designFiles = new List<string>();
+
+        foreach (var path in filePaths)
+        {
+            if (!IsSupportedDropFile(path))
+                continue;
+            if (Path.GetExtension(path).Equals(".pcs", StringComparison.OrdinalIgnoreCase))
+                pcsFiles.Add(path);
+            else
+                designFiles.Add(path);
+        }
+
+        foreach (var pcs in pcsFiles)
+            LoadProjectFromPath(pcs);
+
+        if (designFiles.Count > 0)
+            ImportDesignFilesFromPaths(designFiles);
+    }
+
     [RelayCommand]
     private void ImportDesignFiles()
     {
@@ -1332,7 +1536,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (dialog.ShowDialog() != true)
             return;
 
-        // Seamless integration with upcoming per-tab Layout Lock: if current tab is locked,
+        ImportDesignFilesFromPaths(dialog.FileNames);
+    }
+
+    private void ImportDesignFilesFromPaths(IEnumerable<string> filePaths)
+    {
+        var paths = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
+        if (paths.Count == 0)
+            return;
+
+        // Seamless integration with per-tab Layout Lock: if current tab is locked,
         // automatically open a new unlocked tab instead of blocking or mutating the locked sheet.
         if (ActiveTab.IsLocked)
         {
@@ -1352,7 +1565,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         int importedCount = 0;
         StickerLayerItem? lastAdded = null;
 
-        foreach (var path in dialog.FileNames)
+        foreach (var path in paths)
         {
             try
             {
@@ -1748,6 +1961,59 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return $"{firstName}_{PaperWidthMm:0.#}x{PaperHeightMm:0.#}";
     }
 
+    private string BuildDefaultPdfExportFileName()
+    {
+        string? firstSourcePath = null;
+        string? firstDesignName = null;
+        if (StickerItems.Count > 0)
+        {
+            firstDesignName = StickerItems[0].Name;
+            if (_designPackages.TryGetValue(StickerItems[0].DesignId, out var firstPkg))
+            {
+                firstSourcePath = firstPkg.Design.SourceFilePath;
+                if (string.IsNullOrWhiteSpace(firstDesignName))
+                    firstDesignName = firstPkg.Design.Name;
+            }
+        }
+
+        return ResolveDefaultPdfExportFileName(
+            _currentProjectFilePath,
+            firstSourcePath,
+            firstDesignName,
+            ActiveTab.Title);
+    }
+
+    public static string ResolveDefaultPdfExportFileName(
+        string? projectFilePath,
+        string? firstDesignSourcePath,
+        string? firstDesignName,
+        string? activeTabTitle)
+    {
+        string? rawBase = null;
+
+        if (!string.IsNullOrWhiteSpace(projectFilePath))
+            rawBase = Path.GetFileNameWithoutExtension(projectFilePath);
+        else if (!string.IsNullOrWhiteSpace(firstDesignSourcePath))
+            rawBase = Path.GetFileNameWithoutExtension(firstDesignSourcePath);
+        else if (!string.IsNullOrWhiteSpace(firstDesignName))
+            rawBase = firstDesignName;
+        else if (!string.IsNullOrWhiteSpace(activeTabTitle) &&
+                 !activeTabTitle.StartsWith("Bài mới ", StringComparison.Ordinal))
+            rawBase = activeTabTitle;
+
+        if (!string.IsNullOrWhiteSpace(rawBase))
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            var cleaned = new string(rawBase.Trim().Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
+            if (cleaned.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                cleaned = cleaned[..^4].TrimEnd('.', ' ');
+            if (!string.IsNullOrWhiteSpace(cleaned))
+                return $"{cleaned}.pdf";
+        }
+
+        return $"PrintCut_{DateTime.Now:yyyyMMdd_HHmm}.pdf";
+    }
+
     private ProjectDocument BuildCurrentProjectDocument(string projectId, string name)
     {
         var nestMode = ResolveCurrentNestingMode();
@@ -1933,6 +2199,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 NestingSummaryText = string.IsNullOrWhiteSpace(doc.NestingSummaryText)
                     ? $"Đã nạp bài '{doc.Name}' ({_nestedSheets.Sum(s => s.Placements.Count)} tem · {_nestedSheets.Count} tờ)."
                     : doc.NestingSummaryText;
+                ContourIntrusionWarningText = string.Empty;
 
                 _currentProjectId = doc.ProjectId;
                 _currentProjectName = doc.Name;
@@ -1954,6 +2221,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     SelectedStickerLockAspect = firstSticker.LockAspectRatio;
                     ContourShapeMode = firstPkg.Design.ShapeMode;
                     ContourCornerRadiusMm = firstPkg.Design.CornerRadiusMm;
+                    EnableCornerRounding = firstPkg.Design.CornerRadiusMm > 0.05;
                     ContourOffsetMm = firstPkg.Design.ContourOffsetMm;
                     ContourSmoothness = firstPkg.Design.ContourSmoothness;
                     ContourBgThreshold = firstPkg.Design.BackgroundThreshold;
@@ -1971,6 +2239,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(ArtworkAssets));
             OnPropertyChanged(nameof(HasImportedDesigns));
             OnPropertyChanged(nameof(HasSelectedSticker));
+            NotifyCornerRoundingStateChanged();
             OnPropertyChanged(nameof(IsActiveMarkProtocolMissing));
             OnPropertyChanged(nameof(MissingMarkProtocolMessage));
             NotifyLayoutLockChanged();
@@ -2036,7 +2305,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         foreach (var pkg in _designPackages.Values)
         {
             pkg.Design.ShapeMode = ContourShapeMode;
-            pkg.Design.CornerRadiusMm = Math.Round(ContourCornerRadiusMm, 1);
+            pkg.Design.CornerRadiusMm = EnableCornerRounding ? Math.Round(ContourCornerRadiusMm, 1) : 0.0;
             pkg.Design.ContourOffsetMm = Math.Round(ContourOffsetMm, 2);
             pkg.Design.ContourSmoothness = ContourSmoothness;
             pkg.Design.BackgroundThreshold = ContourBgThreshold;
@@ -2156,6 +2425,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 OpaquePixelMask = p.Design.OpaquePixelMask,
                 OpaquePixelMaskWidth = p.Design.OpaquePixelMaskWidth,
                 OpaquePixelMaskHeight = p.Design.OpaquePixelMaskHeight,
+                HasAlphaTransparency = p.Design.HasAlphaTransparency,
                 CutContoursMm = p.Design.CutContoursMm
                     .Select(c => c.Clone())
                     .ToList()
@@ -2233,6 +2503,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // Always commit results strictly to targetTab — NEVER corrupt a different active tab!
         targetTab.NestedSheets = result.Sheets;
         targetTab.NestingSummaryText = result.Summary;
+        targetTab.ContourIntrusionWarningText = result.HasContourIntrusion && !string.IsNullOrWhiteSpace(result.IntrusionWarning)
+            ? result.IntrusionWarning
+            : string.Empty;
         if (targetTab.NestedSheets.Count > 0)
             targetTab.CurrentSheetIndex = Math.Clamp(targetTab.CurrentSheetIndex, 0, targetTab.NestedSheets.Count - 1);
         else
@@ -2243,6 +2516,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         NestingSummaryText = result.Summary;
+        ContourIntrusionWarningText = targetTab.ContourIntrusionWarningText;
         LastTrafficSummary = result.Summary;
 
         if (_nestedSheets.Count > 0)
@@ -2339,7 +2613,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             Title = "Lưu file PDF in chuẩn tỷ lệ 1:1",
             Filter = "PDF Print File (*.pdf)|*.pdf",
-            FileName = $"PrintCut_{DateTime.Now:yyyyMMdd_HHmm}.pdf"
+            FileName = BuildDefaultPdfExportFileName()
         };
 
         if (saveDialog.ShowDialog() != true)

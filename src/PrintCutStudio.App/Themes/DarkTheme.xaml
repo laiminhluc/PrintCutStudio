@@ -30,4 +30,6 @@
     <SolidColorBrush x:Key="WarningBannerBorder" Color="#B45309"/>
     <SolidColorBrush x:Key="DangerBrush" Color="#EF4444"/>
     <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626"/>
+    <SolidColorBrush x:Key="DangerBannerBg" Color="#3B1219"/>
+    <SolidColorBrush x:Key="DangerBannerText" Color="#FCA5A5"/>
 </ResourceDictionary>

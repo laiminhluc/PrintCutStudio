@@ -341,16 +341,16 @@
                                                             <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
                                                             <Style.Triggers>
                                                                 <DataTrigger Binding="{Binding IsStatusSuccess}" Value="True">
-                                                                    <Setter Property="Foreground" Value="#16A34A"/>
+                                                                    <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/>
                                                                 </DataTrigger>
                                                                 <DataTrigger Binding="{Binding IsStatusWarning}" Value="True">
-                                                                    <Setter Property="Foreground" Value="#F59E0B"/>
+                                                                    <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                                                 </DataTrigger>
                                                                 <DataTrigger Binding="{Binding IsStatusSending}" Value="True">
                                                                     <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
                                                                 </DataTrigger>
                                                                 <DataTrigger Binding="{Binding IsStatusError}" Value="True">
-                                                                    <Setter Property="Foreground" Value="#EF4444"/>
+                                                                    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
                                                                 </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
@@ -484,7 +484,7 @@
                                        TextWrapping="Wrap"
                                        Margin="0,2,0,0"/>
 
-                            <Border Background="#3B1219"
+                            <Border Background="{DynamicResource DangerBannerBg}"
                                     BorderBrush="{DynamicResource DangerBrush}"
                                     BorderThickness="1"
                                     CornerRadius="4"
@@ -492,7 +492,7 @@
                                     Margin="0,6,0,0"
                                     Visibility="{Binding IsExceedingMachineSize, Converter={StaticResource BoolToVis}}">
                                 <TextBlock Text="{Binding MachineSizeWarningText}"
-                                           Foreground="#FCA5A5"
+                                           Foreground="{DynamicResource DangerBannerText}"
                                            FontSize="11"
                                            FontWeight="SemiBold"
                                            TextWrapping="Wrap"/>
@@ -534,7 +534,7 @@
                 </TextBlock>
                 <TextBlock Grid.Column="3" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
                     <Run Text="Kéo lùi giấy X: " Foreground="{DynamicResource TextSecondary}"/>
-                    <Run Text="{Binding FeedBacktrackText}" FontWeight="Bold" Foreground="#16A34A"/>
+                    <Run Text="{Binding FeedBacktrackText}" FontWeight="Bold" Foreground="{DynamicResource SuccessBrush}"/>
                 </TextBlock>
             </Grid>
         </Border>

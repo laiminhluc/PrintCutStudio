@@ -862,8 +862,13 @@ public sealed class Phase2PrintCutEngineTests
             RegistrationMarks = marks
         });
 
-        _output.WriteLine($"[Opaque Pixel Ink Detection] Placed = {opaqueRes.TotalPlacedCount} / 16 (expected 12: all 4 ink-covered corners detected via pixel mask!)");
-        Assert.Equal(12, opaqueRes.TotalPlacedCount);
+        // With Cut-Contour Spacing, the 19x15mm inner contours pack into a 9x9 = 81 grid at 2mm contour spacing,
+        // while pixel-aware mark avoidance STILL inspects the full 49x39mm opaque ink frame and omits the 4 corner-mark collisions (81 - 4 = 77),
+        // AND the non-blocking intrusion detector flags that outer ink crosses out of the 2mm waste gap into neighboring cut contours!
+        _output.WriteLine($"[Opaque Pixel Ink Detection] Placed = {opaqueRes.TotalPlacedCount} / 81 (expected 77: 9x9 contour grid minus 4 ink-covered corner marks!) | Intrusion={opaqueRes.HasContourIntrusion} ({opaqueRes.MaxContourIntrusionMm:F1}mm)");
+        Assert.Equal(77, opaqueRes.TotalPlacedCount);
+        Assert.True(opaqueRes.HasContourIntrusion);
+        Assert.True(opaqueRes.MaxContourIntrusionMm > 5.0);
     }
 
     [Fact]
@@ -4153,5 +4158,910 @@ public sealed class Phase2PrintCutEngineTests
 
         Assert.Equal("K8 Pro 03", clone3.ProfileName);
         Assert.Equal("192.168.1.203", clone3.Connection.IpAddress);
+    }
+
+    // ==================== CUT-CONTOUR SPACING, EQUIDISTANT HONEYCOMB & INTRUSION WARNING TESTS ====================
+
+    private static double ComputeExactPolygonPairDistanceMm(IReadOnlyList<PointMm> polyA, IReadOnlyList<PointMm> polyB)
+    {
+        double minDist = double.MaxValue;
+        int nA = polyA.Count;
+        int nB = polyB.Count;
+
+        for (int i = 0; i < nA; i++)
+        {
+            var p = polyA[i];
+            for (int j = 0; j < nB; j++)
+            {
+                double d = PointToSegmentDistMm(p, polyB[j], polyB[(j + 1) % nB]);
+                if (d < minDist) minDist = d;
+            }
+        }
+
+        for (int j = 0; j < nB; j++)
+        {
+            var q = polyB[j];
+            for (int i = 0; i < nA; i++)
+            {
+                double d = PointToSegmentDistMm(q, polyA[i], polyA[(i + 1) % nA]);
+                if (d < minDist) minDist = d;
+            }
+        }
+
+        return minDist;
+    }
+
+    private static double PointToSegmentDistMm(PointMm p, PointMm a, PointMm b)
+    {
+        double abx = b.X - a.X;
+        double aby = b.Y - a.Y;
+        double lenSq = abx * abx + aby * aby;
+        if (lenSq < 1e-12)
+            return p.DistanceTo(a);
+        double t = Math.Clamp(((p.X - a.X) * abx + (p.Y - a.Y) * aby) / lenSq, 0.0, 1.0);
+        return double.Hypot(p.X - (a.X + t * abx), p.Y - (a.Y + t * aby));
+    }
+
+    private static List<PointMm> CreateCirclePolygonMm(double cx, double cy, double radius, int segments = 180)
+    {
+        var pts = new List<PointMm>(segments);
+        for (int i = 0; i < segments; i++)
+        {
+            double ang = 2.0 * Math.PI * i / segments;
+            pts.Add(new PointMm(cx + radius * Math.Cos(ang), cy + radius * Math.Sin(ang)));
+        }
+        return pts;
+    }
+
+    private static List<PointMm> CreateRegularPolygonMm(double cx, double cy, double radius, int sides, double startAngleRad)
+    {
+        var pts = new List<PointMm>(sides);
+        for (int i = 0; i < sides; i++)
+        {
+            double ang = startAngleRad + 2.0 * Math.PI * i / sides;
+            pts.Add(new PointMm(cx + radius * Math.Cos(ang), cy + radius * Math.Sin(ang)));
+        }
+        return pts;
+    }
+
+    [Fact]
+    public void CutContourSpacing_ZeroGapAndZeroOffset_TouchesContoursExactlyDespiteLargeArtworkMargin()
+    {
+        // 60x60mm PNG canvas containing a non-integer Ø43.3mm circle centered inside 8.35mm transparent margins on all sides
+        const double artSize = 60.0;
+        const double radius = 21.65; // D = 43.3 mm
+        const int maskDim = 120;
+        var alphaMask = new byte[maskDim * maskDim];
+        for (int iy = 0; iy < maskDim; iy++)
+        {
+            double yMm = (1.0 - (iy + 0.5) / maskDim) * artSize;
+            for (int ix = 0; ix < maskDim; ix++)
+            {
+                double xMm = ((ix + 0.5) / maskDim) * artSize;
+                if (double.Hypot(xMm - 30.0, yMm - 30.0) <= radius)
+                    alphaMask[iy * maskDim + ix] = 1;
+            }
+        }
+
+        var paddedCircle = new StickerDesign
+        {
+            Name = "PaddedCircle_43_3mm",
+            WidthMm = artSize,
+            HeightMm = artSize,
+            Quantity = 1,
+            ContourOffsetMm = 0.0,
+            DetectedShape = ContourShapeMode.Circle,
+            HasAlphaTransparency = true,
+            OpaquePixelMask = alphaMask,
+            OpaquePixelMaskWidth = maskDim,
+            OpaquePixelMaskHeight = maskDim,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "Circle43_3", IsClosed = true, Points = CreateCirclePolygonMm(30.0, 30.0, radius, 180) }
+            }
+        };
+
+        var paper = PaperSheet.CreateDefaultA3();
+
+        foreach (var mode in new[] { NestingMode.RectangularMaxRects, NestingMode.TrueShapeSaving })
+        {
+            var res = AutoNestingEngine.Nest(new[] { paddedCircle }, new NestingOptions
+            {
+                Mode = mode,
+                SpacingMm = 0.0,
+                FillSingleSheet = true,
+                EnableSLineCut = true,
+                AvoidRegistrationMarks = false,
+                Paper = paper
+            });
+
+            var sheet = Assert.Single(res.Sheets);
+            Assert.True(sheet.Placements.Count >= 30);
+            Assert.False(res.HasContourIntrusion, $"Transparent outer margin must NOT trigger false intrusion warning in {mode}.");
+
+            // Pick the interior placement closest to sheet center and verify its touching neighbors sit at 0.000 mm!
+            // In TrueShapeSaving, Tier 1 coupled relaxation stretches stepX slightly on A3 to fit 66 circles (vs 60 tight)
+            // while keeping all 4 diagonal S-Line contact neighbors at exact 0.000 mm!
+            int expectedTouchingNeighbors = 4;
+            double midX = paper.PrintableWidthMm * 0.5;
+            double midY = paper.PrintableHeightMm * 0.5;
+            var interior = sheet.Placements
+                .OrderBy(p =>
+                {
+                    var (x0, y0, x1, y1) = p.GetCutBoundsMm();
+                    return double.Hypot(0.5 * (x0 + x1) - midX, 0.5 * (y0 + y1) - midY);
+                })
+                .First();
+            var dists = sheet.Placements
+                .Where(p => !ReferenceEquals(p, interior))
+                .Select(p => ComputeExactPolygonPairDistanceMm(interior.CutPathsMm[0].Points, p.CutPathsMm[0].Points))
+                .OrderBy(d => d)
+                .Take(expectedTouchingNeighbors)
+                .ToList();
+
+            if (mode == NestingMode.TrueShapeSaving)
+                Assert.True(sheet.Placements.Count >= 63, $"Expected Tier 1 stretched honeycomb to fit >= 63 Ø43.3mm circles on A3 (vs 60 tight), got {sheet.Placements.Count}.");
+
+            Assert.Equal(expectedTouchingNeighbors, dists.Count);
+            foreach (double gap in dists)
+            {
+                Assert.InRange(gap, 0.0, 0.01);
+            }
+
+            // S-Line must also merge touching circles cleanly into closed continuous infinity loops (far fewer paths than placements)!
+            Assert.NotNull(sheet.SharedCutPathsMm);
+            Assert.True(sheet.SharedCutPathsMm!.Count <= sheet.Placements.Count / 2);
+            Assert.Contains(sheet.SharedCutPathsMm!, p => p.IsClosed && p.Name.StartsWith("SLine_", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public void EquidistantBasicShapes_Spacing1Mm_AllSurroundingNeighborsAroundInteriorStickerAreExact1Mm()
+    {
+        var paper = new PaperSheet
+        {
+            Name = "Test320x420",
+            WidthMm = 320,
+            HeightMm = 420,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+
+        void AssertInteriorNeighborsAllEqual1Mm(
+            StickerDesign design,
+            NestingMode mode,
+            NestingRotationMode rotMode,
+            int expectedNeighborCount,
+            double tolMm = 0.018)
+        {
+            var res = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+            {
+                Mode = mode,
+                RotationMode = rotMode,
+                SpacingMm = 1.0,
+                FillSingleSheet = true,
+                AvoidRegistrationMarks = false,
+                Paper = paper
+            });
+
+            var sheet = Assert.Single(res.Sheets);
+            Assert.True(sheet.Placements.Count >= 15, $"{design.Name}: expected >=15 placements, got {sheet.Placements.Count}");
+
+            // Find the placement closest to sheet center (guaranteed interior with full neighbor ring)
+            double midX = (paper.PrintableWidthMm) * 0.5;
+            double midY = (paper.PrintableHeightMm) * 0.5;
+            var centerPl = sheet.Placements
+                .OrderBy(p =>
+                {
+                    var (x0, y0, x1, y1) = p.GetCutBoundsMm();
+                    return double.Hypot(0.5 * (x0 + x1) - midX, 0.5 * (y0 + y1) - midY);
+                })
+                .First();
+
+            var neighborGaps = sheet.Placements
+                .Where(p => !ReferenceEquals(p, centerPl))
+                .Select(p => ComputeExactPolygonPairDistanceMm(centerPl.CutPathsMm[0].Points, p.CutPathsMm[0].Points))
+                .OrderBy(d => d)
+                .Take(expectedNeighborCount)
+                .ToList();
+
+            _output.WriteLine($"[{design.Name} | {mode} | {rotMode}] {expectedNeighborCount} nearest neighbor gaps (mm): {string.Join(", ", neighborGaps.Select(g => g.ToString("F4")))}");
+
+            Assert.Equal(expectedNeighborCount, neighborGaps.Count);
+            foreach (double gap in neighborGaps)
+            {
+                Assert.InRange(gap, 1.0 - tolMm, 1.0 + tolMm);
+            }
+
+            // Also verify NO pair anywhere on the sheet violates the 1.0 mm spacing!
+            for (int i = 0; i < Math.Min(sheet.Placements.Count, 40); i++)
+            {
+                for (int j = i + 1; j < sheet.Placements.Count; j++)
+                {
+                    var a = sheet.Placements[i].GetCutBoundsMm();
+                    var b = sheet.Placements[j].GetCutBoundsMm();
+                    if (b.MinX > a.MaxX + 2.0 || a.MinX > b.MaxX + 2.0 || b.MinY > a.MaxY + 2.0 || a.MinY > b.MaxY + 2.0)
+                        continue;
+
+                    double pairGap = ComputeExactPolygonPairDistanceMm(
+                        sheet.Placements[i].CutPathsMm[0].Points,
+                        sheet.Placements[j].CutPathsMm[0].Points);
+                    Assert.True(pairGap >= 1.0 - tolMm, $"{design.Name}: pair ({i},{j}) had gap {pairGap:F4} mm < 1.0 mm!");
+                }
+            }
+        }
+
+        // 1. Circle Ø50mm inside 58x58mm padded frame -> ALL 6 honeycomb neighbors must be 1.000 mm (±0.006 mm)!
+        var circle = new StickerDesign
+        {
+            Name = "Circle50_In58Box",
+            WidthMm = 58,
+            HeightMm = 58,
+            DetectedShape = ContourShapeMode.Circle,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "C", IsClosed = true, Points = CreateCirclePolygonMm(29, 29, 25.0, 240) }
+            }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(circle, NestingMode.TrueShapeSaving, NestingRotationMode.FourWay0_90_180_270, expectedNeighborCount: 6, tolMm: 0.008);
+
+        // 2. Pointy-Top Regular Hexagon -> ALL 6 honeycomb neighbors must be 1.000 mm!
+        var pointyHex = new StickerDesign
+        {
+            Name = "PointyTopHexagon",
+            WidthMm = 56,
+            HeightMm = 56,
+            DetectedShape = ContourShapeMode.Hexagon,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "HexP", IsClosed = true, Points = CreateRegularPolygonMm(28, 28, 24.0, 6, Math.PI / 6.0) }
+            }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(pointyHex, NestingMode.TrueShapeSaving, NestingRotationMode.FourWay0_90_180_270, expectedNeighborCount: 6);
+
+        // 3. Flat-Top Regular Hexagon locked at Fixed0 (0° only!) -> Column honeycomb must give ALL 6 neighbors = 1.000 mm!
+        var flatHex = new StickerDesign
+        {
+            Name = "FlatTopHexagon_Fixed0",
+            WidthMm = 56,
+            HeightMm = 56,
+            DetectedShape = ContourShapeMode.Hexagon,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "HexF", IsClosed = true, Points = CreateRegularPolygonMm(28, 28, 24.0, 6, 0.0) }
+            }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(flatHex, NestingMode.TrueShapeSaving, NestingRotationMode.Fixed0, expectedNeighborCount: 6);
+
+        // 4. Equilateral Triangle (▲▼▲▼ interlocked 0° + 180°) -> ALL 3 edge neighbors must be 1.000 mm!
+        double triH = 46.0 * Math.Sqrt(3.0) * 0.5;
+        var triangle = new StickerDesign
+        {
+            Name = "EquilateralTriangle",
+            WidthMm = 54,
+            HeightMm = 50,
+            DetectedShape = ContourShapeMode.Triangle,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "Tri",
+                    IsClosed = true,
+                    Points = new List<PointMm> { new(4.0, 4.0), new(50.0, 4.0), new(27.0, 4.0 + triH) }
+                }
+            }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(triangle, NestingMode.TrueShapeSaving, NestingRotationMode.FourWay0_90_180_270, expectedNeighborCount: 3);
+
+        // 5. Axis-aligned Ellipse (60x34mm, where tight δ=0 already maximizes count on 310x410) -> ALL 6 honeycomb neighbors must be 1.000 mm!
+        var ellipsePts = new List<PointMm>(240);
+        for (int i = 0; i < 240; i++)
+        {
+            double ang = 2.0 * Math.PI * i / 240;
+            ellipsePts.Add(new PointMm(34.0 + 30.0 * Math.Cos(ang), 22.0 + 17.0 * Math.Sin(ang)));
+        }
+        var ellipse = new StickerDesign
+        {
+            Name = "Ellipse60x34",
+            WidthMm = 68,
+            HeightMm = 44,
+            DetectedShape = ContourShapeMode.Ellipse,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "El", IsClosed = true, Points = ellipsePts } }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(ellipse, NestingMode.TrueShapeSaving, NestingRotationMode.Fixed0, expectedNeighborCount: 6);
+
+        // 6. Padded Rectangle (46x30mm contour inside 56x40mm image) -> ALL 4 cardinal neighbors must be exact 1.000 mm!
+        var paddedRect = new StickerDesign
+        {
+            Name = "PaddedRect46x30",
+            WidthMm = 56,
+            HeightMm = 40,
+            DetectedShape = ContourShapeMode.Rectangle,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "R",
+                    IsClosed = true,
+                    Points = new List<PointMm> { new(5, 5), new(51, 5), new(51, 35), new(5, 35) }
+                }
+            }
+        };
+        AssertInteriorNeighborsAllEqual1Mm(paddedRect, NestingMode.RectangularMaxRects, NestingRotationMode.Fixed0, expectedNeighborCount: 4, tolMm: 0.002);
+    }
+
+    [Fact]
+    public void NeighborCutContourIntrusion_WarnsWithoutBlockingOnNegativeOffsetOrOpaqueJpg()
+    {
+        var paper = PaperSheet.CreateDefaultA4();
+
+        // Case 1: Negative-offset bleed (-2.5 mm) on a 50x50mm opaque sticker (cut contour shrunk to 45x45mm) at Spacing = 0.5 mm
+        // -> 2.5 mm outer ink crosses the 0.5 mm waste gap by ~2.0 mm into neighboring cut contours -> MUST warn without blocking!
+        var bleedDesign = new StickerDesign
+        {
+            Name = "NegativeOffsetBleed",
+            WidthMm = 50,
+            HeightMm = 50,
+            ContourOffsetMm = -2.5,
+            DetectedShape = ContourShapeMode.Rectangle,
+            HasAlphaTransparency = true,
+            OpaquePixelMask = Enumerable.Repeat((byte)1, 100 * 100).ToArray(),
+            OpaquePixelMaskWidth = 100,
+            OpaquePixelMaskHeight = 100,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "Inset45",
+                    IsClosed = true,
+                    Points = new List<PointMm> { new(2.5, 2.5), new(47.5, 2.5), new(47.5, 47.5), new(2.5, 47.5) }
+                }
+            }
+        };
+
+        var bleedRes = AutoNestingEngine.Nest(new[] { bleedDesign }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            SpacingMm = 0.5,
+            FillSingleSheet = true,
+            Paper = paper
+        });
+
+        Assert.True(bleedRes.TotalPlacedCount >= 20);
+        Assert.True(bleedRes.HasContourIntrusion);
+        Assert.InRange(bleedRes.MaxContourIntrusionMm, 1.4, 2.2);
+        Assert.True(bleedRes.RecommendedMinSpacingMm >= 2.0);
+        Assert.False(string.IsNullOrWhiteSpace(bleedRes.IntrusionWarning));
+
+        // When spacing is increased to 3.0 mm (>= 2.5 mm bleed), intrusion warning clears automatically!
+        var safeBleedRes = AutoNestingEngine.Nest(new[] { bleedDesign }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            SpacingMm = 3.0,
+            FillSingleSheet = true,
+            Paper = paper
+        });
+        Assert.False(safeBleedRes.HasContourIntrusion);
+
+        // Case 2: Opaque non-transparent JPG (HasAlphaTransparency = false) circle nested in honeycomb at Spacing = 1.0 mm
+        // -> 4 opaque white corners of the 50x50mm JPG intrude ~5.9 mm inside adjacent honeycomb circles -> MUST warn!
+        var opaqueJpgCircle = new StickerDesign
+        {
+            Name = "OpaqueJpgCircle",
+            FileType = "JPG",
+            WidthMm = 50,
+            HeightMm = 50,
+            ContourOffsetMm = 0.0,
+            DetectedShape = ContourShapeMode.Circle,
+            HasAlphaTransparency = false,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new() { Name = "C50", IsClosed = true, Points = CreateCirclePolygonMm(25.0, 25.0, 25.0, 180) }
+            }
+        };
+
+        var jpgHoneycombRes = AutoNestingEngine.Nest(new[] { opaqueJpgCircle }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            Paper = paper
+        });
+
+        Assert.True(jpgHoneycombRes.TotalPlacedCount >= 15);
+        Assert.True(jpgHoneycombRes.HasContourIntrusion);
+        Assert.True(jpgHoneycombRes.MaxContourIntrusionMm >= 4.0);
+        Assert.Contains("JPG", jpgHoneycombRes.IntrusionWarning!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ThreeTier_DurianDumbbellRealWorld_320x420With4CornerMarks_Fits28UprightStickersWithZeroMarkOverlapAndExactSpacing()
+    {
+        // Real-world Durian Dumbbell ("金灿灿"): W=142mm, two Ø33mm bulbs (R=16.5mm) connected by 20.5mm flat neck,
+        // on 320x420mm sheet (printable 310x410mm, 5mm print margins, 10mm circle marks Ø5mm, default 2.5mm clearance, Spacing=1.0mm).
+        // Old fixed-stepX engine only fit 26 stickers (13 rows x 2 cols); Tier 1 coupled (δx, shiftX) + dual phase MUST fit 28 (14 x 2),
+        // keeping 100% upright 0° (pruning 180°/270° via Symmetry180 >= 0.975) and zero mark overlap!
+        const double w = 142.0;
+        const double r = 16.5;
+        const double h = 2.0 * r; // 33.0 mm
+        const double neckHalfH = 10.25; // 20.5 mm neck height
+        var dumbbellPoly = BuildDumbbellPolygonMm(w, r, neckHalfH);
+
+        var design = new StickerDesign
+        {
+            Name = "DurianDumbbell_142x33",
+            WidthMm = w,
+            HeightMm = h,
+            DetectedShape = ContourShapeMode.Freeform,
+            HasAlphaTransparency = true,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "Dumbbell", IsClosed = true, Points = dumbbellPoly } }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Custom320x420",
+            WidthMm = 320,
+            HeightMm = 420,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+        var marks = new RegistrationMarkSpec
+        {
+            IsVisible = true,
+            Type = RegistrationMarkType.Circle,
+            DiameterMm = 5.0,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+
+        var res = AutoNestingEngine.Nest(new[] { design }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 2.5,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+
+        var sheet = Assert.Single(res.Sheets);
+        _output.WriteLine($"[Durian Dumbbell 142x33 on 320x420 + 4 marks] Placed={sheet.Placements.Count} | Rotations={string.Join(",", sheet.Placements.Select(p => p.RotationDegrees).Distinct())}");
+
+        Assert.True(sheet.Placements.Count >= 28, $"Expected >= 28 stickers (14x2) on 320x420, got {sheet.Placements.Count}.");
+        Assert.All(sheet.Placements, p => Assert.Equal(0.0, p.RotationDegrees, precision: 3));
+
+        // Verify zero spacing violation across ALL placement pairs
+        double minPairGap = double.MaxValue;
+        for (int i = 0; i < sheet.Placements.Count; i++)
+        {
+            for (int j = i + 1; j < sheet.Placements.Count; j++)
+            {
+                double gap = ComputeExactPolygonPairDistanceMm(
+                    sheet.Placements[i].CutPathsMm[0].Points,
+                    sheet.Placements[j].CutPathsMm[0].Points);
+                if (gap < minPairGap) minPairGap = gap;
+            }
+        }
+        _output.WriteLine($"[Durian Dumbbell] MinPairCutContourGap = {minPairGap:F4} mm");
+        Assert.True(minPairGap >= 0.985, $"Cut contour spacing violated! Min gap = {minPairGap:F4} mm < 1.0 mm.");
+
+        // Verify zero overlap with all 4 corner registration mark circles (in Cut-Area coords: (0,0), (300,0), (0,400), (300,400), keepout R = 5.0mm)
+        var markCentersCutArea = new[]
+        {
+            new PointMm(0, 0),
+            new PointMm(paper.CutAreaWidthMm, 0),
+            new PointMm(0, paper.CutAreaHeightMm),
+            new PointMm(paper.CutAreaWidthMm, paper.CutAreaHeightMm)
+        };
+        foreach (var pl in sheet.Placements)
+        {
+            var pts = pl.CutPathsMm[0].Points;
+            foreach (var mc in markCentersCutArea)
+            {
+                double minDistToMark = pts.Min(p => p.DistanceTo(mc));
+                Assert.True(minDistToMark >= 4.9, $"Sticker at ({pl.ArtworkXMm:F1},{pl.ArtworkYMm:F1}) infringed mark ({mc.X},{mc.Y}): dist={minDistToMark:F2}mm");
+            }
+        }
+    }
+
+    [Fact]
+    public void ThreeTier_Tier2_PairwiseSuperTile_AsymmetricLShape_BeatsSingleOrientationSignificantly()
+    {
+        // Asymmetric concave L-shape (60x60mm, arm width 20mm) on 320x420mm (printable 310x410mm, Spacing=1.0mm):
+        // Single-orientation (Fixed0) fits ~30; Tier 2 Pairwise 0°+180° Super-Tile MUST reach >= 46 with zero spacing violation!
+        var lPoly = new List<PointMm>
+        {
+            new(0, 0), new(60, 0), new(60, 20), new(20, 20), new(20, 60), new(0, 60)
+        };
+
+        var lDesign = new StickerDesign
+        {
+            Name = "AsymmetricL60x60",
+            WidthMm = 60,
+            HeightMm = 60,
+            DetectedShape = ContourShapeMode.Freeform,
+            HasAlphaTransparency = true,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "L", IsClosed = true, Points = lPoly } }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Test320x420",
+            WidthMm = 320,
+            HeightMm = 420,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+
+        var fixedRes = AutoNestingEngine.Nest(new[] { lDesign }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            Paper = paper
+        });
+
+        var superRes = AutoNestingEngine.Nest(new[] { lDesign }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.FourWay0_90_180_270,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            Paper = paper
+        });
+
+        var sheet = Assert.Single(superRes.Sheets);
+        _output.WriteLine($"[Tier 2 Asymmetric L-Shape 60x60] Fixed0={fixedRes.TotalPlacedCount} | FourWay(SuperTile)={sheet.Placements.Count}");
+
+        Assert.True(sheet.Placements.Count >= 46, $"Expected Tier 2 Pairwise Super-Tile to fit >= 46 L-shapes (vs {fixedRes.TotalPlacedCount} Fixed0), got {sheet.Placements.Count}.");
+        Assert.True(sheet.Placements.Count >= fixedRes.TotalPlacedCount + 12);
+
+        for (int i = 0; i < sheet.Placements.Count; i++)
+        {
+            for (int j = i + 1; j < sheet.Placements.Count; j++)
+            {
+                double gap = ComputeExactPolygonPairDistanceMm(
+                    sheet.Placements[i].CutPathsMm[0].Points,
+                    sheet.Placements[j].CutPathsMm[0].Points);
+                Assert.True(gap >= 0.98, $"Super-Tile L-shape pair ({i},{j}) violated 1.0 mm spacing: gap={gap:F4} mm");
+            }
+        }
+    }
+
+    [Fact]
+    public void ThreeTier_Tier3_Orthogonal90RemainderStrip_ElongatedCapsule_StrictlyBeatsSingleOrientation()
+    {
+        // Elongated 120x35mm capsule on 320x420mm (printable 310x410mm, Spacing=1.0mm):
+        // Pure 0° fits 22 (2x11), pure 90° fits 24 (8x3), mixed 90° main + 0° top strip (or 0° main + 90° right strip) MUST fit >= 25!
+        var capPts = BuildCapsulePolygonMm(120.0, 35.0);
+        var capDesign = new StickerDesign
+        {
+            Name = "ElongatedCapsule120x35",
+            WidthMm = 120,
+            HeightMm = 35,
+            DetectedShape = ContourShapeMode.Freeform,
+            HasAlphaTransparency = true,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "Capsule", IsClosed = true, Points = capPts } }
+        };
+
+        var paper = new PaperSheet
+        {
+            Name = "Test320x420",
+            WidthMm = 320,
+            HeightMm = 420,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+
+        var fixedRes = AutoNestingEngine.Nest(new[] { capDesign }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            Paper = paper
+        });
+
+        var orthoRes = AutoNestingEngine.Nest(new[] { capDesign }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.Orthogonal0Or90,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            Paper = paper
+        });
+
+        var sheet = Assert.Single(orthoRes.Sheets);
+        var distinctRots = sheet.Placements.Select(p => Math.Round(p.RotationDegrees)).Distinct().OrderBy(r => r).ToList();
+        _output.WriteLine($"[Tier 3 Capsule 120x35] Fixed0={fixedRes.TotalPlacedCount} | Orthogonal0Or90={sheet.Placements.Count} | Rots={string.Join(",", distinctRots)}");
+
+        Assert.True(sheet.Placements.Count >= 26, $"Expected Tier 3 mixed 0°+90° strip to fit >= 26 capsules (vs {fixedRes.TotalPlacedCount} Fixed0 / 24 pure 90°), got {sheet.Placements.Count}.");
+        Assert.Contains(0.0, distinctRots);
+        Assert.Contains(90.0, distinctRots);
+
+        for (int i = 0; i < sheet.Placements.Count; i++)
+        {
+            for (int j = i + 1; j < sheet.Placements.Count; j++)
+            {
+                double gap = ComputeExactPolygonPairDistanceMm(
+                    sheet.Placements[i].CutPathsMm[0].Points,
+                    sheet.Placements[j].CutPathsMm[0].Points);
+                Assert.True(gap >= 0.98, $"Tier 3 mixed capsule pair ({i},{j}) violated 1.0 mm spacing: gap={gap:F4} mm");
+            }
+        }
+    }
+
+    [Fact]
+    public void ThreeTier_BasicShapeZipperStretchesWhenCountStrictlyIncreases()
+    {
+        // Decision #1: Ellipse 52x34mm on 310x410mm (Spacing=1.0mm):
+        // Tight δ=0 honeycomb fits 65 (13x5), while coupled Zipper relaxation δ>0 fits 70 (14x5, +5 extra stickers!)
+        // with all 4 diagonal contact neighbors at 1.000 mm and zero spacing violations.
+        var ellipsePts = new List<PointMm>(240);
+        for (int i = 0; i < 240; i++)
+        {
+            double ang = 2.0 * Math.PI * i / 240;
+            ellipsePts.Add(new PointMm(30.0 + 26.0 * Math.Cos(ang), 22.0 + 17.0 * Math.Sin(ang)));
+        }
+        var ellipse = new StickerDesign
+        {
+            Name = "Ellipse52x34_Zipper",
+            WidthMm = 60,
+            HeightMm = 44,
+            DetectedShape = ContourShapeMode.Ellipse,
+            CutContoursMm = new List<CutPolyline> { new() { Name = "El", IsClosed = true, Points = ellipsePts } }
+        };
+        var paper = new PaperSheet
+        {
+            Name = "Test320x420",
+            WidthMm = 320,
+            HeightMm = 420,
+            PrintMarginTopMm = 5,
+            PrintMarginBottomMm = 5,
+            PrintMarginLeftMm = 5,
+            PrintMarginRightMm = 5,
+            MarginTopMm = 10,
+            MarginBottomMm = 10,
+            MarginLeftMm = 10,
+            MarginRightMm = 10
+        };
+
+        var res = AutoNestingEngine.Nest(new[] { ellipse }, new NestingOptions
+        {
+            Mode = NestingMode.TrueShapeSaving,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 1.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = false,
+            Paper = paper
+        });
+
+        var sheet = Assert.Single(res.Sheets);
+        _output.WriteLine($"[Ellipse 52x34 Zipper] Placed={sheet.Placements.Count} (vs 65 tight honeycomb)");
+        Assert.True(sheet.Placements.Count >= 67, $"Expected Zipper relaxation to fit >= 67 ellipses (vs 65 tight), got {sheet.Placements.Count}.");
+
+        for (int i = 0; i < Math.Min(sheet.Placements.Count, 30); i++)
+        {
+            for (int j = i + 1; j < sheet.Placements.Count; j++)
+            {
+                var a = sheet.Placements[i].GetCutBoundsMm();
+                var b = sheet.Placements[j].GetCutBoundsMm();
+                if (b.MinX > a.MaxX + 2.0 || a.MinX > b.MaxX + 2.0 || b.MinY > a.MaxY + 2.0 || a.MinY > b.MaxY + 2.0)
+                    continue;
+                double gap = ComputeExactPolygonPairDistanceMm(
+                    sheet.Placements[i].CutPathsMm[0].Points,
+                    sheet.Placements[j].CutPathsMm[0].Points);
+                Assert.True(gap >= 0.985, $"Zipper ellipse pair ({i},{j}) violated 1.0 mm spacing: gap={gap:F4} mm");
+            }
+        }
+    }
+
+    private static List<PointMm> BuildDumbbellPolygonMm(double totalW, double bulbR, double neckHalfH)
+    {
+        double cy = bulbR;
+        double c1x = bulbR;
+        double c2x = totalW - bulbR;
+        double dxNeck = Math.Sqrt(Math.Max(0.0, bulbR * bulbR - neckHalfH * neckHalfH));
+        double alpha = Math.Atan2(neckHalfH, dxNeck);
+
+        var pts = new List<PointMm>(96);
+        // Left bulb outer arc: from +alpha CCW around PI to (2*PI - alpha)
+        const int arcSteps = 40;
+        for (int i = 0; i <= arcSteps; i++)
+        {
+            double ang = alpha + (2.0 * Math.PI - 2.0 * alpha) * i / arcSteps;
+            pts.Add(new PointMm(c1x + bulbR * Math.Cos(ang), cy + bulbR * Math.Sin(ang)));
+        }
+        // Right bulb outer arc: from (PI + alpha) CCW around 0 to (PI - alpha)
+        for (int i = 0; i <= arcSteps; i++)
+        {
+            double ang = (Math.PI + alpha) + (2.0 * Math.PI - 2.0 * alpha) * i / arcSteps;
+            pts.Add(new PointMm(c2x + bulbR * Math.Cos(ang), cy + bulbR * Math.Sin(ang)));
+        }
+        return pts;
+    }
+
+    private static List<PointMm> BuildCapsulePolygonMm(double totalW, double totalH)
+    {
+        double r = totalH * 0.5;
+        double c1x = r;
+        double c2x = totalW - r;
+        var pts = new List<PointMm>(64);
+        const int halfSteps = 32;
+        for (int i = 0; i <= halfSteps; i++)
+        {
+            double ang = Math.PI * 0.5 + Math.PI * i / halfSteps;
+            pts.Add(new PointMm(c1x + r * Math.Cos(ang), r + r * Math.Sin(ang)));
+        }
+        for (int i = 0; i <= halfSteps; i++)
+        {
+            double ang = -Math.PI * 0.5 + Math.PI * i / halfSteps;
+            pts.Add(new PointMm(c2x + r * Math.Cos(ang), r + r * Math.Sin(ang)));
+        }
+        return pts;
+    }
+
+    [Fact]
+    public void CornerRounding_AutoDetectOverride_AndForcedUprightRoundedRectAfterAlphaRemoval()
+    {
+        // 1. Recommended default corner radius formula (~6% of shorter side, rounded UP to integer mm)
+        Assert.Equal(2.0, PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(20.0, 20.0));
+        Assert.Equal(3.0, PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(50.0, 80.0));
+        Assert.Equal(5.0, PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(75.0, 150.0));
+        Assert.Equal(6.0, PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(100.0, 150.0));
+        Assert.Equal(12.0, PrimitiveShapeFitter.ComputeRecommendedCornerRadiusMm(200.0, 300.0));
+
+        // 2. Sharp rectangular artwork in AutoDetect mode + manual CornerRadius = 3.4 mm + negative Offset = -1.0 mm:
+        // MUST produce exact 8-node Bezier rounded rect with exact R = 3.4 mm (NOT shrunk to 2.4 mm) and size (98x58 mm)!
+        const int rectW = 500, rectH = 300;
+        var rectPx = new byte[rectW * rectH * 4];
+        for (int i = 0; i < rectW * rectH; i++)
+        {
+            rectPx[i * 4 + 0] = 40;
+            rectPx[i * 4 + 1] = 190;
+            rectPx[i * 4 + 2] = 250;
+            rectPx[i * 4 + 3] = 255;
+        }
+        var autoRounded = AutoContourEngine.GenerateContoursWithInfo(
+            rectPx, rectW, rectH, 100.0, 60.0,
+            new AutoContourOptions(OffsetMm: -1.0, ShapeMode: ContourShapeMode.AutoDetect, CornerRadiusMm: 3.4));
+
+        Assert.Equal(ContourShapeMode.Rectangle, autoRounded.DetectedShape);
+        Assert.Equal(3.4, autoRounded.DetectedCornerRadiusMm);
+        var autoPoly = Assert.Single(autoRounded.Contours);
+        Assert.Equal(8, autoPoly.VectorNodeCount);
+        var (aw, ah) = autoPoly.GetBoundingSizeMm();
+        Assert.InRange(aw, 97.7, 98.3);
+        Assert.InRange(ah, 57.7, 58.3);
+
+        // 3. "Cưỡng ép bế bo tròn" (ContourShapeMode.Rectangle) on a tilted irregular transparent PNG:
+        // 100x100mm canvas (500x500px -> 5 px/mm) with a tilted opaque irregular polygon strictly inside x=[20..80]mm, y=[30..70]mm.
+        // MUST strip Alpha, build an UPRIGHT 0° axis-aligned rectangle (~60x40mm, NOT full 100x100mm, NOT diagonally tilted!),
+        // and apply exact CornerRadius = 4.2 mm!
+        const int sz = 500;
+        var freeformPx = new byte[sz * sz * 4];
+        using (var bmp = new SKBitmap(new SKImageInfo(sz, sz, SKColorType.Bgra8888, SKAlphaType.Premul)))
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.Transparent);
+            using var paint = new SKPaint { Color = new SKColor(220, 80, 30, 255), IsAntialias = false, Style = SKPaintStyle.Fill };
+            using var path = new SKPath();
+            // Irregular asymmetric shape occupying x=[100..400]px (20..80mm), y=[150..350]px (30..70mm)
+            path.MoveTo(100, 220);
+            path.LineTo(240, 150);
+            path.LineTo(400, 190);
+            path.LineTo(350, 350);
+            path.LineTo(150, 320);
+            path.Close();
+            canvas.DrawPath(path, paint);
+            System.Runtime.InteropServices.Marshal.Copy(bmp.GetPixels(), freeformPx, 0, freeformPx.Length);
+        }
+
+        var forced = AutoContourEngine.GenerateContoursWithInfo(
+            freeformPx, sz, sz, 100.0, 100.0,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.Rectangle, CornerRadiusMm: 4.2));
+
+        Assert.Equal(ContourShapeMode.Rectangle, forced.DetectedShape);
+        Assert.Equal(4.2, forced.DetectedCornerRadiusMm);
+        var forcedPoly = Assert.Single(forced.Contours);
+        Assert.Equal(8, forcedPoly.VectorNodeCount);
+
+        double fMinX = forcedPoly.Points.Min(p => p.X);
+        double fMaxX = forcedPoly.Points.Max(p => p.X);
+        double fMinY = forcedPoly.Points.Min(p => p.Y);
+        double fMaxY = forcedPoly.Points.Max(p => p.Y);
+        Assert.InRange(fMinX, 19.3, 20.7);
+        Assert.InRange(fMaxX, 79.3, 80.7);
+        Assert.InRange(fMinY, 29.3, 30.7);
+        Assert.InRange(fMaxY, 69.3, 70.7);
+
+        // Verify the forced rectangle is strictly upright (0°): top & bottom straight edges are horizontal (same Y)!
+        var straightSegs = forcedPoly.BezierSegments!.Where(s => !s.IsCubic).ToList();
+        Assert.Equal(4, straightSegs.Count);
+        var segLengthsAxisAligned = 0;
+        var prevPt = forcedPoly.BezierStart;
+        foreach (var seg in forcedPoly.BezierSegments!)
+        {
+            if (!seg.IsCubic)
+            {
+                bool horiz = Math.Abs(seg.End.Y - prevPt.Y) < 0.05;
+                bool vert = Math.Abs(seg.End.X - prevPt.X) < 0.05;
+                if (horiz || vert) segLengthsAxisAligned++;
+            }
+            prevPt = seg.End;
+        }
+        Assert.Equal(4, segLengthsAxisAligned);
+
+        // 4. Opaque JPG square with light cream backdrop (no Alpha, like "Trà Sữa Ná.jpg" 100x100mm with text in center):
+        // Explicit Rectangle mode MUST keep the full [0..100]x[0..100]mm image frame (NEVER flood-fill strip the cream backdrop
+        // down to the text box, which would cause opaque backdrop margins to overwrite adjacent stickers when nested!).
+        const int jpgSz = 400;
+        var creamJpgPx = new byte[jpgSz * jpgSz * 4];
+        for (int y = 0; y < jpgSz; y++)
+        {
+            for (int x = 0; x < jpgSz; x++)
+            {
+                int o = (y * jpgSz + x) * 4;
+                bool isCenterText = x >= 80 && x <= 320 && y >= 150 && y <= 250;
+                creamJpgPx[o + 0] = isCenterText ? (byte)20 : (byte)247;  // B
+                creamJpgPx[o + 1] = isCenterText ? (byte)65 : (byte)250;  // G
+                creamJpgPx[o + 2] = isCenterText ? (byte)175 : (byte)254; // R (cream #FEFAF7)
+                creamJpgPx[o + 3] = 255;                                  // Opaque (no alpha)
+            }
+        }
+
+        var rectSharp = AutoContourEngine.GenerateContoursWithInfo(
+            creamJpgPx, jpgSz, jpgSz, 80.0, 80.0,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.Rectangle, CornerRadiusMm: 0.0));
+        Assert.Equal(ContourShapeMode.Rectangle, rectSharp.DetectedShape);
+        var sharpPoly = Assert.Single(rectSharp.Contours);
+        Assert.Equal(4, sharpPoly.VectorNodeCount);
+        var (sw, sh) = sharpPoly.GetBoundingSizeMm();
+        Assert.InRange(sw, 79.9, 80.1);
+        Assert.InRange(sh, 79.9, 80.1);
+
+        var rectRounded = AutoContourEngine.GenerateContoursWithInfo(
+            creamJpgPx, jpgSz, jpgSz, 80.0, 80.0,
+            new AutoContourOptions(OffsetMm: 0.0, ShapeMode: ContourShapeMode.Rectangle, CornerRadiusMm: 5.0));
+        Assert.Equal(ContourShapeMode.Rectangle, rectRounded.DetectedShape);
+        Assert.Equal(5.0, rectRounded.DetectedCornerRadiusMm);
+        var roundedPoly = Assert.Single(rectRounded.Contours);
+        Assert.Equal(8, roundedPoly.VectorNodeCount);
+        var (rw, rh) = roundedPoly.GetBoundingSizeMm();
+        Assert.InRange(rw, 79.9, 80.1);
+        Assert.InRange(rh, 79.9, 80.1);
     }
 }

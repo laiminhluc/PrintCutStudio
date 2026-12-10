@@ -175,6 +175,36 @@ public sealed class StickerDesign
     public int OpaquePixelMaskWidth { get; set; }
     public int OpaquePixelMaskHeight { get; set; }
 
+    /// <summary>
+    /// True when the source artwork carries meaningful alpha transparency outside the sticker (PNG / SVG / transparent PDF).
+    /// False for fully opaque rectangular bitmaps (e.g. JPG / BMP or opaque-backdrop PDF) whose outer corners render opaque pixels.
+    /// </summary>
+    public bool HasAlphaTransparency { get; set; } = true;
+
+    public (double MinX, double MinY, double MaxX, double MaxY) GetCutContourBoundsMm()
+    {
+        bool hasPts = false;
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+
+        foreach (var path in CutContoursMm)
+        {
+            foreach (var pt in path.Points)
+            {
+                hasPts = true;
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.Y > maxY) maxY = pt.Y;
+            }
+        }
+
+        if (hasPts && maxX > minX && maxY > minY)
+            return (minX, minY, maxX, maxY);
+
+        return (0.0, 0.0, Math.Max(0.1, WidthMm), Math.Max(0.1, HeightMm));
+    }
+
     public (double MinX, double MinY, double MaxX, double MaxY) GetCombinedBoundsMm()
     {
         double minX = 0.0, minY = 0.0;
@@ -217,7 +247,8 @@ public sealed class StickerDesign
         CutContoursMm = CutContoursMm.Select(c => c.Clone()).ToList(),
         OpaquePixelMask = OpaquePixelMask?.ToArray(),
         OpaquePixelMaskWidth = OpaquePixelMaskWidth,
-        OpaquePixelMaskHeight = OpaquePixelMaskHeight
+        OpaquePixelMaskHeight = OpaquePixelMaskHeight,
+        HasAlphaTransparency = HasAlphaTransparency
     };
 }
 
@@ -413,4 +444,8 @@ public sealed record NestingResult(
     int TotalPlacedCount,
     int UnplacedCount,
     double AverageUtilizationPercent,
-    string Summary);
+    string Summary,
+    bool HasContourIntrusion = false,
+    double MaxContourIntrusionMm = 0.0,
+    double RecommendedMinSpacingMm = 0.0,
+    string? IntrusionWarning = null);

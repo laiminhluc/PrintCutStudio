@@ -23,4 +23,6 @@ public sealed class SavedProjectItem
     public string TimestampLine => IsLocked
         ? $"{SavedLocalTime:dd/MM HH:mm} · {NestModeLabel} · Đã khóa"
         : $"{SavedLocalTime:dd/MM HH:mm} · {NestModeLabel}";
+
+    public string TooltipSummary => $"{Name}\n{DetailLine}\n{TimestampLine}\n(Bấm để mở bài này)";
 }

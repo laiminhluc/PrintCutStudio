@@ -47,6 +47,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
     public int CurrentSheetIndex { get; set; }
 
     public string NestingSummaryText { get; set; } = "Chưa xếp khổ.";
+    public string ContourIntrusionWarningText { get; set; } = string.Empty;
     public string ContourStatusText { get; set; } = "Nhập file PNG, JPG, SVG hoặc PDF để tạo đường bế tự động.";
 
     // Paper, Print Margins, Registration Marks & Nesting Settings owned by this tab
@@ -135,6 +136,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
             SelectedStickerId = SelectedStickerId,
             CurrentSheetIndex = CurrentSheetIndex,
             NestingSummaryText = NestingSummaryText,
+            ContourIntrusionWarningText = ContourIntrusionWarningText,
             ContourStatusText = ContourStatusText,
             PaperPresetId = PaperPresetId,
             PaperWidthMm = PaperWidthMm,
