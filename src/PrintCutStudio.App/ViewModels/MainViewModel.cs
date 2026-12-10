@@ -75,9 +75,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public IReadOnlyDictionary<Guid, ArtworkRenderAsset> ArtworkAssets => _artworkLookup;
 
-    // UI Shell & Theme
-    [ObservableProperty] private bool _isDarkTheme = true;
-    [ObservableProperty] private string _themeButtonLabel = "Giao diện Sáng";
+    // UI Shell & Theme (initialized from persisted ThemeManager state restored on startup)
+    [ObservableProperty] private bool _isDarkTheme = ThemeManager.IsDark;
+    [ObservableProperty] private string _themeButtonLabel = ThemeManager.IsDark ? "☀ Sáng" : "🌙 Tối";
     [ObservableProperty] private int _selectedLeftTabIndex = 0;
     [ObservableProperty] private int _selectedRightTabIndex = 0;
 
@@ -136,7 +136,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _contourSmoothness = 35.0;
     [ObservableProperty] private int _contourBgThreshold = 240;
     [ObservableProperty] private bool _contourIncludeInnerHoles;
-    [ObservableProperty] private string _contourStatusText = "Nhập file PNG, JPG, SVG hoặc PDF để tạo đường bế tự động.";
+    [ObservableProperty] private string _contourStatusText = "Nhập file ảnh (PNG, JPG, BMP, WEBP) hoặc PDF để tạo đường bế tự động.";
 
     private bool IsSelectedDesignRectangle
     {
@@ -220,6 +220,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _exactQuantityMode;
     [ObservableProperty] private bool _avoidRegistrationMarks = true;
     [ObservableProperty] private double _markAvoidanceClearanceMm = 2.5;
+    [ObservableProperty] private bool _autoClipNeighborIntrusion = true;
     [ObservableProperty] private double _nestingSpacingMm = 3.0;
     [ObservableProperty] private string _selectedRotationMode = "0° / 90° / 180° / 270°";
     [ObservableProperty] private string _nestingSummaryText = "Chưa xếp khổ.";
@@ -229,6 +230,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private string _contourIntrusionWarningText = string.Empty;
 
     public bool HasContourIntrusionWarning => !string.IsNullOrWhiteSpace(ContourIntrusionWarningText);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAutoClipNotice))]
+    private string _autoClipNoticeText = string.Empty;
+
+    public bool HasAutoClipNotice => !string.IsNullOrWhiteSpace(AutoClipNoticeText);
 
     public bool IsGridSharedCutMode => UseGridSharedCutNesting;
 
@@ -304,6 +311,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool HasSelectedProfile => SelectedProfile != null;
     public bool HasSelectedSticker => SelectedSticker != null && _designPackages.ContainsKey(SelectedSticker.DesignId);
     public bool HasImportedDesigns => _designPackages.Count > 0;
+    public bool HasNoImportedDesigns => !HasImportedDesigns;
+    public string StickerCountLabel => $"{StickerItems.Count} mẫu tem";
 
     // Per-Tab Production Layout Lock (mirrors ActiveTab so switching tabs immediately switches lock state)
     public bool IsLayoutLocked => ActiveTab != null && ActiveTab.IsLocked;
@@ -366,6 +375,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _profileRepository = profileRepository;
         _paperPresetRepository = paperPresetRepository;
         _securitySettings = _securitySettingsRepository.Load();
+        StickerItems.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(HasNoImportedDesigns));
+            OnPropertyChanged(nameof(StickerCountLabel));
+        };
 
         // Initialize the first clean blank document tab before loading presets/canvas
         var initialTab = CreateBlankTab(useDefaultPaperFromRepo: false);
@@ -382,17 +396,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RebuildEmptyWorkspaceSheet();
         RefreshSavedProjects();
 
-        string activePaperLabel = SelectedPaperPreset != null
-            ? $"{SelectedPaperPreset.Name} ({SelectedPaperPreset.WidthMm:0.#}×{SelectedPaperPreset.HeightMm:0.#} mm)"
-            : $"{PaperWidthMm:0.#}×{PaperHeightMm:0.#} mm";
-
         ConnectionStatusText = Profiles.Count == 0
-            ? "Dàn máy: 0 máy"
-            : $"Dàn máy: {Profiles.Count} máy sẵn sàng";
+            ? "0 máy cắt"
+            : $"{Profiles.Count} máy sẵn sàng";
 
-        LastTrafficSummary = Profiles.Count == 0
-            ? $"Khổ mặc định: {activePaperLabel}. Bấm 'Nhập file' để bắt đầu thiết kế & xếp khổ."
-            : $"Sẵn sàng ({Profiles.Count} máy cắt trong danh sách · Khổ mặc định: {activePaperLabel}). Bấm 'Nhập file' để bắt đầu.";
+        LastTrafficSummary = "Sẵn sàng · Kéo thả ảnh/PDF hoặc bấm Ctrl+I để bắt đầu";
     }
 
     // ==================== MULTI-TAB WORKSPACE MANAGEMENT ====================
@@ -448,6 +456,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         tab.FillSingleSheetMode = FillSingleSheetMode;
         tab.AvoidRegistrationMarks = AvoidRegistrationMarks;
         tab.MarkAvoidanceClearanceMm = MarkAvoidanceClearanceMm;
+        tab.AutoClipNeighborIntrusion = AutoClipNeighborIntrusion;
         tab.NestingSpacingMm = NestingSpacingMm;
         tab.SelectedRotationMode = SelectedRotationMode;
 
@@ -460,6 +469,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         tab.NestingSummaryText = NestingSummaryText;
         tab.ContourIntrusionWarningText = ContourIntrusionWarningText;
+        tab.AutoClipNoticeText = AutoClipNoticeText;
         tab.ContourStatusText = ContourStatusText;
         tab.SelectedStickerId = SelectedSticker?.DesignId;
 
@@ -494,6 +504,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ExactQuantityMode = !tab.FillSingleSheetMode;
             AvoidRegistrationMarks = tab.AvoidRegistrationMarks;
             MarkAvoidanceClearanceMm = tab.MarkAvoidanceClearanceMm;
+            AutoClipNeighborIntrusion = tab.AutoClipNeighborIntrusion;
             NestingSpacingMm = tab.NestingSpacingMm;
             SelectedRotationMode = tab.SelectedRotationMode;
 
@@ -507,6 +518,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
             NestingSummaryText = tab.NestingSummaryText;
             ContourIntrusionWarningText = tab.ContourIntrusionWarningText;
+            AutoClipNoticeText = tab.AutoClipNoticeText;
             ContourStatusText = tab.ContourStatusText;
 
             StickerItems.Clear();
@@ -889,8 +901,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsActiveMarkProtocolMissing));
         OnPropertyChanged(nameof(MissingMarkProtocolMessage));
         ConnectionStatusText = Profiles.Count == 0
-            ? "Dàn máy: 0 máy"
-            : $"Dàn máy: {Profiles.Count} máy sẵn sàng";
+            ? "0 máy cắt"
+            : $"{Profiles.Count} máy sẵn sàng";
     }
 
     private PaperSheet BuildCurrentPaperSheet() => new()
@@ -941,6 +953,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _nestedSheets.Clear();
         ContourIntrusionWarningText = string.Empty;
         ActiveTab.ContourIntrusionWarningText = string.Empty;
+        AutoClipNoticeText = string.Empty;
+        ActiveTab.AutoClipNoticeText = string.Empty;
         HasNestedSheets = false;
         CanGoPreviousSheet = false;
         CanGoNextSheet = false;
@@ -1013,6 +1027,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     partial void OnAvoidRegistrationMarksChanged(bool value) => RefreshLayoutAfterPaperOrMarkChange(refitCanvas: false);
+    partial void OnAutoClipNeighborIntrusionChanged(bool value) => RefreshLayoutAfterPaperOrMarkChange(refitCanvas: false);
     partial void OnMarkAvoidanceClearanceMmChanged(double value)
     {
         double clean = Math.Round(Math.Clamp(value, 0.0, 20.0), 1, MidpointRounding.AwayFromZero);
@@ -1486,11 +1501,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             CutPathColorHex = hex;
     }
 
-    // ==================== DESIGN IMPORT (PNG / JPG / SVG / PDF) ====================
+    // ==================== DESIGN IMPORT (PNG / JPG / BMP / WEBP / PDF) ====================
 
     private static readonly HashSet<string> SupportedDesignDropExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".bmp", ".webp"
+        ".png", ".jpg", ".jpeg", ".pdf", ".bmp", ".webp"
     };
 
     public static bool IsSupportedDropFile(string? path)
@@ -1528,8 +1543,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Nhập file thiết kế tem (PNG, JPG, SVG, PDF)",
-            Filter = "Tất cả file thiết kế (*.png;*.jpg;*.jpeg;*.svg;*.pdf;*.bmp;*.webp)|*.png;*.jpg;*.jpeg;*.svg;*.pdf;*.bmp;*.webp|Ảnh PNG / JPG (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|Vector SVG (*.svg)|*.svg|Tài liệu PDF (*.pdf)|*.pdf|All Files (*.*)|*.*",
+            Title = "Nhập file thiết kế tem (PNG, JPG, BMP, WEBP, PDF)",
+            Filter = "Tất cả file thiết kế (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.pdf)|*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.pdf|Ảnh Bitmap (*.png;*.jpg;*.jpeg;*.bmp;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.webp|Tài liệu PDF (*.pdf)|*.pdf|All Files (*.*)|*.*",
             Multiselect = true
         };
 
@@ -1539,10 +1554,84 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ImportDesignFilesFromPaths(dialog.FileNames);
     }
 
+    private int _clipboardImageCounter;
+
+    [RelayCommand]
+    public void PasteFromClipboard()
+    {
+        var payload = ClipboardImportService.ReadClipboard();
+        if (payload.IsClipboardBusy)
+        {
+            LastTrafficSummary = "Clipboard đang bận bởi ứng dụng khác, vui lòng thử bấm Ctrl+V lại.";
+            return;
+        }
+
+        if (payload.FilePaths is { Count: > 0 })
+        {
+            if (!payload.FilePaths.Any(IsSupportedDropFile))
+            {
+                LastTrafficSummary = "Clipboard không chứa file ảnh (PNG/JPG/BMP/WEBP), PDF hoặc .pcs hợp lệ.";
+                return;
+            }
+
+            HandleDroppedFiles(payload.FilePaths);
+            return;
+        }
+
+        if (payload.Image != null)
+        {
+            using var img = payload.Image;
+            try
+            {
+                string name = $"Clipboard_{++_clipboardImageCounter:D2}";
+                var pkg = DesignImportService.ImportDecodedBitmap(
+                    img.Bitmap,
+                    name,
+                    img.FileType,
+                    img.SourceDpi,
+                    img.OriginalJpegBytes,
+                    img.OriginalJpegIsCmyk);
+
+                AddImportedPackages(
+                    new[] { pkg },
+                    $"Đã dán ảnh '{name}' từ Clipboard ({pkg.Design.WidthMm:F1} × {pkg.Design.HeightMm:F1} mm) và tự động tạo đường bế.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Không thể dán ảnh từ Clipboard:\n{ex.Message}", "Lỗi dán ảnh", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return;
+        }
+
+        LastTrafficSummary = "Clipboard không chứa ảnh hoặc file PDF/ảnh hợp lệ để dán.";
+    }
+
     private void ImportDesignFilesFromPaths(IEnumerable<string> filePaths)
     {
         var paths = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
         if (paths.Count == 0)
+            return;
+
+        var collected = new List<ImportedDesignPackage>();
+        foreach (var path in paths)
+        {
+            try
+            {
+                collected.AddRange(DesignImportService.ImportFile(path));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Không thể nhập '{Path.GetFileName(path)}':\n{ex.Message}", "Lỗi nhập file", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        if (collected.Count > 0)
+            AddImportedPackages(collected);
+    }
+
+    private void AddImportedPackages(IReadOnlyList<ImportedDesignPackage> packages, string? summaryMessage = null)
+    {
+        if (packages.Count == 0)
             return;
 
         // Seamless integration with per-tab Layout Lock: if current tab is locked,
@@ -1562,57 +1651,40 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _currentProjectFilePath = null;
         }
 
-        int importedCount = 0;
         StickerLayerItem? lastAdded = null;
-
-        foreach (var path in paths)
+        foreach (var pkg in packages)
         {
-            try
-            {
-                var packages = DesignImportService.ImportFile(path);
-                foreach (var pkg in packages)
-                {
-                    _designPackages[pkg.Design.Id] = pkg;
-                    _artworkLookup[pkg.Design.Id] = pkg.RenderAsset;
+            _designPackages[pkg.Design.Id] = pkg;
+            _artworkLookup[pkg.Design.Id] = pkg.RenderAsset;
 
-                    var item = new StickerLayerItem
-                    {
-                        DesignId = pkg.Design.Id,
-                        Name = pkg.Design.Name,
-                        SourceType = pkg.Design.FileType,
-                        Thumbnail = pkg.Thumbnail,
-                        WidthMm = pkg.Design.WidthMm,
-                        HeightMm = pkg.Design.HeightMm,
-                        NaturalAspectRatio = pkg.Design.NaturalAspectRatio,
-                        LockAspectRatio = true,
-                        Quantity = pkg.Design.Quantity,
-                        LayerBadge = pkg.Design.FileType
-                    };
-
-                    StickerItems.Add(item);
-                    lastAdded = item;
-                    importedCount++;
-                }
-            }
-            catch (Exception ex)
+            var item = new StickerLayerItem
             {
-                MessageBox.Show($"Không thể nhập '{Path.GetFileName(path)}':\n{ex.Message}", "Lỗi nhập file", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
+                DesignId = pkg.Design.Id,
+                Name = pkg.Design.Name,
+                SourceType = pkg.Design.FileType,
+                Thumbnail = pkg.Thumbnail,
+                WidthMm = pkg.Design.WidthMm,
+                HeightMm = pkg.Design.HeightMm,
+                NaturalAspectRatio = pkg.Design.NaturalAspectRatio,
+                LockAspectRatio = true,
+                Quantity = pkg.Design.Quantity,
+                LayerBadge = pkg.Design.FileType
+            };
+
+            StickerItems.Add(item);
+            lastAdded = item;
         }
 
-        if (importedCount > 0)
-        {
-            if (wasEmpty && StickerItems.Count > 0 && ActiveTab.Title.StartsWith("Bài mới ", StringComparison.Ordinal))
-                ActiveTab.Title = StickerItems[0].Name;
+        if (wasEmpty && StickerItems.Count > 0 && ActiveTab.Title.StartsWith("Bài mới ", StringComparison.Ordinal))
+            ActiveTab.Title = StickerItems[0].Name;
 
-            ActiveTab.IsDirty = true;
-            ActiveTab.UpdateHeaderMetadata();
-            OnPropertyChanged(nameof(HasImportedDesigns));
-            NotifyLayoutLockChanged();
-            SelectedSticker = lastAdded;
-            RunAutoNestingCore(refitCanvas: true);
-            LastTrafficSummary = $"Đã nhập {importedCount} mẫu thiết kế và tự động tạo đường bế.";
-        }
+        ActiveTab.IsDirty = true;
+        ActiveTab.UpdateHeaderMetadata();
+        OnPropertyChanged(nameof(HasImportedDesigns));
+        NotifyLayoutLockChanged();
+        SelectedSticker = lastAdded;
+        RunAutoNestingCore(refitCanvas: true);
+        LastTrafficSummary = summaryMessage ?? $"Đã nhập {packages.Count} mẫu thiết kế và tự động tạo đường bế.";
     }
 
     [RelayCommand]
@@ -2450,6 +2522,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             FillSingleSheet = FillSingleSheetMode,
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = Math.Max(0.0, MarkAvoidanceClearanceMm),
+            AutoClipNeighborIntrusion = AutoClipNeighborIntrusion,
             Paper = BuildCurrentPaperSheet(),
             RegistrationMarks = BuildCurrentMarkSpec()
         };
@@ -2506,6 +2579,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         targetTab.ContourIntrusionWarningText = result.HasContourIntrusion && !string.IsNullOrWhiteSpace(result.IntrusionWarning)
             ? result.IntrusionWarning
             : string.Empty;
+        targetTab.AutoClipNoticeText = !string.IsNullOrWhiteSpace(result.AutoClipNotice)
+            ? result.AutoClipNotice
+            : string.Empty;
         if (targetTab.NestedSheets.Count > 0)
             targetTab.CurrentSheetIndex = Math.Clamp(targetTab.CurrentSheetIndex, 0, targetTab.NestedSheets.Count - 1);
         else
@@ -2517,6 +2593,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         NestingSummaryText = result.Summary;
         ContourIntrusionWarningText = targetTab.ContourIntrusionWarningText;
+        AutoClipNoticeText = targetTab.AutoClipNoticeText;
         LastTrafficSummary = result.Summary;
 
         if (_nestedSheets.Count > 0)
@@ -2627,7 +2704,34 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            await Task.Run(() => PrintPdfExporter.ExportToFile(targetPath, sheetsToExport, artworkSnapshot, options));
+            bool usedRasterFallback = false;
+            try
+            {
+                await Task.Run(() => PrintPdfExporter.ExportToFile(targetPath, sheetsToExport, artworkSnapshot, options));
+            }
+            catch (VectorPdfImpositionException vex)
+            {
+                var confirm = MessageBox.Show(
+                    $"Không thể ghép vector gốc cho file PDF này.\n\n" +
+                    $"Chi tiết: {vex.Message}\n\n" +
+                    $"Bạn có muốn xuất dự phòng sang ảnh raster {options.Dpi} DPI không?\n" +
+                    $"(Chọn 'No' để hủy xuất và kiểm tra lại file PDF nguồn.)",
+                    "Cảnh báo ghép vector PDF",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    LastTrafficSummary = "Đã hủy xuất PDF do lỗi ghép vector gốc.";
+                    return;
+                }
+
+                var fallbackOptions = options.Clone();
+                fallbackOptions.AllowRasterFallbackOnVectorError = true;
+                LastTrafficSummary = $"Đang xuất PDF dự phòng (Raster {fallbackOptions.Dpi} DPI)...";
+                await Task.Run(() => PrintPdfExporter.ExportToFile(targetPath, sheetsToExport, artworkSnapshot, fallbackOptions));
+                usedRasterFallback = true;
+            }
 
             var fileInfo = new FileInfo(targetPath);
             string sizeLabel = fileInfo.Exists
@@ -2641,12 +2745,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 didAutoLock = true;
             }
 
+            string fallbackSuffix = usedRasterFallback ? $" · Raster dự phòng {options.Dpi} DPI" : string.Empty;
             string lockSuffix = didAutoLock ? " · Đã tự động khóa bố cục" : string.Empty;
-            LastTrafficSummary = $"Đã xuất PDF ({exportVm.SummaryText} · {sheetsToExport.Count} trang · {sizeLabel}): {Path.GetFileName(targetPath)}{lockSuffix}";
+            LastTrafficSummary = $"Đã xuất PDF ({exportVm.SummaryText}{fallbackSuffix} · {sheetsToExport.Count} trang · {sizeLabel}): {Path.GetFileName(targetPath)}{lockSuffix}";
             TryAutoSaveProjectToLibrary("Xuất PDF");
             MessageBox.Show(
                 $"Đã xuất thành công file PDF chuẩn 1:1!\n\n" +
-                $"• Cấu hình: {exportVm.SummaryText}\n" +
+                $"• Cấu hình: {exportVm.SummaryText}{(usedRasterFallback ? $" (Raster dự phòng {options.Dpi} DPI)" : string.Empty)}\n" +
                 $"• Số trang: {sheetsToExport.Count} trang ({sizeLabel})\n" +
                 $"• File: {targetPath}" +
                 (didAutoLock ? "\n• Trạng thái: Đã tự động khóa bố cục chống bấm nhầm." : string.Empty) +
@@ -2706,8 +2811,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void ToggleTheme()
     {
         IsDarkTheme = !IsDarkTheme;
-        ThemeManager.ApplyTheme(IsDarkTheme);
-        ThemeButtonLabel = IsDarkTheme ? "Giao diện Sáng" : "Giao diện Tối";
+        ThemeManager.ApplyTheme(IsDarkTheme, persist: true);
+        ThemeButtonLabel = IsDarkTheme ? "☀ Sáng" : "🌙 Tối";
         CanvasRefreshRequested?.Invoke(this, EventArgs.Empty);
     }
 

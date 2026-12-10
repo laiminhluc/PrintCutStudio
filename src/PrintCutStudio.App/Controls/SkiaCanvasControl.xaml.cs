@@ -401,10 +401,9 @@ public partial class SkiaCanvasControl : UserControl
         canvas.Save();
         canvas.ClipRect(new SKRect(RulerThickness, RulerThickness, dipWidth, dipHeight));
 
-        DrawWorkspaceGrid(canvas, dipWidth, dipHeight);
         DrawPaperAndCutArea(canvas, paper);
 
-        // 1. Draw nested artwork (PNG / JPG / SVG / PDF) with frustum culling & cached preview sprites
+        // 1. Draw nested artwork (PNG / JPG / BMP / WEBP / PDF) with frustum culling & cached preview sprites
         if (ShowArtwork && sheet != null && ArtworkAssets != null && sheet.Placements.Count > 0)
         {
             float pxPerMm = (float)_pixelsPerMm;
@@ -465,7 +464,6 @@ public partial class SkiaCanvasControl : UserControl
         }
 
         DrawOriginAxes(canvas, paper);
-        DrawOverlayHint(canvas, dipWidth, dipHeight);
 
         canvas.Restore();
         canvas.Restore();
@@ -582,36 +580,6 @@ public partial class SkiaCanvasControl : UserControl
         }
     }
 
-    private void DrawWorkspaceGrid(SKCanvas canvas, float dipWidth, float dipHeight)
-    {
-        double gridStepMm = ChooseGridStepMm(_pixelsPerMm);
-        var gridColor = IsDarkTheme ? new SKColor(0x23, 0x28, 0x33) : new SKColor(0xCB, 0xD5, 0xE1);
-
-        using var gridPaint = new SKPaint
-        {
-            Color = gridColor,
-            StrokeWidth = 1f,
-            IsAntialias = false
-        };
-
-        double minXMm = Math.Floor((RulerThickness - _originScreenX) / _pixelsPerMm / gridStepMm) * gridStepMm;
-        double maxXMm = Math.Ceiling((dipWidth - _originScreenX) / _pixelsPerMm / gridStepMm) * gridStepMm;
-        double minYMm = Math.Floor((_originScreenY - dipHeight) / _pixelsPerMm / gridStepMm) * gridStepMm;
-        double maxYMm = Math.Ceiling((_originScreenY - RulerThickness) / _pixelsPerMm / gridStepMm) * gridStepMm;
-
-        for (double x = minXMm; x <= maxXMm; x += gridStepMm)
-        {
-            float sx = SheetXToScreen(x);
-            canvas.DrawLine(sx, RulerThickness, sx, dipHeight, gridPaint);
-        }
-
-        for (double y = minYMm; y <= maxYMm; y += gridStepMm)
-        {
-            float sy = SheetYToScreen(y);
-            canvas.DrawLine(RulerThickness, sy, dipWidth, sy, gridPaint);
-        }
-    }
-
     private void DrawPaperAndCutArea(SKCanvas canvas, PaperSheet paper)
     {
         float left = SheetXToScreen(0);
@@ -634,16 +602,6 @@ public partial class SkiaCanvasControl : UserControl
 
         using (var fillPaint = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill })
             canvas.DrawRect(paperRect, fillPaint);
-
-        if (_pixelsPerMm >= 1.5)
-        {
-            using var sheetGridPaint = new SKPaint { Color = new SKColor(0xE2, 0xE8, 0xF0), StrokeWidth = 0.75f };
-            double step = _pixelsPerMm >= 5.0 ? 5.0 : 10.0;
-            for (double x = step; x < paper.WidthMm; x += step)
-                canvas.DrawLine(SheetXToScreen(x), top, SheetXToScreen(x), bottom, sheetGridPaint);
-            for (double y = step; y < paper.HeightMm; y += step)
-                canvas.DrawLine(left, SheetYToScreen(y), right, SheetYToScreen(y), sheetGridPaint);
-        }
 
         using (var borderPaint = new SKPaint
         {
@@ -701,9 +659,7 @@ public partial class SkiaCanvasControl : UserControl
             IsAntialias = true,
             Typeface = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold)
         };
-        string header = $"{paper.Name} ({paper.WidthMm:0.#}×{paper.HeightMm:0.#} mm)  |  " +
-                        $"Vùng in: {paper.PrintableWidthMm:0.#}×{paper.PrintableHeightMm:0.#} mm (Lề {paper.PrintMarginTopMm:0.#}/{paper.PrintMarginBottomMm:0.#}/{paper.PrintMarginLeftMm:0.#}/{paper.PrintMarginRightMm:0.#})  |  " +
-                        $"Bon: {paper.MarginTopMm:0.#}/{paper.MarginBottomMm:0.#}/{paper.MarginLeftMm:0.#}/{paper.MarginRightMm:0.#} mm";
+        string header = $"{paper.Name} · {paper.WidthMm:0.#} × {paper.HeightMm:0.#} mm";
         canvas.DrawText(header, left, top - 8f, labelPaint);
     }
 
@@ -875,28 +831,6 @@ public partial class SkiaCanvasControl : UserControl
         canvas.DrawText("Cut(0,0)", ox + 4f, oy + 12f, textPaint);
     }
 
-    private void DrawOverlayHint(SKCanvas canvas, float dipWidth, float dipHeight)
-    {
-        using var bgPaint = new SKPaint
-        {
-            Color = IsDarkTheme ? new SKColor(0x10, 0x13, 0x18, 0xCC) : new SKColor(0xFF, 0xFF, 0xFF, 0xD8),
-            Style = SKPaintStyle.Fill
-        };
-        using var txtPaint = new SKPaint
-        {
-            Color = IsDarkTheme ? new SKColor(0x94, 0xA3, 0xB8) : new SKColor(0x47, 0x55, 0x69),
-            TextSize = 10.5f,
-            IsAntialias = true,
-            Typeface = SKTypeface.FromFamilyName("Segoe UI")
-        };
-
-        string hint = "Cuộn: Zoom  |  Kéo chuột: Pan  |  Double-click: Vừa khung  |  Đỏ: Đường bế  |  Đen: Bon cắt";
-        float tw = txtPaint.MeasureText(hint);
-        var rect = new SKRect(dipWidth - tw - 22f, dipHeight - 28f, dipWidth - 8f, dipHeight - 8f);
-        canvas.DrawRoundRect(rect, 4f, 4f, bgPaint);
-        canvas.DrawText(hint, rect.Left + 7f, rect.Bottom - 6f, txtPaint);
-    }
-
     private void DrawRulers(SKCanvas canvas, float dipWidth, float dipHeight)
     {
         var rulerBg = IsDarkTheme ? new SKColor(0x1E, 0x22, 0x2A) : new SKColor(0xF1, 0xF5, 0xF9);
@@ -978,13 +912,5 @@ public partial class SkiaCanvasControl : UserControl
         foreach (double step in candidates)
             if (step * pxPerMm >= 52.0) return step;
         return 500.0;
-    }
-
-    private static double ChooseGridStepMm(double pxPerMm)
-    {
-        if (pxPerMm >= 8.0) return 5.0;
-        if (pxPerMm >= 3.0) return 10.0;
-        if (pxPerMm >= 1.2) return 25.0;
-        return 50.0;
     }
 }

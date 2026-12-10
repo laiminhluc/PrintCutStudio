@@ -5,18 +5,38 @@ using SkiaSharp;
 namespace PrintCutStudio.Drivers.Export;
 
 /// <summary>
-/// Holds renderable artwork assets (high-res SKBitmap and/or vector SKPicture for SVG) for a StickerDesign,
+/// Thrown when vector Form XObject imposition of a source PDF fails and silent raster fallback is disabled.
+/// Allows the UI to ask the operator whether to abort and inspect the PDF or proceed with 300/600 DPI raster export.
+/// </summary>
+public sealed class VectorPdfImpositionException : InvalidOperationException
+{
+    public VectorPdfImpositionException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// Holds renderable artwork assets (high-res SKBitmap and/or lossless original PDF/JPEG bytes) for a StickerDesign,
 /// plus a lazily cached downscaled preview sprite for ultra-fast 60 FPS canvas rendering of 1,000+ stickers.
 /// </summary>
 public sealed class ArtworkRenderAsset : IDisposable
 {
     public SKBitmap? Bitmap { get; init; }
-    public SKPicture? VectorPicture { get; init; }
 
     /// <summary>
-    /// Lossless original PDF bytes + page index + page size (pt) preserved for zero-rasterization Form XObject imposition.
+    /// Lossless original PDF bytes + page index + page size (pt) preserved for .pcs archiving and zero-rasterization Form XObject imposition.
     /// </summary>
     public byte[]? OriginalPdfBytes { get; init; }
+
+    /// <summary>
+    /// Optional sanitized PDF bytes with embedded Spot CutContour/DieCut paths stripped from page artwork
+    /// so the cut line is never printed onto the stickers while preserving 100% of vector/image print content.
+    /// </summary>
+    public byte[]? CleanPrintPdfBytes { get; init; }
+
+    public byte[]? EffectivePrintPdfBytes => CleanPrintPdfBytes is { Length: > 0 } ? CleanPrintPdfBytes : OriginalPdfBytes;
+
     public int OriginalPdfPageIndex { get; init; }
     public double OriginalPdfWidthPt { get; init; }
     public double OriginalPdfHeightPt { get; init; }
@@ -28,46 +48,27 @@ public sealed class ArtworkRenderAsset : IDisposable
     public bool OriginalJpegIsCmyk { get; init; }
 
     /// <summary>
-    /// Lossless original SVG file bytes preserved for self-contained .pcs project archives.
-    /// </summary>
-    public byte[]? OriginalSvgBytes { get; init; }
-
-    /// <summary>
-    /// Creates an independent deep copy of unmanaged Skia handles (SKBitmap, SKPicture) so duplicated
+    /// Creates an independent deep copy of unmanaged Skia handles (SKBitmap) so duplicated
     /// workspace tabs can be disposed independently without double-freeing or corrupting another tab.
     /// </summary>
-    public ArtworkRenderAsset Clone()
+    public ArtworkRenderAsset Clone() => new()
     {
-        SKPicture? clonedPic = null;
-        if (VectorPicture != null)
-        {
-            var cull = VectorPicture.CullRect;
-            using var recorder = new SKPictureRecorder();
-            var canvas = recorder.BeginRecording(cull);
-            canvas.DrawPicture(VectorPicture);
-            clonedPic = recorder.EndRecording();
-        }
-
-        return new ArtworkRenderAsset
-        {
-            Bitmap = Bitmap?.Copy(),
-            VectorPicture = clonedPic,
-            OriginalPdfBytes = OriginalPdfBytes,
-            OriginalPdfPageIndex = OriginalPdfPageIndex,
-            OriginalPdfWidthPt = OriginalPdfWidthPt,
-            OriginalPdfHeightPt = OriginalPdfHeightPt,
-            OriginalJpegBytes = OriginalJpegBytes,
-            OriginalJpegIsCmyk = OriginalJpegIsCmyk,
-            OriginalSvgBytes = OriginalSvgBytes
-        };
-    }
+        Bitmap = Bitmap?.Copy(),
+        OriginalPdfBytes = OriginalPdfBytes,
+        CleanPrintPdfBytes = CleanPrintPdfBytes,
+        OriginalPdfPageIndex = OriginalPdfPageIndex,
+        OriginalPdfWidthPt = OriginalPdfWidthPt,
+        OriginalPdfHeightPt = OriginalPdfHeightPt,
+        OriginalJpegBytes = OriginalJpegBytes,
+        OriginalJpegIsCmyk = OriginalJpegIsCmyk
+    };
 
     private SKBitmap? _previewSprite;
     private readonly object _spriteLock = new();
 
     /// <summary>
     /// Returns a compact (<= 192px) premultiplied RGBA preview sprite cached once per design,
-    /// eliminating expensive full-resolution bicubic resampling / SVG replay when drawing hundreds or thousands of tiny stickers on screen.
+    /// eliminating expensive full-resolution bicubic resampling when drawing hundreds or thousands of tiny stickers on screen.
     /// </summary>
     public SKBitmap? GetOrCreatePreviewSprite(int maxDim = 192)
     {
@@ -78,25 +79,6 @@ public sealed class ArtworkRenderAsset : IDisposable
         {
             if (_previewSprite != null)
                 return _previewSprite;
-
-            if (VectorPicture != null)
-            {
-                var cull = VectorPicture.CullRect;
-                if (cull.Width > 0 && cull.Height > 0)
-                {
-                    float scale = Math.Min(maxDim / cull.Width, maxDim / cull.Height);
-                    int pw = Math.Max(8, (int)Math.Ceiling(cull.Width * scale));
-                    int ph = Math.Max(8, (int)Math.Ceiling(cull.Height * scale));
-                    var bmp = new SKBitmap(pw, ph, SKColorType.Rgba8888, SKAlphaType.Premul);
-                    using var c = new SKCanvas(bmp);
-                    c.Clear(SKColors.Transparent);
-                    c.Scale(pw / cull.Width, ph / cull.Height);
-                    c.Translate(-cull.Left, -cull.Top);
-                    c.DrawPicture(VectorPicture);
-                    _previewSprite = bmp;
-                    return _previewSprite;
-                }
-            }
 
             if (Bitmap != null && Bitmap.Width > 0 && Bitmap.Height > 0)
             {
@@ -124,7 +106,6 @@ public sealed class ArtworkRenderAsset : IDisposable
             _previewSprite.Dispose();
         _previewSprite = null;
         Bitmap?.Dispose();
-        VectorPicture?.Dispose();
     }
 }
 
@@ -203,14 +184,14 @@ public static class PrintPdfExporter
         if (sheets.Count == 0)
             throw new InvalidOperationException("Không có tờ giấy nào để xuất PDF.");
 
-        // Check whether any placed design has native vector PDF or SVG artwork
+        // Check whether any placed design has native vector PDF artwork
         bool hasVectorSources = false;
         foreach (var sheet in sheets)
         {
             foreach (var pl in sheet.Placements)
             {
                 if (artworkLookup.TryGetValue(pl.DesignId, out var asset) &&
-                    ((asset.OriginalPdfBytes != null && asset.OriginalPdfBytes.Length > 0) || asset.VectorPicture != null))
+                    asset.EffectivePrintPdfBytes is { Length: > 0 })
                 {
                     hasVectorSources = true;
                     break;
@@ -219,16 +200,24 @@ public static class PrintPdfExporter
             if (hasVectorSources) break;
         }
 
-        // For PDF 1.4 & PDF/X-4 containing vector PDF/SVG sources -> use PDFium Form XObject imposition
+        // For PDF 1.4 & PDF/X-4 containing native PDF sources -> use PDFium Form XObject imposition
         // (0% rasterization, preserves original PDF vectors, fonts, CMYK & Spot colors!).
         if (hasVectorSources && options.Standard != PdfStandard.PdfX1a)
         {
             using var ms = new MemoryStream();
-            if (PdfiumImpositionComposer.TryWriteVectorImposedPdf(ms, sheets, artworkLookup, options))
+            if (PdfiumImpositionComposer.TryWriteVectorImposedPdf(ms, sheets, artworkLookup, options, out string? failureReason))
             {
                 ms.Position = 0;
                 ms.CopyTo(outputStream);
                 return;
+            }
+
+            if (!options.AllowRasterFallbackOnVectorError)
+            {
+                throw new VectorPdfImpositionException(
+                    string.IsNullOrWhiteSpace(failureReason)
+                        ? "Không thể nhúng nguyên bản vector Form XObject từ file PDF đầu vào."
+                        : failureReason);
             }
         }
 
@@ -264,6 +253,30 @@ public static class PrintPdfExporter
         int deg = (((int)Math.Round(placement.RotationDegrees)) % 360 + 360) % 360;
 
         canvas.Save();
+
+        if (placement.ArtworkClipPathsMm is { Count: > 0 } clipPolys)
+        {
+            using var clipPath = new SKPath { FillType = SKPathFillType.Winding };
+            bool hasSubPath = false;
+            foreach (var poly in clipPolys)
+            {
+                if (poly.Count < 3)
+                    continue;
+                clipPath.MoveTo(
+                    originScreenX + (float)((paper.MarginLeftMm + poly[0].X) * unitsPerMm),
+                    baseOriginY - (float)((paper.MarginBottomMm + poly[0].Y) * unitsPerMm));
+                for (int k = 1; k < poly.Count; k++)
+                {
+                    clipPath.LineTo(
+                        originScreenX + (float)((paper.MarginLeftMm + poly[k].X) * unitsPerMm),
+                        baseOriginY - (float)((paper.MarginBottomMm + poly[k].Y) * unitsPerMm));
+                }
+                clipPath.Close();
+                hasSubPath = true;
+            }
+            if (hasSubPath)
+                canvas.ClipPath(clipPath, SKClipOperation.Intersect, antialias: highQuality);
+        }
 
         if (clipToCutBounds)
         {
@@ -331,19 +344,7 @@ public static class PrintPdfExporter
             }
         }
 
-        if (asset.VectorPicture != null)
-        {
-            var cull = asset.VectorPicture.CullRect;
-            if (cull.Width > 0 && cull.Height > 0)
-            {
-                canvas.Save();
-                canvas.Scale(w / cull.Width, h / cull.Height);
-                canvas.Translate(-cull.Left, -cull.Top);
-                canvas.DrawPicture(asset.VectorPicture);
-                canvas.Restore();
-            }
-        }
-        else if (asset.Bitmap != null)
+        if (asset.Bitmap != null)
         {
             if (reusablePaint != null)
             {

@@ -167,12 +167,14 @@ public partial class CutOrderPreviewWindow : Window
         double dispCutW = mPaper.CutAreaHeightMm;
         double dispCutH = mPaper.CutAreaWidthMm;
 
-        float pad = 32f;
-        float scale = (float)Math.Min((w - pad * 2) / dispW, (h - pad * 2) / dispH);
+        float sidePad = 20f;
+        float topPad = 14f;
+        float bottomPad = 32f;
+        float scale = (float)Math.Min((w - sidePad * 2) / dispW, (h - topPad - bottomPad) / dispH);
         float sheetPxW = (float)(dispW * scale);
         float sheetPxH = (float)(dispH * scale);
         float originX = (w - sheetPxW) * 0.5f;
-        float originY = (h + sheetPxH) * 0.5f; // Y-up bottom-left of Physical Feed View
+        float originY = topPad + (h - topPad - bottomPad + sheetPxH) * 0.5f; // Y-up bottom-left of Physical Feed View
 
         float ToX(double sheetXMm) => originX + (float)(sheetXMm * scale);
         float ToY(double sheetYMm) => originY - (float)(sheetYMm * scale);
@@ -237,25 +239,25 @@ public partial class CutOrderPreviewWindow : Window
 
         using var upcomingPaint = new SKPaint
         {
-            Color = new SKColor(0xE5, 0x25, 0x2A, 0x55),
+            Color = new SKColor(0x06, 0xB6, 0xD4, 0x70),
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1.2f,
+            StrokeWidth = 1.3f,
             IsAntialias = true
         };
-        using var donePaint = new SKPaint
+        using var nextUpcomingPaint = new SKPaint
         {
-            Color = new SKColor(0x1D, 0x4E, 0xD8),
+            Color = new SKColor(0x06, 0xB6, 0xD4),
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.0f,
+            StrokeWidth = 2.6f,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
             IsAntialias = true
         };
-        using var activePaint = new SKPaint
+        using var donePaint = new SKPaint
         {
-            Color = new SKColor(0x06, 0xB6, 0xD4),
+            Color = new SKColor(0xE5, 0x25, 0x2A),
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.8f,
+            StrokeWidth = 2.0f,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
             IsAntialias = true
@@ -292,8 +294,11 @@ public partial class CutOrderPreviewWindow : Window
             canvas.DrawPath(sk, paint);
         }
 
-        for (int i = currentStep; i < paths.Count; i++)
+        // Upcoming paths in Cyan (remaining paths muted cyan, immediate next path bright cyan)
+        for (int i = currentStep + 1; i < paths.Count; i++)
             DrawPolyline(paths[i], upcomingPaint);
+        if (currentStep < paths.Count)
+            DrawPolyline(paths[currentStep], nextUpcomingPaint);
 
         var penDisplay = MachineCutToFeedDisplay(result.StartPointMm);
         bool drawNumbers = paths.Count <= 90;
@@ -309,8 +314,7 @@ public partial class CutOrderPreviewWindow : Window
                 ToX(dispMLeft + entryDisplay.X), ToY(dispMBottom + entryDisplay.Y),
                 travelPaint);
 
-            bool isLatest = i == currentStep - 1;
-            DrawPolyline(poly, isLatest ? activePaint : donePaint);
+            DrawPolyline(poly, donePaint);
 
             if (drawNumbers)
                 canvas.DrawText($"{i + 1}", ToX(dispMLeft + entryDisplay.X) + 3f, ToY(dispMBottom + entryDisplay.Y) - 3f, badgeText);
@@ -333,18 +337,16 @@ public partial class CutOrderPreviewWindow : Window
             canvas.DrawCircle(bx, by, 6f, bladeRing);
         }
 
-        // 6. Top / Bottom Physical Feed Guide Labels
+        // 6. Clean Bottom Physical Feed Label
         using var edgeLabel = new SKPaint
         {
             Color = new SKColor(0xCB, 0xD5, 0xE1),
-            TextSize = 11f,
+            TextSize = 13f,
             IsAntialias = true,
             Typeface = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold)
         };
-        string topLbl = $"Cuối tờ ({dispW:0.#}×{dispH:0.#} mm)";
-        string botLbl = "▼ ĐẦU TỜ VÀO MÁY TRƯỚC (X=0) · Góc vào: Dưới-Phải";
-        canvas.DrawText(topLbl, originX + (sheetPxW - edgeLabel.MeasureText(topLbl)) * 0.5f, originY - sheetPxH - 9f, edgeLabel);
-        canvas.DrawText(botLbl, originX + (sheetPxW - edgeLabel.MeasureText(botLbl)) * 0.5f, originY + 17f, edgeLabel);
+        const string botLbl = "▼ ĐẦU TỜ VÀO MÁY TRƯỚC";
+        canvas.DrawText(botLbl, originX + (sheetPxW - edgeLabel.MeasureText(botLbl)) * 0.5f, originY + 21f, edgeLabel);
     }
 
     /// <summary>
@@ -367,9 +369,9 @@ public partial class CutOrderPreviewWindow : Window
         float rotatedW = swapped ? snap.Height : snap.Width;
         float rotatedH = swapped ? snap.Width : snap.Height;
 
-        float topPad = 24f;
-        float sidePad = 20f;
-        float bottomGuideBand = 58f; // dedicated space for bold green downward feed arrows & label
+        float topPad = 12f;
+        float sidePad = 16f;
+        float bottomGuideBand = 54f; // dedicated space for bold downward feed arrows & crisp feed label
 
         float availW = Math.Max(20f, w - sidePad * 2f);
         float availH = Math.Max(20f, h - topPad - bottomGuideBand);
@@ -399,10 +401,10 @@ public partial class CutOrderPreviewWindow : Window
         }
         canvas.Restore();
 
-        // 2. Highlight leading edge (bottom) in bright green & Home corner (Bottom-Right)
+        // 2. Highlight leading edge (bottom) & Home corner (Bottom-Right)
         var accentColor = _vm.IsExceedingMachineSize
             ? new SKColor(0xEF, 0x44, 0x44)
-            : new SKColor(0x22, 0xC5, 0x5E);
+            : (_vm.IsCustomRotationActive ? new SKColor(0xF5, 0x9E, 0x0B) : new SKColor(0x22, 0xC5, 0x5E));
 
         using (var leadLine = new SKPaint { Color = accentColor, Style = SKPaintStyle.Stroke, StrokeWidth = 3f, IsAntialias = true })
             canvas.DrawLine(sheetLeft, sheetBottom, sheetRight, sheetBottom, leadLine);
@@ -414,18 +416,7 @@ public partial class CutOrderPreviewWindow : Window
             canvas.DrawCircle(sheetRight - 6f, sheetBottom - 6f, 5.5f, homeRing);
         }
 
-        // 3. Top caption ("KHAY GIẤY PHÍA TRÊN")
-        using var mutedLbl = new SKPaint
-        {
-            Color = new SKColor(0x94, 0xA3, 0xB8),
-            TextSize = 10.5f,
-            IsAntialias = true,
-            Typeface = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold)
-        };
-        string topCaption = "KHAY GIẤY PHÍA TRÊN (MẶT IN NGỬA LÊN)";
-        canvas.DrawText(topCaption, cx - mutedLbl.MeasureText(topCaption) * 0.5f, topPad - 8f, mutedLbl);
-
-        // 4. Three bold downward feed arrows pointing into the cutter slot
+        // 3. Three bold downward feed arrows pointing into the cutter slot
         float arrowTop = sheetBottom + 6f;
         float arrowBot = Math.Min(h - 22f, sheetBottom + 27f);
         if (arrowBot > arrowTop + 6f)
@@ -453,11 +444,17 @@ public partial class CutOrderPreviewWindow : Window
         using var feedLbl = new SKPaint
         {
             Color = accentColor,
-            TextSize = 11f,
+            TextSize = 13f,
             IsAntialias = true,
             Typeface = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold)
         };
-        string botCaption = "▼ ĐƯA MÉP NÀY VÀO MÁY TRƯỚC (Home: Dưới-Phải)";
+        string botCaption = _vm.VisualSheetCwDegrees switch
+        {
+            90 => "ĐƯA MÉP PHẢI VÀO MÁY",
+            180 => "ĐƯA MÉP TRÊN VÀO MÁY",
+            270 => "ĐƯA MÉP TRÁI VÀO MÁY",
+            _ => "ĐƯA MÉP NÀY VÀO MÁY"
+        };
         canvas.DrawText(botCaption, cx - feedLbl.MeasureText(botCaption) * 0.5f, h - 7f, feedLbl);
     }
 }

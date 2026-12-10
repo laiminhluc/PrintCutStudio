@@ -15,23 +15,31 @@ public static class AutoNestingEngine
 {
     private const double ClipperScale = 1000.0;
     private const double HighPrecScale = 10000.0;
+    private const double PageEdgeClipInsetMm = 3.0;
+    private const double MarkCutMinClearanceMm = 1.0;
+    private const double MarkBleedReserveMm = 0.5;
+    private const double NeighborMicroTrapMm = 0.02;
 
     private readonly record struct RectMm(double X, double Y, double W, double H);
 
     /// <summary>
     /// Exact geometric keep-out representation of a single corner registration mark in Printable-Area local mm:
-    /// - Circle mark: exact circle (CenterX, CenterY, Radius = Diameter/2 + clearance)
-    /// - CornerL / Cross mark: exact 2 perpendicular arms expanded by clearance (NOT a giant empty corner box)
+    /// - Ink keep-out (Bounds/Radius/Arm1/Arm2): mark ink + user ClearanceMm (highest priority — no sticker ink allowed).
+    /// - Cut keep-out (CutBounds/CutRadius/CutArm1/CutArm2): mark ink + fixed 1.0 mm minimum clearance for cut contours.
     /// </summary>
     private sealed class MarkKeepOutShape
     {
         public required RectMm Bounds { get; init; }
+        public required RectMm CutBounds { get; init; }
         public bool IsCircle { get; init; }
         public double CenterX { get; init; }
         public double CenterY { get; init; }
         public double Radius { get; init; }
+        public double CutRadius { get; init; }
         public RectMm Arm1 { get; init; }
         public RectMm Arm2 { get; init; }
+        public RectMm CutArm1 { get; init; }
+        public RectMm CutArm2 { get; init; }
 
         public bool ContainsPoint(double x, double y)
         {
@@ -62,6 +70,7 @@ public static class AutoNestingEngine
         public required double PolygonAreaMm2 { get; init; }
         public required List<List<PointMm>> NormalizedPolygonsMm { get; init; }
         public required List<List<PointMm>> SpacingPolygonsMm { get; init; }
+        public required List<List<PointMm>> MarkReservePolygonsMm { get; init; }
         public int MaskGridW { get; set; }
         public int MaskGridH { get; set; }
         public ulong[][]? BitMaskRows { get; set; }
@@ -265,18 +274,46 @@ public static class AutoNestingEngine
             };
         }
 
-        // Non-blocking intrusion check: warns user if outer opaque pixels/bleed cross out of waste area into neighboring cut contours
+        // Unified Artwork Clipping post-pass:
+        // 1) Crop artwork overflow beyond physical paper edge inset 3.0 mm (non-bleed printer margin)
+        // 2) Crop outer artwork entering registration mark keep-out zones (preserving >= 0.5 mm bleed reserve)
+        // 3) When AutoClipNeighborIntrusion is enabled (default), partition overlapping neighbor artwork 50/50
+        //    along the exact midline / Voronoi bisector with 0.02 mm micro-trapping to prevent anti-aliasing seams
         var designMap = activeDesigns.ToDictionary(d => d.Id, d => d);
-        var intrusion = DetectNeighborCutContourIntrusion(result.Sheets, designMap, spacing);
-        if (intrusion.HasIntrusion)
+        var clipStats = ApplyUnifiedArtworkClipping(
+            result.Sheets,
+            designMap,
+            markKeepOutShapes,
+            printToCutOffsetX,
+            printToCutOffsetY,
+            spacing,
+            options.AutoClipNeighborIntrusion);
+
+        if (clipStats.Notice != null)
         {
             result = result with
             {
-                HasContourIntrusion = true,
-                MaxContourIntrusionMm = intrusion.MaxIntrusionMm,
-                RecommendedMinSpacingMm = intrusion.RecommendedSpacingMm,
-                IntrusionWarning = intrusion.WarningMessage
+                ClippedPageEdgeCount = clipStats.ClippedPageEdgeCount,
+                ClippedMarkZoneCount = clipStats.ClippedMarkZoneCount,
+                ClippedNeighborCount = clipStats.ClippedNeighborCount,
+                AutoClipNotice = clipStats.Notice
             };
+        }
+
+        // Only emit legacy intrusion warning when auto-clip for neighbor intrusion is explicitly turned OFF
+        if (!options.AutoClipNeighborIntrusion)
+        {
+            var intrusion = DetectNeighborCutContourIntrusion(result.Sheets, designMap, spacing);
+            if (intrusion.HasIntrusion)
+            {
+                result = result with
+                {
+                    HasContourIntrusion = true,
+                    MaxContourIntrusionMm = intrusion.MaxIntrusionMm,
+                    RecommendedMinSpacingMm = intrusion.RecommendedSpacingMm,
+                    IntrusionWarning = intrusion.WarningMessage
+                };
+            }
         }
 
         return result;
@@ -300,12 +337,18 @@ public static class AutoNestingEngine
 
             if (marks.Type == RegistrationMarkType.Circle)
             {
-                double r = Math.Max(0.5, marks.DiameterMm * 0.5) + c;
+                double baseR = Math.Max(0.5, marks.DiameterMm * 0.5);
+                double r = baseR + c;
+                double cutR = baseR + MarkCutMinClearanceMm;
                 double rx0 = Math.Clamp(cx - r, 0.0, printW);
                 double ry0 = Math.Clamp(cy - r, 0.0, printH);
                 double rx1 = Math.Clamp(cx + r, 0.0, printW);
                 double ry1 = Math.Clamp(cy + r, 0.0, printH);
-                if (rx1 - rx0 > 0.1 && ry1 - ry0 > 0.1)
+                double crx0 = Math.Clamp(cx - cutR, 0.0, printW);
+                double cry0 = Math.Clamp(cy - cutR, 0.0, printH);
+                double crx1 = Math.Clamp(cx + cutR, 0.0, printW);
+                double cry1 = Math.Clamp(cy + cutR, 0.0, printH);
+                if ((rx1 - rx0 > 0.1 && ry1 - ry0 > 0.1) || (crx1 - crx0 > 0.1 && cry1 - cry0 > 0.1))
                 {
                     shapes.Add(new MarkKeepOutShape
                     {
@@ -313,14 +356,18 @@ public static class AutoNestingEngine
                         CenterX = cx,
                         CenterY = cy,
                         Radius = r,
-                        Bounds = new RectMm(rx0, ry0, rx1 - rx0, ry1 - ry0)
+                        CutRadius = cutR,
+                        Bounds = new RectMm(rx0, ry0, Math.Max(0.0, rx1 - rx0), Math.Max(0.0, ry1 - ry0)),
+                        CutBounds = new RectMm(crx0, cry0, Math.Max(0.0, crx1 - crx0), Math.Max(0.0, cry1 - cry0))
                     });
                 }
             }
             else if (marks.Type == RegistrationMarkType.CornerL)
             {
                 double armLen = Math.Max(2.0, marks.CornerLLengthMm);
-                double halfThick = Math.Max(0.4, marks.CornerLThicknessMm * 0.5) + c;
+                double baseHalfThick = Math.Max(0.4, marks.CornerLThicknessMm * 0.5);
+                double halfThick = baseHalfThick + c;
+                double cutHalfThick = baseHalfThick + MarkCutMinClearanceMm;
 
                 // Corner order: 0=BL, 1=BR, 2=TR, 3=TL (matches PrintPdfExporter.DrawRegistrationMarks)
                 double sx = (i == 1 || i == 2) ? -1.0 : 1.0;
@@ -334,11 +381,25 @@ public static class AutoNestingEngine
                 double vy1 = sy > 0 ? cy + armLen + halfThick : cy + halfThick;
                 var armV = new RectMm(cx - halfThick, vy0, halfThick * 2.0, vy1 - vy0);
 
+                double chx0 = sx > 0 ? cx - cutHalfThick : cx - armLen - cutHalfThick;
+                double chx1 = sx > 0 ? cx + armLen + cutHalfThick : cx + cutHalfThick;
+                var cutArmH = new RectMm(chx0, cy - cutHalfThick, chx1 - chx0, cutHalfThick * 2.0);
+
+                double cvy0 = sy > 0 ? cy - cutHalfThick : cy - armLen - cutHalfThick;
+                double cvy1 = sy > 0 ? cy + armLen + cutHalfThick : cy + cutHalfThick;
+                var cutArmV = new RectMm(cx - cutHalfThick, cvy0, cutHalfThick * 2.0, cvy1 - cvy0);
+
                 double bx0 = Math.Clamp(Math.Min(armH.X, armV.X), 0.0, printW);
                 double by0 = Math.Clamp(Math.Min(armH.Y, armV.Y), 0.0, printH);
                 double bx1 = Math.Clamp(Math.Max(armH.X + armH.W, armV.X + armV.W), 0.0, printW);
                 double by1 = Math.Clamp(Math.Max(armH.Y + armH.H, armV.Y + armV.H), 0.0, printH);
-                if (bx1 - bx0 > 0.1 && by1 - by0 > 0.1)
+
+                double cbx0 = Math.Clamp(Math.Min(cutArmH.X, cutArmV.X), 0.0, printW);
+                double cby0 = Math.Clamp(Math.Min(cutArmH.Y, cutArmV.Y), 0.0, printH);
+                double cbx1 = Math.Clamp(Math.Max(cutArmH.X + cutArmH.W, cutArmV.X + cutArmV.W), 0.0, printW);
+                double cby1 = Math.Clamp(Math.Max(cutArmH.Y + cutArmH.H, cutArmV.Y + cutArmV.H), 0.0, printH);
+
+                if ((bx1 - bx0 > 0.1 && by1 - by0 > 0.1) || (cbx1 - cbx0 > 0.1 && cby1 - cby0 > 0.1))
                 {
                     shapes.Add(new MarkKeepOutShape
                     {
@@ -347,22 +408,38 @@ public static class AutoNestingEngine
                         CenterY = cy,
                         Arm1 = armH,
                         Arm2 = armV,
-                        Bounds = new RectMm(bx0, by0, bx1 - bx0, by1 - by0)
+                        CutArm1 = cutArmH,
+                        CutArm2 = cutArmV,
+                        Bounds = new RectMm(bx0, by0, Math.Max(0.0, bx1 - bx0), Math.Max(0.0, by1 - by0)),
+                        CutBounds = new RectMm(cbx0, cby0, Math.Max(0.0, cbx1 - cbx0), Math.Max(0.0, cby1 - cby0))
                     });
                 }
             }
             else // Cross
             {
-                double halfArm = Math.Max(1.0, marks.DiameterMm * 0.65) + c;
-                double halfThick = Math.Max(0.5, marks.CornerLThicknessMm * 0.5) + c;
+                double baseHalfArm = Math.Max(1.0, marks.DiameterMm * 0.65);
+                double baseHalfThick = Math.Max(0.5, marks.CornerLThicknessMm * 0.5);
+                double halfArm = baseHalfArm + c;
+                double halfThick = baseHalfThick + c;
                 var armH = new RectMm(cx - halfArm, cy - halfThick, halfArm * 2.0, halfThick * 2.0);
                 var armV = new RectMm(cx - halfThick, cy - halfArm, halfThick * 2.0, halfArm * 2.0);
+
+                double cutHalfArm = baseHalfArm + MarkCutMinClearanceMm;
+                double cutHalfThick = baseHalfThick + MarkCutMinClearanceMm;
+                var cutArmH = new RectMm(cx - cutHalfArm, cy - cutHalfThick, cutHalfArm * 2.0, cutHalfThick * 2.0);
+                var cutArmV = new RectMm(cx - cutHalfThick, cy - cutHalfArm, cutHalfThick * 2.0, cutHalfArm * 2.0);
 
                 double bx0 = Math.Clamp(cx - halfArm, 0.0, printW);
                 double by0 = Math.Clamp(cy - halfArm, 0.0, printH);
                 double bx1 = Math.Clamp(cx + halfArm, 0.0, printW);
                 double by1 = Math.Clamp(cy + halfArm, 0.0, printH);
-                if (bx1 - bx0 > 0.1 && by1 - by0 > 0.1)
+
+                double cbx0 = Math.Clamp(cx - cutHalfArm, 0.0, printW);
+                double cby0 = Math.Clamp(cy - cutHalfArm, 0.0, printH);
+                double cbx1 = Math.Clamp(cx + cutHalfArm, 0.0, printW);
+                double cby1 = Math.Clamp(cy + cutHalfArm, 0.0, printH);
+
+                if ((bx1 - bx0 > 0.1 && by1 - by0 > 0.1) || (cbx1 - cbx0 > 0.1 && cby1 - cby0 > 0.1))
                 {
                     shapes.Add(new MarkKeepOutShape
                     {
@@ -371,7 +448,10 @@ public static class AutoNestingEngine
                         CenterY = cy,
                         Arm1 = armH,
                         Arm2 = armV,
-                        Bounds = new RectMm(bx0, by0, bx1 - bx0, by1 - by0)
+                        CutArm1 = cutArmH,
+                        CutArm2 = cutArmV,
+                        Bounds = new RectMm(bx0, by0, Math.Max(0.0, bx1 - bx0), Math.Max(0.0, by1 - by0)),
+                        CutBounds = new RectMm(cbx0, cby0, Math.Max(0.0, cbx1 - cbx0), Math.Max(0.0, cby1 - cby0))
                     });
                 }
             }
@@ -405,28 +485,57 @@ public static class AutoNestingEngine
             return null;
 
         var cutBox = new RectMm(px, py, variant.BoxWidthMm, variant.BoxHeightMm);
+        var reserveBox = new RectMm(px - MarkBleedReserveMm, py - MarkBleedReserveMm, variant.BoxWidthMm + 2.0 * MarkBleedReserveMm, variant.BoxHeightMm + 2.0 * MarkBleedReserveMm);
         var artBox = new RectMm(px - variant.BoxMinX, py - variant.BoxMinY, variant.RotArtWidthMm, variant.RotArtHeightMm);
+        bool hasOpaqueMask = variant.Design.OpaquePixelMask is { Length: > 0 } &&
+                             variant.Design.OpaquePixelMaskWidth > 0 &&
+                             variant.Design.OpaquePixelMaskHeight > 0;
+
         for (int m = 0; m < markZones.Count; m++)
         {
             var mz = markZones[m];
-            // 1. Pixel-accurate ink check across the full rotated artwork frame (protects marks even under negative-offset bleed)
-            if (RectsIntersect(artBox, mz.Bounds) && OpaquePixelsOverlapMark(variant, px, py, mz))
-                return mz;
 
-            if (!RectsIntersect(cutBox, mz.Bounds))
-                continue;
-
-            // 2. Exact cut-contour vs exact mark-shape (Circle / Corner-L / Cross) check
-            if (mz.IsCircle)
+            // 1. Cut contour must stay at least fixed 1.0 mm away from the physical mark ink
+            if (RectsIntersect(cutBox, mz.CutBounds))
             {
-                if (PolygonsIntersectCircle(variant.NormalizedPolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.Radius))
-                    return mz;
+                if (mz.IsCircle)
+                {
+                    if (PolygonsIntersectCircle(variant.NormalizedPolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.CutRadius))
+                        return mz;
+                }
+                else
+                {
+                    if (PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm1) ||
+                        PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm2))
+                        return mz;
+                }
             }
-            else
+
+            // 2. Highest priority: Registration mark ink keep-out zone (mark + ClearanceMm) must stay 100% ink-free,
+            //    while preserving at least 0.5 mm bleed reserve around the cut contour.
+            //    Outer artwork beyond (Cut + 0.5 mm) is NOT rejected here — it will be cleanly cropped at mz boundary!
+            if (RectsIntersect(reserveBox, mz.Bounds) && RectsIntersect(artBox, mz.Bounds))
             {
-                if (PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.Arm1) ||
-                    PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.Arm2))
-                    return mz;
+                if (hasOpaqueMask)
+                {
+                    if (OpaquePixelsOverlapMark(variant, px, py, mz))
+                        return mz;
+                }
+                else
+                {
+                    // Pure geometric fallback (no raster pixel mask): protect (Cut + 0.5 mm) ∩ ArtBox against mark ink keep-out
+                    if (mz.IsCircle)
+                    {
+                        if (PolygonsIntersectCircle(variant.MarkReservePolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.Radius))
+                            return mz;
+                    }
+                    else
+                    {
+                        if (PolygonsIntersectRect(variant.MarkReservePolygonsMm, px, py, mz.Arm1) ||
+                            PolygonsIntersectRect(variant.MarkReservePolygonsMm, px, py, mz.Arm2))
+                            return mz;
+                    }
+                }
             }
         }
 
@@ -434,8 +543,9 @@ public static class AutoNestingEngine
     }
 
     /// <summary>
-    /// Samples only the tiny intersection between the rotated artwork rectangle and the mark keep-out shape
-    /// against StickerDesign.OpaquePixelMask. Transparent corners (mask == 0) do NOT trigger false removal!
+    /// Samples only the intersection between the sticker's (Cut + 0.5 mm bleed reserve) ∩ rotated artwork rectangle
+    /// and the mark ink keep-out shape against StickerDesign.OpaquePixelMask.
+    /// Outer excess artwork beyond 0.5 mm from the cut contour is allowed to be cropped at the mark keep-out edge instead of omitting the sticker.
     /// </summary>
     private static bool OpaquePixelsOverlapMark(PreparedDesignVariant variant, double boxPlaceX, double boxPlaceY, MarkKeepOutShape mark)
     {
@@ -452,11 +562,11 @@ public static class AutoNestingEngine
         double artOriginY = boxPlaceY - variant.BoxMinY;
         var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(artW, artH, variant.RotationDegrees);
 
-        // Intersect rotated artwork rect [artOriginX..artOriginX+rotW] with mark outer bounds
-        double ox0 = Math.Max(artOriginX, mark.Bounds.X);
-        double oy0 = Math.Max(artOriginY, mark.Bounds.Y);
-        double ox1 = Math.Min(artOriginX + rotW, mark.Bounds.X + mark.Bounds.W);
-        double oy1 = Math.Min(artOriginY + rotH, mark.Bounds.Y + mark.Bounds.H);
+        // Intersect rotated artwork rect, (Cut + 0.5 mm) reserve box, and mark outer bounds
+        double ox0 = Math.Max(Math.Max(artOriginX, boxPlaceX - MarkBleedReserveMm), mark.Bounds.X);
+        double oy0 = Math.Max(Math.Max(artOriginY, boxPlaceY - MarkBleedReserveMm), mark.Bounds.Y);
+        double ox1 = Math.Min(Math.Min(artOriginX + rotW, boxPlaceX + variant.BoxWidthMm + MarkBleedReserveMm), mark.Bounds.X + mark.Bounds.W);
+        double oy1 = Math.Min(Math.Min(artOriginY + rotH, boxPlaceY + variant.BoxHeightMm + MarkBleedReserveMm), mark.Bounds.Y + mark.Bounds.H);
         if (ox1 <= ox0 + 1e-6 || oy1 <= oy0 + 1e-6)
             return false;
 
@@ -469,6 +579,9 @@ public static class AutoNestingEngine
             for (double sx = ox0 + stepX * 0.5; sx < ox1; sx += stepX)
             {
                 if (!mark.ContainsPoint(sx, sy))
+                    continue;
+
+                if (!PointInAnyPolygon(sx, sy, variant.MarkReservePolygonsMm, boxPlaceX, boxPlaceY))
                     continue;
 
                 // Exact inverse of NestedPlacement.TransformLocalToCutArea
@@ -3149,12 +3262,16 @@ public static class AutoNestingEngine
             shifted.Add(new MarkKeepOutShape
             {
                 Bounds = new RectMm(m.Bounds.X + dx, m.Bounds.Y + dy, m.Bounds.W, m.Bounds.H),
+                CutBounds = new RectMm(m.CutBounds.X + dx, m.CutBounds.Y + dy, m.CutBounds.W, m.CutBounds.H),
                 IsCircle = m.IsCircle,
                 CenterX = m.CenterX + dx,
                 CenterY = m.CenterY + dy,
                 Radius = m.Radius,
+                CutRadius = m.CutRadius,
                 Arm1 = new RectMm(m.Arm1.X + dx, m.Arm1.Y + dy, m.Arm1.W, m.Arm1.H),
-                Arm2 = new RectMm(m.Arm2.X + dx, m.Arm2.Y + dy, m.Arm2.W, m.Arm2.H)
+                Arm2 = new RectMm(m.Arm2.X + dx, m.Arm2.Y + dy, m.Arm2.W, m.Arm2.H),
+                CutArm1 = new RectMm(m.CutArm1.X + dx, m.CutArm1.Y + dy, m.CutArm1.W, m.CutArm1.H),
+                CutArm2 = new RectMm(m.CutArm2.X + dx, m.CutArm2.Y + dy, m.CutArm2.W, m.CutArm2.H)
             });
         }
         return shifted;
@@ -3524,7 +3641,8 @@ public static class AutoNestingEngine
                 RotArtHeightMm = tileH,
                 PolygonAreaMm2 = var0.PolygonAreaMm2 + var180.PolygonAreaMm2,
                 NormalizedPolygonsMm = combinedSpacing,
-                SpacingPolygonsMm = combinedSpacing
+                SpacingPolygonsMm = combinedSpacing,
+                MarkReservePolygonsMm = combinedSpacing
             };
 
             // Evaluate row-tiled and column-tiled lattices of the SuperTile
@@ -4560,6 +4678,8 @@ public static class AutoNestingEngine
                 ? BuildOuterSpacingPolygonsMm(normPolys, spacingMm * 0.5)
                 : normPolys;
 
+            var markReservePolys = BuildMarkReservePolygonsMm(normPolys, -minX, -minY, rotArtW, rotArtH, MarkBleedReserveMm);
+
             var variant = new PreparedDesignVariant
             {
                 Design = design,
@@ -4572,7 +4692,8 @@ public static class AutoNestingEngine
                 RotArtHeightMm = rotArtH,
                 PolygonAreaMm2 = areaSum,
                 NormalizedPolygonsMm = normPolys,
-                SpacingPolygonsMm = spacingPolys
+                SpacingPolygonsMm = spacingPolys,
+                MarkReservePolygonsMm = markReservePolys
             };
 
             if (mode == NestingMode.TrueShapeSaving)
@@ -4971,6 +5092,682 @@ public static class AutoNestingEngine
             : $"⚠ Lưu ý: Phần hình tràn ngoài đường bế đang lấn khỏi vùng rác ~{roundedIntrusion:0.0} mm vào trong đường bế tem kế bên. Nếu viền tem là nền màu đồng nhất thì vẫn in bình thường; nếu sợ lẹm chi tiết sang mặt tem cạnh bên, nên đặt Khoảng cách đường bế ≥ {recommended:0.0} mm.";
 
         return (true, roundedIntrusion, recommended, warning);
+    }
+
+    private static bool PointInAnyPolygon(double x, double y, List<List<PointMm>> polygons, double offsetX, double offsetY)
+    {
+        for (int i = 0; i < polygons.Count; i++)
+        {
+            if (PointInPolygon(x, y, polygons[i], offsetX, offsetY))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Computes (CutContour expanded by +reserveMm) intersected with the sticker's rotated artwork rectangle,
+    /// in the same normalized coordinate space as PreparedDesignVariant.NormalizedPolygonsMm.
+    /// </summary>
+    private static List<List<PointMm>> BuildMarkReservePolygonsMm(
+        List<List<PointMm>> normPolys,
+        double artMinX,
+        double artMinY,
+        double rotArtW,
+        double rotArtH,
+        double reserveMm)
+    {
+        if (normPolys.Count == 0 || rotArtW <= 0.05 || rotArtH <= 0.05)
+            return normPolys;
+
+        var subj = new Paths64(normPolys.Count);
+        foreach (var poly in normPolys)
+        {
+            if (poly.Count < 3) continue;
+            var p64 = new Path64(poly.Count);
+            foreach (var pt in poly)
+                p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+            subj.Add(p64);
+        }
+
+        if (subj.Count == 0)
+            return normPolys;
+
+        var offsetter = new ClipperOffset
+        {
+            ArcTolerance = 0.03 * ClipperScale,
+            MiterLimit = 2.0
+        };
+        offsetter.AddPaths(Clipper.Union(subj, FillRule.NonZero), JoinType.Round, EndType.Polygon);
+        var expanded = new Paths64();
+        offsetter.Execute(reserveMm * ClipperScale, expanded);
+
+        var artRect = new Paths64 { MakeRectPath64(artMinX, artMinY, artMinX + rotArtW, artMinY + rotArtH) };
+        var clipped = Clipper.Intersect(expanded, artRect, FillRule.NonZero);
+        if (clipped.Count == 0)
+            return normPolys;
+
+        return Paths64ToPointMmLists(clipped);
+    }
+
+    /// <summary>
+    /// Unified Clipper2 Artwork Clipping post-pass across all nested sheets (Single Source of Truth for Canvas, PDF/X-4 &amp; PDF/X-1a):
+    /// 1) Crops artwork overflow beyond physical paper edge inset 3.0 mm (non-bleed printer margin).
+    /// 2) Crops outer artwork entering registration mark ink keep-out zones (protecting optical mark sensor while preserving >= 0.5 mm cut bleed).
+    /// 3) When autoClipNeighborIntrusion is enabled, partitions overlapping neighbor artwork 50/50 along the exact
+    ///    midline / Voronoi bisector (Linear Half-Plane Tier 1 + Multi-Shell Clipper2 Tier 2 for interlocking concave shapes)
+    ///    with 0.02 mm micro-trapping on the underneath placement to eliminate white anti-aliasing hairline seams.
+    /// </summary>
+    private static (int ClippedPageEdgeCount, int ClippedMarkZoneCount, int ClippedNeighborCount, string? Notice) ApplyUnifiedArtworkClipping(
+        List<NestedSheet> sheets,
+        Dictionary<Guid, StickerDesign> designLookup,
+        List<MarkKeepOutShape> markKeepOutShapesInPrintCoords,
+        double printToCutOffsetX,
+        double printToCutOffsetY,
+        double spacingMm,
+        bool autoClipNeighborIntrusion)
+    {
+        int totalPageClipped = 0;
+        int totalMarkClipped = 0;
+        int totalNeighborClipped = 0;
+        const double areaChangeEpsMm2 = 0.05;
+        const double areaScale2 = ClipperScale * ClipperScale;
+
+        foreach (var sheet in sheets)
+        {
+            int n = sheet.Placements.Count;
+            if (n == 0)
+                continue;
+
+            var paper = sheet.Paper;
+            double pageInset = Math.Min(PageEdgeClipInsetMm, Math.Min(paper.WidthMm, paper.HeightMm) * 0.25);
+            double pageMinX = pageInset - paper.MarginLeftMm;
+            double pageMaxX = paper.WidthMm - pageInset - paper.MarginLeftMm;
+            double pageMinY = pageInset - paper.MarginBottomMm;
+            double pageMaxY = paper.HeightMm - pageInset - paper.MarginBottomMm;
+            if (pageMaxX <= pageMinX + 0.5 || pageMaxY <= pageMinY + 0.5)
+                continue;
+
+            var pageSafePaths = new Paths64 { MakeRectPath64(pageMinX, pageMinY, pageMaxX, pageMaxY) };
+            double sheetDiagMm = Math.Max(100.0, Math.Sqrt(paper.WidthMm * paper.WidthMm + paper.HeightMm * paper.HeightMm) * 2.0);
+
+            // Build registration mark ink keep-out polygons in Cut-Area mm coordinates
+            var markCutAreaPolys = new Paths64();
+            var markCutAreaBounds = new List<RectMm>(markKeepOutShapesInPrintCoords.Count);
+            foreach (var mz in markKeepOutShapesInPrintCoords)
+            {
+                if (mz.IsCircle)
+                {
+                    double cx = mz.CenterX + printToCutOffsetX;
+                    double cy = mz.CenterY + printToCutOffsetY;
+                    markCutAreaPolys.Add(MakeCirclePath64(cx, cy, mz.Radius, segments: 48));
+                    markCutAreaBounds.Add(new RectMm(cx - mz.Radius, cy - mz.Radius, mz.Radius * 2.0, mz.Radius * 2.0));
+                }
+                else
+                {
+                    var a1 = new RectMm(mz.Arm1.X + printToCutOffsetX, mz.Arm1.Y + printToCutOffsetY, mz.Arm1.W, mz.Arm1.H);
+                    var a2 = new RectMm(mz.Arm2.X + printToCutOffsetX, mz.Arm2.Y + printToCutOffsetY, mz.Arm2.W, mz.Arm2.H);
+                    if (a1.W > 0.05 && a1.H > 0.05) markCutAreaPolys.Add(MakeRectPath64(a1.X, a1.Y, a1.X + a1.W, a1.Y + a1.H));
+                    if (a2.W > 0.05 && a2.H > 0.05) markCutAreaPolys.Add(MakeRectPath64(a2.X, a2.Y, a2.X + a2.W, a2.Y + a2.H));
+                    double bx0 = Math.Min(a1.X, a2.X);
+                    double by0 = Math.Min(a1.Y, a2.Y);
+                    double bx1 = Math.Max(a1.X + a1.W, a2.X + a2.W);
+                    double by1 = Math.Max(a1.Y + a1.H, a2.Y + a2.H);
+                    markCutAreaBounds.Add(new RectMm(bx0, by0, bx1 - bx0, by1 - by0));
+                }
+            }
+            if (markCutAreaPolys.Count > 1)
+                markCutAreaPolys = Clipper.Union(markCutAreaPolys, FillRule.NonZero);
+
+            // Precompute rotated artwork bounds, cut bounds, cut polygons, and simplified point lists
+            var artBoxes = new RectMm[n];
+            var artRectPaths = new Paths64[n];
+            var cutBoxes = new RectMm[n];
+            var cutPolys = new Paths64[n];
+            var cutPointLists = new List<List<PointMm>>[n];
+            var hasAlphaFlags = new bool[n];
+
+            for (int i = 0; i < n; i++)
+            {
+                var pl = sheet.Placements[i];
+                var (rw, rh) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
+                artBoxes[i] = new RectMm(pl.ArtworkXMm, pl.ArtworkYMm, rw, rh);
+                artRectPaths[i] = new Paths64 { MakeRectPath64(pl.ArtworkXMm, pl.ArtworkYMm, pl.ArtworkXMm + rw, pl.ArtworkYMm + rh) };
+
+                var (c0x, c0y, c1x, c1y) = pl.GetCutBoundsMm();
+                cutBoxes[i] = new RectMm(c0x, c0y, Math.Max(0.1, c1x - c0x), Math.Max(0.1, c1y - c0y));
+
+                var cPaths = new Paths64();
+                foreach (var cp in pl.CutPathsMm)
+                {
+                    if (cp.Points.Count < 3) continue;
+                    var p64 = new Path64(cp.Points.Count);
+                    foreach (var pt in cp.Points)
+                        p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+                    cPaths.Add(p64);
+                }
+                cutPolys[i] = cPaths.Count > 0 ? Clipper.Union(cPaths, FillRule.NonZero) : artRectPaths[i];
+                cutPointLists[i] = Paths64ToPointMmLists(cutPolys[i]);
+                hasAlphaFlags[i] = designLookup.TryGetValue(pl.DesignId, out var dInfo) && dInfo.HasAlphaTransparency;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                var pl = sheet.Placements[i];
+                pl.ArtworkClipPathsMm = null;
+                designLookup.TryGetValue(pl.DesignId, out var design);
+
+                var ab = artBoxes[i];
+                Paths64 current = artRectPaths[i];
+                bool anyClipped = false;
+                bool clippedPage = false;
+                bool clippedMark = false;
+                bool clippedNeighbor = false;
+
+                // 1. Crop overflow outside physical paper edge inset 3.0 mm
+                if (ab.X < pageMinX - 0.01 || ab.X + ab.W > pageMaxX + 0.01 ||
+                    ab.Y < pageMinY - 0.01 || ab.Y + ab.H > pageMaxY + 0.01)
+                {
+                    double beforeArea = Math.Abs(Clipper.Area(current)) / areaScale2;
+                    var afterPage = Clipper.Intersect(current, pageSafePaths, FillRule.NonZero);
+                    double afterArea = Math.Abs(Clipper.Area(afterPage)) / areaScale2;
+                    if (beforeArea - afterArea > areaChangeEpsMm2)
+                    {
+                        var removed = Clipper.Difference(current, afterPage, FillRule.NonZero);
+                        current = afterPage;
+                        anyClipped = true;
+                        if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
+                            clippedPage = true;
+                    }
+                }
+
+                // 2. Crop outer artwork entering registration mark ink keep-out zones
+                if (markCutAreaPolys.Count > 0 && current.Count > 0)
+                {
+                    bool hitsAnyMarkBox = false;
+                    for (int m = 0; m < markCutAreaBounds.Count; m++)
+                    {
+                        if (RectsIntersect(ab, markCutAreaBounds[m]))
+                        {
+                            hitsAnyMarkBox = true;
+                            break;
+                        }
+                    }
+
+                    if (hitsAnyMarkBox)
+                    {
+                        double beforeArea = Math.Abs(Clipper.Area(current)) / areaScale2;
+                        var afterMark = Clipper.Difference(current, markCutAreaPolys, FillRule.NonZero);
+                        double afterArea = Math.Abs(Clipper.Area(afterMark)) / areaScale2;
+                        if (beforeArea - afterArea > areaChangeEpsMm2)
+                        {
+                            var removed = Clipper.Difference(current, afterMark, FillRule.NonZero);
+                            current = afterMark;
+                            anyClipped = true;
+                            if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
+                                clippedMark = true;
+                        }
+                    }
+                }
+
+                // 3. 50/50 Midline / Voronoi Bleed Partition between overlapping neighbors (+ 0.02 mm micro-trapping on underneath layer)
+                if (autoClipNeighborIntrusion && n >= 2 && current.Count > 0)
+                {
+                    Paths64 working = current;
+                    bool touchedAnyNeighbor = false;
+
+                    for (int j = 0; j < n; j++)
+                    {
+                        if (j == i || working.Count == 0)
+                            continue;
+                        if (!RectsIntersect(ab, artBoxes[j]) && !RectsIntersect(ab, cutBoxes[j]))
+                            continue;
+
+                        // Placement i drawn BEFORE j (i < j) sits underneath -> extend +0.02 mm across midline
+                        // so j drawn on top covers the micro-trap cleanly and kills anti-aliasing white hairline seams.
+                        bool isUnderneath = i < j;
+                        double baseTrap = isUnderneath ? NeighborMicroTrapMm : 0.0;
+
+                        Paths64? partitioned = TryClipByAxisOrVoronoiHalfPlane(
+                            working,
+                            cutBoxes[i],
+                            cutBoxes[j],
+                            cutPointLists[i],
+                            cutPointLists[j],
+                            baseTrap,
+                            neighborHasAlpha: hasAlphaFlags[j],
+                            sheetDiagMm);
+
+                        if (partitioned == null)
+                        {
+                            // Tier 2 fallback for deeply interlocking concave shapes (L-shape / dumbbell):
+                            // Multi-Shell Clipper2 Voronoi expansion from both cut contours simultaneously
+                            partitioned = ClipByMultiShellVoronoi(
+                                working,
+                                cutPolys[i],
+                                cutPolys[j],
+                                artRectPaths[j],
+                                cutPointLists[i],
+                                cutPointLists[j],
+                                baseTrap,
+                                neighborHasAlpha: hasAlphaFlags[j]);
+                        }
+
+                        if (partitioned != null)
+                        {
+                            working = partitioned;
+                            touchedAnyNeighbor = true;
+                        }
+                    }
+
+                    if (touchedAnyNeighbor)
+                    {
+                        // Re-enforce priority invariants: 3 mm paper edge, mark ink keep-out, and original artwork bounds
+                        working = Clipper.Intersect(working, current, FillRule.NonZero);
+                        double beforeArea = Math.Abs(Clipper.Area(current)) / areaScale2;
+                        double afterArea = Math.Abs(Clipper.Area(working)) / areaScale2;
+                        if (beforeArea - afterArea > areaChangeEpsMm2)
+                        {
+                            var removed = Clipper.Difference(current, working, FillRule.NonZero);
+                            current = working;
+                            anyClipped = true;
+                            if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
+                                clippedNeighbor = true;
+                        }
+                    }
+                }
+
+                if (anyClipped && current.Count > 0)
+                {
+                    pl.ArtworkClipPathsMm = Paths64ToPointMmLists(current);
+                }
+
+                if (clippedPage) totalPageClipped++;
+                if (clippedMark) totalMarkClipped++;
+                if (clippedNeighbor) totalNeighborClipped++;
+            }
+        }
+
+        if (totalPageClipped == 0 && totalMarkClipped == 0 && totalNeighborClipped == 0)
+            return (0, 0, 0, null);
+
+        var reasons = new List<string>(3);
+        if (totalNeighborClipped > 0)
+        {
+            double halfBleed = Math.Round(Math.Max(0.0, spacingMm * 0.5), 2);
+            reasons.Add($"cắt giáp mí chính giữa 50/50 cho {totalNeighborClipped} tem (mỗi bên giữ ~{halfBleed:0.##} mm tràn lề)");
+        }
+        if (totalMarkClipped > 0)
+            reasons.Add($"cắt phần lấn vùng cấm bon ({totalMarkClipped} tem, chừa ≥ 0.5 mm quanh đường bế)");
+        if (totalPageClipped > 0)
+            reasons.Add($"cắt phần tràn mép giấy 3 mm ({totalPageClipped} tem)");
+
+        string tightGapNote = totalNeighborClipped > 0 && spacingMm < 0.4
+            ? " Lưu ý: khoảng cách đường bế < 0.4 mm (tràn lề tại cạnh tiếp xúc < 0.2 mm); nếu 2 tem khác màu nên tăng khoảng cách ≥ 1.0 mm để tránh lẹm màu khi dao lệch."
+            : string.Empty;
+
+        string notice = $"ℹ App đã tự động {string.Join("; ", reasons)}. Vui lòng kiểm tra lại nội dung in trên khung xem trước.{tightGapNote}";
+        return (totalPageClipped, totalMarkClipped, totalNeighborClipped, notice);
+    }
+
+    /// <summary>
+    /// Tier 1 (O(1) axis-aligned &amp; general linear Voronoi half-plane separator):
+    /// Splits overlapping artwork cleanly 50/50 along the exact perpendicular bisector between two cut contours.
+    /// Returns null when the two cut contours are deeply concave/interlocking and cannot be separated by a single straight line.
+    /// </summary>
+    private static Paths64? TryClipByAxisOrVoronoiHalfPlane(
+        Paths64 current,
+        RectMm cutBoxI,
+        RectMm cutBoxJ,
+        List<List<PointMm>> cutPtsI,
+        List<List<PointMm>> cutPtsJ,
+        double baseTrapMm,
+        bool neighborHasAlpha,
+        double halfPlaneExtentMm)
+    {
+        const double sepTol = 0.05;
+        double iMinX = cutBoxI.X, iMaxX = cutBoxI.X + cutBoxI.W;
+        double iMinY = cutBoxI.Y, iMaxY = cutBoxI.Y + cutBoxI.H;
+        double jMinX = cutBoxJ.X, jMaxX = cutBoxJ.X + cutBoxJ.W;
+        double jMinY = cutBoxJ.Y, jMaxY = cutBoxJ.Y + cutBoxJ.H;
+
+        double overlapX = Math.Min(iMaxX, jMaxX) - Math.Max(iMinX, jMinX);
+        double overlapY = Math.Min(iMaxY, jMaxY) - Math.Max(iMinY, jMinY);
+
+        // Tier 1A: Exact horizontal or vertical midline when cut boxes are axis-separated and overlap along the perpendicular axis
+        if (overlapY > sepTol && (iMaxX <= jMinX + sepTol || jMaxX <= iMinX + sepTol))
+        {
+            bool iIsLeft = (iMinX + iMaxX) <= (jMinX + jMaxX);
+            double gap = iIsLeft ? Math.Max(0.0, jMinX - iMaxX) : Math.Max(0.0, iMinX - jMaxX);
+            double effTrap = neighborHasAlpha ? Math.Min(baseTrapMm, gap * 0.5) : baseTrapMm;
+            double xMid = iIsLeft ? (iMaxX + jMinX) * 0.5 : (jMaxX + iMinX) * 0.5;
+            double limitX = iIsLeft ? xMid + effTrap : xMid - effTrap;
+
+            var keepRect = iIsLeft
+                ? MakeRectPath64(limitX - halfPlaneExtentMm, -halfPlaneExtentMm, limitX, halfPlaneExtentMm)
+                : MakeRectPath64(limitX, -halfPlaneExtentMm, limitX + halfPlaneExtentMm, halfPlaneExtentMm);
+            return Clipper.Intersect(current, new Paths64 { keepRect }, FillRule.NonZero);
+        }
+
+        if (overlapX > sepTol && (iMaxY <= jMinY + sepTol || jMaxY <= iMinY + sepTol))
+        {
+            bool iIsBelow = (iMinY + iMaxY) <= (jMinY + jMaxY);
+            double gap = iIsBelow ? Math.Max(0.0, jMinY - iMaxY) : Math.Max(0.0, iMinY - jMaxY);
+            double effTrap = neighborHasAlpha ? Math.Min(baseTrapMm, gap * 0.5) : baseTrapMm;
+            double yMid = iIsBelow ? (iMaxY + jMinY) * 0.5 : (jMaxY + iMinY) * 0.5;
+            double limitY = iIsBelow ? yMid + effTrap : yMid - effTrap;
+
+            var keepRect = iIsBelow
+                ? MakeRectPath64(-halfPlaneExtentMm, limitY - halfPlaneExtentMm, halfPlaneExtentMm, limitY)
+                : MakeRectPath64(-halfPlaneExtentMm, limitY, halfPlaneExtentMm, limitY + halfPlaneExtentMm);
+            return Clipper.Intersect(current, new Paths64 { keepRect }, FillRule.NonZero);
+        }
+
+        // Tier 1B: General diagonal / honeycomb linear Voronoi half-plane from exact closest pair (pI, pJ)
+        var (pI, pJ, dist) = FindClosestPointsBetweenPolygons(cutPtsI, cutPtsJ);
+        double nx, ny;
+        if (dist > 1e-4)
+        {
+            nx = (pJ.X - pI.X) / dist;
+            ny = (pJ.Y - pI.Y) / dist;
+        }
+        else
+        {
+            double cxI = (iMinX + iMaxX) * 0.5, cyI = (iMinY + iMaxY) * 0.5;
+            double cxJ = (jMinX + jMaxX) * 0.5, cyJ = (jMinY + jMaxY) * 0.5;
+            double dx = cxJ - cxI, dy = cyJ - cyI;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len < 1e-4)
+                return null;
+            nx = dx / len;
+            ny = dy / len;
+        }
+
+        double mx = (pI.X + pJ.X) * 0.5;
+        double my = (pI.Y + pJ.Y) * 0.5;
+
+        // Verify the straight perpendicular bisector cleanly separates cutPtsI and cutPtsJ without encroaching into either
+        const double planeTol = 0.025;
+        foreach (var poly in cutPtsI)
+        {
+            foreach (var pt in poly)
+            {
+                if ((pt.X - mx) * nx + (pt.Y - my) * ny > planeTol)
+                    return null; // Concave / interlocking -> delegate to Tier 2 Multi-Shell Voronoi
+            }
+        }
+        foreach (var poly in cutPtsJ)
+        {
+            foreach (var pt in poly)
+            {
+                if ((pt.X - mx) * nx + (pt.Y - my) * ny < -planeTol)
+                    return null;
+            }
+        }
+
+        double effDiagTrap = neighborHasAlpha ? Math.Min(baseTrapMm, dist * 0.5) : baseTrapMm;
+        double sx = mx + nx * effDiagTrap;
+        double sy = my + ny * effDiagTrap;
+        var halfPlane = MakeHalfPlanePath64(sx, sy, nx, ny, halfPlaneExtentMm);
+        return Clipper.Intersect(current, new Paths64 { halfPlane }, FillRule.NonZero);
+    }
+
+    /// <summary>
+    /// Tier 2 fallback for deeply interlocking concave shapes (L-shapes, dumbbells, freeform cutouts):
+    /// Expands both cut contours simultaneously in equal distance shells inside the disputed overlap region
+    /// so the shared bleed seam tracks the exact curved medial axis between both contours.
+    /// </summary>
+    private static Paths64 ClipByMultiShellVoronoi(
+        Paths64 current,
+        Paths64 cutPolyI,
+        Paths64 cutPolyJ,
+        Paths64 artRectJ,
+        List<List<PointMm>> cutPtsI,
+        List<List<PointMm>> cutPtsJ,
+        double baseTrapMm,
+        bool neighborHasAlpha)
+    {
+        var disputed = Clipper.Intersect(current, artRectJ, FillRule.NonZero);
+        if (disputed.Count == 0)
+            return current;
+
+        var (_, _, minDist) = FindClosestPointsBetweenPolygons(cutPtsI, cutPtsJ);
+        double effTrap = neighborHasAlpha ? Math.Min(baseTrapMm, minDist * 0.5) : baseTrapMm;
+
+        var dBounds = Clipper.GetBounds(disputed);
+        double bw = (dBounds.right - dBounds.left) / ClipperScale;
+        double bh = (dBounds.bottom - dBounds.top) / ClipperScale;
+        double maxRadius = Math.Clamp(Math.Sqrt(bw * bw + bh * bh) * 0.65, 0.5, 25.0);
+        double startR = Math.Max(0.0, minDist * 0.5);
+        double step = Math.Clamp((maxRadius - startR) / 8.0, 0.25, 1.2);
+
+        Paths64 ownedI = Clipper.Difference(cutPolyI, cutPolyJ, FillRule.NonZero);
+        Paths64 ownedJ = Clipper.Difference(cutPolyJ, cutPolyI, FillRule.NonZero);
+
+        for (double r = startR + step * 0.5; r <= maxRadius + step; r += step)
+        {
+            Paths64 expI = InflatePaths64Mm(cutPolyI, r + effTrap);
+            Paths64 expJ = InflatePaths64Mm(cutPolyJ, r);
+
+            Paths64 claimI = Clipper.Difference(expI, Clipper.Union(ownedJ, expJ, FillRule.NonZero), FillRule.NonZero);
+            Paths64 claimJ = Clipper.Difference(expJ, Clipper.Union(ownedI, expI, FillRule.NonZero), FillRule.NonZero);
+
+            if (claimI.Count > 0)
+                ownedI = Clipper.Union(ownedI, claimI, FillRule.NonZero);
+            if (claimJ.Count > 0)
+                ownedJ = Clipper.Union(ownedJ, claimJ, FillRule.NonZero);
+
+            var remaining = Clipper.Difference(disputed, Clipper.Union(ownedI, ownedJ, FillRule.NonZero), FillRule.NonZero);
+            if (remaining.Count == 0 || Math.Abs(Clipper.Area(remaining)) / (ClipperScale * ClipperScale) < 0.05)
+                break;
+        }
+
+        // Remove region claimed by neighbor J, while never encroaching inside I's own cut contour
+        var trimmed = Clipper.Difference(current, ownedJ, FillRule.NonZero);
+        var ownSafe = Clipper.Difference(cutPolyI, cutPolyJ, FillRule.NonZero);
+        var merged = ownSafe.Count > 0
+            ? Clipper.Union(trimmed, ownSafe, FillRule.NonZero)
+            : trimmed;
+        return Clipper.Intersect(merged, current, FillRule.NonZero);
+    }
+
+    private static Paths64 InflatePaths64Mm(Paths64 source, double deltaMm)
+    {
+        if (deltaMm <= 1e-4)
+            return source;
+        var offsetter = new ClipperOffset
+        {
+            ArcTolerance = 0.03 * ClipperScale,
+            MiterLimit = 2.0
+        };
+        offsetter.AddPaths(source, JoinType.Round, EndType.Polygon);
+        var res = new Paths64();
+        offsetter.Execute(deltaMm * ClipperScale, res);
+        return res;
+    }
+
+    /// <summary>
+    /// Builds a huge CCW polygon covering the half-plane (p - origin) · normal &lt;= 0.
+    /// </summary>
+    private static Path64 MakeHalfPlanePath64(double ox, double oy, double nx, double ny, double extent)
+    {
+        // Tangent vector perpendicular to outward normal (nx, ny)
+        double tx = -ny;
+        double ty = nx;
+
+        double p0x = ox - tx * extent;
+        double p0y = oy - ty * extent;
+        double p1x = ox + tx * extent;
+        double p1y = oy + ty * extent;
+        double p2x = p1x - nx * extent;
+        double p2y = p1y - ny * extent;
+        double p3x = p0x - nx * extent;
+        double p3y = p0y - ny * extent;
+
+        return new Path64(4)
+        {
+            new Point64((long)Math.Round(p0x * ClipperScale), (long)Math.Round(p0y * ClipperScale)),
+            new Point64((long)Math.Round(p1x * ClipperScale), (long)Math.Round(p1y * ClipperScale)),
+            new Point64((long)Math.Round(p2x * ClipperScale), (long)Math.Round(p2y * ClipperScale)),
+            new Point64((long)Math.Round(p3x * ClipperScale), (long)Math.Round(p3y * ClipperScale))
+        };
+    }
+
+    private static (PointMm BestA, PointMm BestB, double Distance) FindClosestPointsBetweenPolygons(
+        List<List<PointMm>> polysA,
+        List<List<PointMm>> polysB)
+    {
+        double bestDistSq = double.MaxValue;
+        PointMm bestA = default;
+        PointMm bestB = default;
+
+        foreach (var pa in polysA)
+        {
+            int na = pa.Count;
+            if (na < 2) continue;
+            foreach (var pb in polysB)
+            {
+                int nb = pb.Count;
+                if (nb < 2) continue;
+
+                // Vertex-to-edge distance both ways equals exact polygon-to-polygon minimum distance
+                for (int ia = 0; ia < na; ia++)
+                {
+                    var va = pa[ia];
+                    for (int ib = 0; ib < nb; ib++)
+                    {
+                        var b0 = pb[ib];
+                        var b1 = pb[(ib + 1) % nb];
+                        var proj = ProjectPointOntoSegment(va, b0, b1);
+                        double dx = va.X - proj.X;
+                        double dy = va.Y - proj.Y;
+                        double dSq = dx * dx + dy * dy;
+                        if (dSq < bestDistSq)
+                        {
+                            bestDistSq = dSq;
+                            bestA = va;
+                            bestB = proj;
+                        }
+                    }
+                }
+
+                for (int ib = 0; ib < nb; ib++)
+                {
+                    var vb = pb[ib];
+                    for (int ia = 0; ia < na; ia++)
+                    {
+                        var a0 = pa[ia];
+                        var a1 = pa[(ia + 1) % na];
+                        var proj = ProjectPointOntoSegment(vb, a0, a1);
+                        double dx = proj.X - vb.X;
+                        double dy = proj.Y - vb.Y;
+                        double dSq = dx * dx + dy * dy;
+                        if (dSq < bestDistSq)
+                        {
+                            bestDistSq = dSq;
+                            bestA = proj;
+                            bestB = vb;
+                        }
+                    }
+                }
+            }
+        }
+
+        return (bestA, bestB, bestDistSq < double.MaxValue ? Math.Sqrt(bestDistSq) : 0.0);
+    }
+
+    private static PointMm ProjectPointOntoSegment(PointMm p, PointMm a, PointMm b)
+    {
+        double abx = b.X - a.X;
+        double aby = b.Y - a.Y;
+        double lenSq = abx * abx + aby * aby;
+        if (lenSq <= 1e-12)
+            return a;
+        double t = Math.Clamp(((p.X - a.X) * abx + (p.Y - a.Y) * aby) / lenSq, 0.0, 1.0);
+        return new PointMm(a.X + t * abx, a.Y + t * aby);
+    }
+
+    private static bool RemovedRegionHasVisibleInk(
+        NestedPlacement pl,
+        StickerDesign? design,
+        RectMm artBox,
+        Paths64 removedRegion)
+    {
+        if (removedRegion.Count == 0)
+            return false;
+
+        // Opaque images (JPG/BMP) and pure vector PDFs without pixel masks always count as visible artwork
+        if (design == null || !design.HasAlphaTransparency ||
+            design.OpaquePixelMask == null || design.OpaquePixelMaskWidth <= 0 || design.OpaquePixelMaskHeight <= 0)
+            return true;
+
+        var removedPolys = Paths64ToPointMmLists(removedRegion);
+        if (removedPolys.Count == 0)
+            return false;
+
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+        foreach (var poly in removedPolys)
+        {
+            foreach (var pt in poly)
+            {
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.Y > maxY) maxY = pt.Y;
+            }
+        }
+        if (maxX <= minX || maxY <= minY)
+            return false;
+
+        double stepX = Math.Clamp((maxX - minX) / 10.0, 0.2, 1.0);
+        double stepY = Math.Clamp((maxY - minY) / 10.0, 0.2, 1.0);
+        for (double y = minY + stepY * 0.5; y < maxY; y += stepY)
+        {
+            for (double x = minX + stepX * 0.5; x < maxX; x += stepX)
+            {
+                if (!PointInAnyPolygon(x, y, removedPolys, 0.0, 0.0))
+                    continue;
+                if (IsRenderedPixelOpaqueInPlacement(pl, design, artBox, x, y))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static Path64 MakeRectPath64(double x0, double y0, double x1, double y1) => new(4)
+    {
+        new Point64((long)Math.Round(x0 * ClipperScale), (long)Math.Round(y0 * ClipperScale)),
+        new Point64((long)Math.Round(x1 * ClipperScale), (long)Math.Round(y0 * ClipperScale)),
+        new Point64((long)Math.Round(x1 * ClipperScale), (long)Math.Round(y1 * ClipperScale)),
+        new Point64((long)Math.Round(x0 * ClipperScale), (long)Math.Round(y1 * ClipperScale))
+    };
+
+    private static Path64 MakeCirclePath64(double cx, double cy, double radius, int segments)
+    {
+        var path = new Path64(segments);
+        double step = 2.0 * Math.PI / segments;
+        for (int i = 0; i < segments; i++)
+        {
+            double a = i * step;
+            path.Add(new Point64(
+                (long)Math.Round((cx + Math.Cos(a) * radius) * ClipperScale),
+                (long)Math.Round((cy + Math.Sin(a) * radius) * ClipperScale)));
+        }
+        return path;
+    }
+
+    private static List<List<PointMm>> Paths64ToPointMmLists(Paths64 paths)
+    {
+        var result = new List<List<PointMm>>(paths.Count);
+        foreach (var path in paths)
+        {
+            if (path.Count < 3) continue;
+            var pts = new List<PointMm>(path.Count);
+            foreach (var p64 in path)
+                pts.Add(new PointMm(p64.X / ClipperScale, p64.Y / ClipperScale));
+            result.Add(pts);
+        }
+        return result;
     }
 
     private static bool DesignHasOpaquePixelsOutsideContour(StickerDesign d, double tolMm)

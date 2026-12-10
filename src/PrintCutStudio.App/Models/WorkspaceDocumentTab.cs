@@ -48,7 +48,8 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
 
     public string NestingSummaryText { get; set; } = "Chưa xếp khổ.";
     public string ContourIntrusionWarningText { get; set; } = string.Empty;
-    public string ContourStatusText { get; set; } = "Nhập file PNG, JPG, SVG hoặc PDF để tạo đường bế tự động.";
+    public string AutoClipNoticeText { get; set; } = string.Empty;
+    public string ContourStatusText { get; set; } = "Nhập file ảnh (PNG, JPG, BMP, WEBP) hoặc PDF để tạo đường bế tự động.";
 
     // Paper, Print Margins, Registration Marks & Nesting Settings owned by this tab
     public string? PaperPresetId { get; set; }
@@ -66,6 +67,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
     public bool FillSingleSheetMode { get; set; } = true;
     public bool AvoidRegistrationMarks { get; set; } = true;
     public double MarkAvoidanceClearanceMm { get; set; } = 2.5;
+    public bool AutoClipNeighborIntrusion { get; set; } = true;
     public double NestingSpacingMm { get; set; } = 3.0;
     public string SelectedRotationMode { get; set; } = "0° / 90° / 180° / 270°";
 
@@ -137,6 +139,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
             CurrentSheetIndex = CurrentSheetIndex,
             NestingSummaryText = NestingSummaryText,
             ContourIntrusionWarningText = ContourIntrusionWarningText,
+            AutoClipNoticeText = AutoClipNoticeText,
             ContourStatusText = ContourStatusText,
             PaperPresetId = PaperPresetId,
             PaperWidthMm = PaperWidthMm,
@@ -152,6 +155,7 @@ public sealed partial class WorkspaceDocumentTab : ObservableObject, IDisposable
             FillSingleSheetMode = FillSingleSheetMode,
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = MarkAvoidanceClearanceMm,
+            AutoClipNeighborIntrusion = AutoClipNeighborIntrusion,
             NestingSpacingMm = NestingSpacingMm,
             SelectedRotationMode = SelectedRotationMode,
             UseCircleMarks = UseCircleMarks,

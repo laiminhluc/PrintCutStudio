@@ -49,6 +49,12 @@ public sealed class PdfExportOptions
     public string? CustomCmykIccProfilePath { get; set; }
 
     /// <summary>
+    /// When false (default), failing to preserve vector Form XObjects from a source PDF raises
+    /// VectorPdfImpositionException instead of silently downgrading to a rasterized bitmap PDF.
+    /// </summary>
+    public bool AllowRasterFallbackOnVectorError { get; set; }
+
+    /// <summary>
     /// Effective color space honoring strict standard constraints (PDF/X-1a strictly mandates CMYK).
     /// </summary>
     public PdfColorSpace EffectiveColorSpace =>
@@ -64,6 +70,7 @@ public sealed class PdfExportOptions
         PageRange = PageRange,
         IncludeRegistrationMarks = IncludeRegistrationMarks,
         CutLineMode = CutLineMode,
-        CustomCmykIccProfilePath = CustomCmykIccProfilePath
+        CustomCmykIccProfilePath = CustomCmykIccProfilePath,
+        AllowRasterFallbackOnVectorError = AllowRasterFallbackOnVectorError
     };
 }

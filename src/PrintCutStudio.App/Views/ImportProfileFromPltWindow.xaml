@@ -40,7 +40,8 @@
                         <DockPanel Margin="0,0,0,6">
                             <TextBlock Text="Bước 1: Chọn file .PLT mẫu của máy cắt" Style="{StaticResource SectionHeader}" Margin="0"/>
                             <Button DockPanel.Dock="Right"
-                                    Content="Học máy lạ (2 file mẫu)"
+                                    Content="Học máy lạ"
+                                    ToolTip="Học tỷ lệ và hệ tọa độ máy mới từ 2 file .PLT mẫu (50×50 mm và 100×100 mm)."
                                     Command="{Binding ToggleTwoFileModeCommand}"
                                     Padding="7,2"
                                     FontSize="11"/>
@@ -127,7 +128,7 @@
                 <!-- Step 2: Machine Name & IP / Connection -->
                 <Border Style="{StaticResource CardBorder}" Margin="0">
                     <StackPanel>
-                        <TextBlock Text="Bước 2: Đặt tên máy &amp; Địa chỉ kết nối (tự lưu theo máy)" Style="{StaticResource SectionHeader}"/>
+                        <TextBlock Text="Bước 2: Tên máy &amp; Địa chỉ kết nối" Style="{StaticResource SectionHeader}" ToolTip="Tên máy và địa chỉ kết nối được tự lưu riêng theo từng máy."/>
 
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
@@ -209,7 +210,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
-                                <TextBlock Text="Máy in USB (Windows RAW Printer)" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock Text="Máy in USB" Style="{StaticResource FieldLabel}" ToolTip="Gửi lệnh cắt trực tiếp qua hàng đợi máy in USB (Windows RAW)."/>
                                 <ComboBox ItemsSource="{Binding AvailablePrinters}" Text="{Binding WindowsPrinterName}" IsEditable="True"/>
                             </StackPanel>
                             <Button Grid.Column="2"

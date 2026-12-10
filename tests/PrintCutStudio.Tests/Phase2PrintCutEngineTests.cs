@@ -862,13 +862,30 @@ public sealed class Phase2PrintCutEngineTests
             RegistrationMarks = marks
         });
 
-        // With Cut-Contour Spacing, the 19x15mm inner contours pack into a 9x9 = 81 grid at 2mm contour spacing,
-        // while pixel-aware mark avoidance STILL inspects the full 49x39mm opaque ink frame and omits the 4 corner-mark collisions (81 - 4 = 77),
-        // AND the non-blocking intrusion detector flags that outer ink crosses out of the 2mm waste gap into neighboring cut contours!
-        _output.WriteLine($"[Opaque Pixel Ink Detection] Placed = {opaqueRes.TotalPlacedCount} / 81 (expected 77: 9x9 contour grid minus 4 ink-covered corner marks!) | Intrusion={opaqueRes.HasContourIntrusion} ({opaqueRes.MaxContourIntrusionMm:F1}mm)");
-        Assert.Equal(77, opaqueRes.TotalPlacedCount);
-        Assert.True(opaqueRes.HasContourIntrusion);
-        Assert.True(opaqueRes.MaxContourIntrusionMm > 5.0);
+        // With Unified Artwork Clipping + smart mark avoidance, the 19x15mm inner contours pack into a full 9x9 = 81 grid
+        // because the outer excess ink beyond (Cut + 0.5 mm) is cleanly clipped out of the mark keep-out zones & 0.2 mm neighbor zones!
+        _output.WriteLine($"[Opaque Pixel Ink Detection] Placed = {opaqueRes.TotalPlacedCount} / 81 | ClippedMark={opaqueRes.ClippedMarkZoneCount} | ClippedNeighbor={opaqueRes.ClippedNeighborCount}");
+        Assert.Equal(81, opaqueRes.TotalPlacedCount);
+        Assert.True(opaqueRes.ClippedMarkZoneCount > 0);
+        Assert.True(opaqueRes.ClippedNeighborCount > 0);
+        Assert.False(string.IsNullOrWhiteSpace(opaqueRes.AutoClipNotice));
+        Assert.All(opaqueRes.Sheets[0].Placements, p => Assert.NotNull(p.ArtworkClipPathsMm));
+
+        // When AutoClipNeighborIntrusion is explicitly disabled, legacy intrusion warning still reports > 5 mm intrusion!
+        var legacyWarnRes = AutoNestingEngine.Nest(new[] { shrunkContourOnly }, new NestingOptions
+        {
+            Mode = NestingMode.RectangularMaxRects,
+            RotationMode = NestingRotationMode.Fixed0,
+            SpacingMm = 2.0,
+            FillSingleSheet = true,
+            AvoidRegistrationMarks = true,
+            MarkAvoidanceClearanceMm = 1.5,
+            AutoClipNeighborIntrusion = false,
+            Paper = paper,
+            RegistrationMarks = marks
+        });
+        Assert.True(legacyWarnRes.HasContourIntrusion);
+        Assert.True(legacyWarnRes.MaxContourIntrusionMm > 5.0);
     }
 
     [Fact]
@@ -3077,25 +3094,20 @@ public sealed class Phase2PrintCutEngineTests
         Assert.Equal(320.0, originalSheet.Paper.WidthMm);
         Assert.Equal(1, design.OpaquePixelMask[0]);
 
-        // Verify ArtworkRenderAsset.Clone() owns independent unmanaged SKBitmap & SKPicture handles
+        // Verify ArtworkRenderAsset.Clone() owns independent unmanaged SKBitmap handles while preserving OriginalPdfBytes
         var bmp = new SKBitmap(new SKImageInfo(64, 48, SKColorType.Bgra8888, SKAlphaType.Premul));
         bmp.Erase(SKColors.DeepSkyBlue);
-        using var rec = new SKPictureRecorder();
-        var recCanvas = rec.BeginRecording(new SKRect(0, 0, 64, 48));
-        using (var p = new SKPaint { Color = SKColors.Crimson })
-            recCanvas.DrawRect(4, 4, 56, 40, p);
-        var pic = rec.EndRecording();
+        byte[] dummyPdf = new byte[] { 0x25, 0x50, 0x44, 0x46 };
 
-        using var origAsset = new ArtworkRenderAsset { Bitmap = bmp, VectorPicture = pic };
+        using var origAsset = new ArtworkRenderAsset { Bitmap = bmp, OriginalPdfBytes = dummyPdf, OriginalPdfWidthPt = 141.7, OriginalPdfHeightPt = 141.7 };
         var clonedAsset = origAsset.Clone();
         clonedAsset.Dispose();
 
-        // After disposing the duplicated tab's asset, original tab's SKBitmap & SKPicture must stay valid!
+        // After disposing the duplicated tab's asset, original tab's SKBitmap & PDF bytes must stay valid!
         Assert.NotNull(origAsset.Bitmap);
         Assert.Equal(64, origAsset.Bitmap!.Width);
         Assert.Equal(SKColors.DeepSkyBlue, origAsset.Bitmap.GetPixel(10, 10));
-        Assert.NotNull(origAsset.VectorPicture);
-        Assert.Equal(64f, origAsset.VectorPicture!.CullRect.Width);
+        Assert.Equal(dummyPdf, origAsset.OriginalPdfBytes);
     }
 
     // ==================== SHIPPED DEFAULT PROFILES SEED-ONCE & RESTORE TESTS ====================
@@ -4530,6 +4542,7 @@ public sealed class Phase2PrintCutEngineTests
             Mode = NestingMode.RectangularMaxRects,
             SpacingMm = 0.5,
             FillSingleSheet = true,
+            AutoClipNeighborIntrusion = false,
             Paper = paper
         });
 
@@ -4545,12 +4558,13 @@ public sealed class Phase2PrintCutEngineTests
             Mode = NestingMode.RectangularMaxRects,
             SpacingMm = 3.0,
             FillSingleSheet = true,
+            AutoClipNeighborIntrusion = false,
             Paper = paper
         });
         Assert.False(safeBleedRes.HasContourIntrusion);
 
         // Case 2: Opaque non-transparent JPG (HasAlphaTransparency = false) circle nested in honeycomb at Spacing = 1.0 mm
-        // -> 4 opaque white corners of the 50x50mm JPG intrude ~5.9 mm inside adjacent honeycomb circles -> MUST warn!
+        // -> 4 opaque white corners of the 50x50mm JPG intrude ~5.9 mm inside adjacent honeycomb circles -> MUST warn when auto-clip is OFF!
         var opaqueJpgCircle = new StickerDesign
         {
             Name = "OpaqueJpgCircle",
@@ -4571,6 +4585,7 @@ public sealed class Phase2PrintCutEngineTests
             Mode = NestingMode.TrueShapeSaving,
             SpacingMm = 1.0,
             FillSingleSheet = true,
+            AutoClipNeighborIntrusion = false,
             Paper = paper
         });
 

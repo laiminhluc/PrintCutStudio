@@ -22,13 +22,13 @@
         <!-- Left: List of Paper Presets -->
         <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource CardBorder}" Margin="0">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="Khổ giấy đã lưu (double-click để chọn)" Style="{StaticResource SectionHeader}"/>
+                <TextBlock DockPanel.Dock="Top" Text="Khổ giấy đã lưu" Style="{StaticResource SectionHeader}" ToolTip="Nhấp đúp vào một khổ giấy để chọn nhanh."/>
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                     <Button Content="★ Đặt làm khổ mặc định"
                             Command="{Binding SetDefaultSelectedCommand}"
                             IsEnabled="{Binding CanSetDefaultSelected}"
                             Margin="0,0,0,6"/>
-                    <Button Content="+ Thêm khổ Custom"
+                    <Button Content="+ Thêm khổ tùy chỉnh"
                             Command="{Binding CreateNewCustomCommand}"
                             Style="{StaticResource PrimaryButton}"
                             Margin="0,0,0,6"/>
@@ -48,7 +48,7 @@
         <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource CardBorder}" Margin="0">
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel IsEnabled="{Binding CanEditSelected}">
-                    <TextBlock Text="Thông số khổ giấy Custom (mm)" Style="{StaticResource SectionHeader}"/>
+                    <TextBlock Text="Thông số khổ giấy tùy chỉnh (mm)" Style="{StaticResource SectionHeader}"/>
 
                     <TextBlock Text="Tên khổ giấy" Style="{StaticResource FieldLabel}"/>
                     <TextBox Text="{Binding PresetName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"/>
@@ -70,7 +70,7 @@
                     </Grid>
 
                     <!-- 4 Paper Print Margins -->
-                    <TextBlock Text="4 lề giấy vùng in theo khổ này (mặc định 5 mm)" Style="{StaticResource SectionHeader}" FontSize="12"/>
+                    <TextBlock Text="4 lề giấy vùng in (mm)" Style="{StaticResource SectionHeader}" FontSize="12" ToolTip="Lề vùng in mặc định theo khổ giấy này (mặc định 5 mm)."/>
                     <Grid Margin="0,0,0,12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -100,7 +100,7 @@
                     </Grid>
 
                     <!-- 4 Registration Mark Offsets -->
-                    <TextBlock Text="4 lề bon mặc định theo khổ này (mặc định 10 mm)" Style="{StaticResource SectionHeader}" FontSize="12"/>
+                    <TextBlock Text="4 lề bon định vị (mm)" Style="{StaticResource SectionHeader}" FontSize="12" ToolTip="Khoảng cách 4 bon cắt cách mép giấy theo khổ này (mặc định 10 mm)."/>
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>

@@ -1,5 +1,6 @@
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using PrintCutStudio.Core.Models;
 using PrintCutStudio.Core.Services;
@@ -109,13 +110,10 @@ public sealed class ProjectArchiveService
 
                 if (renderAsset.OriginalPdfBytes is { Length: > 0 })
                 {
-                    assetFile = $"assets/{d.Id:N}.pdf";
-                    assetEntriesToWrite[assetFile] = (renderAsset.OriginalPdfBytes, true);
-                }
-                else if (renderAsset.OriginalSvgBytes is { Length: > 0 })
-                {
-                    assetFile = $"assets/{d.Id:N}.svg";
-                    assetEntriesToWrite[assetFile] = (renderAsset.OriginalSvgBytes, false);
+                    // Deduplicate multi-page PDF bytes by SHA-256 so importing 10 pages from 1 PDF stores the PDF only once!
+                    string hash12 = Convert.ToHexString(SHA256.HashData(renderAsset.OriginalPdfBytes))[..12].ToLowerInvariant();
+                    assetFile = $"assets/pdf_{hash12}.pdf";
+                    assetEntriesToWrite.TryAdd(assetFile, (renderAsset.OriginalPdfBytes, true));
                 }
                 else if (renderAsset.OriginalJpegBytes is { Length: > 0 })
                 {
@@ -221,7 +219,7 @@ public sealed class ProjectArchiveService
                 !string.IsNullOrWhiteSpace(cleanDoc.LockPasswordSaltBase64)
         };
 
-        byte[]? thumbBytes = EncodeRepresentativeThumbnail(representativeBitmap, maxEdge: 128);
+        byte[]? thumbBytes = EncodeRepresentativeThumbnail(representativeBitmap, maxEdge: 240);
         string tempPath = targetPath + ".tmp";
 
         try

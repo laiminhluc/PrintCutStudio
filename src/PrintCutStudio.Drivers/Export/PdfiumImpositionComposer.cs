@@ -1,19 +1,18 @@
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using PrintCutStudio.Core.Models;
-using SkiaSharp;
 
 namespace PrintCutStudio.Drivers.Export;
 
 /// <summary>
 /// Commercial vector-preserving PDF imposition composer powered by the bundled Chromium PDFium library:
 /// - Imports customer PDF pages via FPDF_NewXObjectFromPage (0% rasterization: keeps 100% original vectors, fonts, CMYK &amp; Spot colors!)
-/// - Imports SVG designs via Skia vector mini-PDF -> shared Form XObject (100% vector!)
-/// - Imports mixed PNG/JPG designs via NativePdfWriter mini-PDF -> shared Form XObject (ICC CMYK / JPEG passthrough / Lossless Flate)
+/// - Imports mixed PNG/JPG/BMP/WEBP designs via NativePdfWriter mini-PDF -> shared Form XObject (ICC CMYK / JPEG passthrough / Lossless Flate)
 /// - Appends an ISO 32000-1 incremental update with pure CMYK K=100% vector marks, native Cubic Bézier CutContours (Red or Spot /CutContour),
 ///   TrimBox/BleedBox, and PDF/X-4 OutputIntents.
 /// </summary>
@@ -132,22 +131,84 @@ internal static class PdfiumImpositionComposer
         return NativeLibrary.TryLoad(libraryName, assembly, searchPath, out IntPtr fallback) ? fallback : IntPtr.Zero;
     }
 
-    public static bool TryWriteVectorImposedPdf(
-        Stream output,
-        IReadOnlyList<NestedSheet> sheets,
-        IReadOnlyDictionary<Guid, ArtworkRenderAsset> artworkLookup,
-        PdfExportOptions options)
+    /// <summary>
+    /// Normalizes any modern PDF (including PDF 1.5–2.0 compressed Object Streams /ObjStm and Cross-Reference Streams)
+    /// into a classic uncompressed-xref `N 0 obj` structure using PDFium's serializer.
+    /// </summary>
+    internal static byte[]? TryNormalizePdfBytes(byte[] pdfBytes)
     {
+        if (pdfBytes == null || pdfBytes.Length < 16)
+            return null;
+
         try
         {
             EnsureInitialized();
         }
         catch
         {
+            return null;
+        }
+
+        var pinned = GCHandle.Alloc(pdfBytes, GCHandleType.Pinned);
+        IntPtr doc = IntPtr.Zero;
+        try
+        {
+            doc = FPDF_LoadMemDocument(pinned.AddrOfPinnedObject(), pdfBytes.Length, null);
+            if (doc == IntPtr.Zero)
+                return null;
+
+            using var outStream = new MemoryStream(pdfBytes.Length + 4096);
+            WriteBlockDelegate writerCb = (_, dataPtr, size) =>
+            {
+                if (size == 0) return 1;
+                var buf = new byte[size];
+                Marshal.Copy(dataPtr, buf, 0, (int)size);
+                outStream.Write(buf, 0, (int)size);
+                return 1;
+            };
+
+            var fileWrite = new FpdfFileWrite
+            {
+                Version = 1,
+                WriteBlock = Marshal.GetFunctionPointerForDelegate(writerCb)
+            };
+
+            bool ok = FPDF_SaveAsCopy(doc, ref fileWrite, FpdfNoIncremental);
+            GC.KeepAlive(writerCb);
+            return ok && outStream.Length > 0 ? outStream.ToArray() : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (doc != IntPtr.Zero)
+                FPDF_CloseDocument(doc);
+            if (pinned.IsAllocated)
+                pinned.Free();
+        }
+    }
+
+    public static bool TryWriteVectorImposedPdf(
+        Stream output,
+        IReadOnlyList<NestedSheet> sheets,
+        IReadOnlyDictionary<Guid, ArtworkRenderAsset> artworkLookup,
+        PdfExportOptions options,
+        out string? failureReason)
+    {
+        failureReason = null;
+        try
+        {
+            EnsureInitialized();
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"Không thể khởi tạo thư viện PDFium: {ex.Message}";
             return false;
         }
 
-        // Compute max placed size per design (for any raster/SVG mini-PDF synthesis) and optional normalized [0..1] cut-bounds clip
+        // Compute max placed size per design (for raster mini-PDF synthesis) and optional normalized [0..1] cut-bounds clip
         var maxPlacedMm = new Dictionary<Guid, (double W, double H)>();
         var designNormClip = new Dictionary<Guid, (double U0, double V0, double U1, double V1)>();
         foreach (var sheet in sheets)
@@ -168,7 +229,10 @@ internal static class PdfiumImpositionComposer
 
         IntPtr destDoc = FPDF_CreateNewDocument();
         if (destDoc == IntPtr.Zero)
+        {
+            failureReason = "PDFium không thể khởi tạo tài liệu PDF đích.";
             return false;
+        }
 
         var openSourceDocs = new List<(IntPtr Doc, GCHandle PinnedBytes)>();
         var xObjects = new Dictionary<Guid, (IntPtr XObj, double SrcWPt, double SrcHPt)>();
@@ -184,60 +248,70 @@ internal static class PdfiumImpositionComposer
                 byte[]? srcPdfBytes;
                 int srcPageIdx = 0;
                 double srcWPt, srcHPt;
+                byte[]? effectivePdf = asset.EffectivePrintPdfBytes;
+                bool isNativePdf = effectivePdf is { Length: > 0 };
 
-                if (asset.OriginalPdfBytes != null && asset.OriginalPdfBytes.Length > 0 &&
-                    options.EffectiveColorSpace != PdfColorSpace.CmykIcc &&
-                    options.EffectiveColorSpace != PdfColorSpace.Srgb)
+                if (isNativePdf)
                 {
-                    // Native customer PDF -> 100% vector & original CMYK/fonts preserved untouched!
-                    srcPdfBytes = asset.OriginalPdfBytes;
+                    // Native customer PDF (CleanPrintPdfBytes if Spot CutContour was stripped, else OriginalPdfBytes):
+                    // keeps 100% original vectors, fonts & CMYK intact (CMYK OutputIntent applied at doc level).
+                    srcPdfBytes = effectivePdf!;
                     srcPageIdx = asset.OriginalPdfPageIndex;
                     srcWPt = Math.Max(1.0, asset.OriginalPdfWidthPt);
                     srcHPt = Math.Max(1.0, asset.OriginalPdfHeightPt);
-                }
-                else if (asset.OriginalPdfBytes != null && asset.OriginalPdfBytes.Length > 0)
-                {
-                    // Even when user explicitly asks for CMYK or sRGB, keep native vector PDF page (CMYK OutputIntent applied at doc level)
-                    srcPdfBytes = asset.OriginalPdfBytes;
-                    srcPageIdx = asset.OriginalPdfPageIndex;
-                    srcWPt = Math.Max(1.0, asset.OriginalPdfWidthPt);
-                    srcHPt = Math.Max(1.0, asset.OriginalPdfHeightPt);
-                }
-                else if (asset.VectorPicture != null)
-                {
-                    // SVG -> compact 1-page vector PDF via SkiaSharp -> shared Form XObject
-                    srcWPt = Math.Max(1.0, maxSize.W * PointsPerMm);
-                    srcHPt = Math.Max(1.0, maxSize.H * PointsPerMm);
-                    designNormClip.TryGetValue(designId, out var svgClip);
-                    srcPdfBytes = BuildSvgVectorMiniPdf(asset.VectorPicture, srcWPt, srcHPt, options.Dpi, designNormClip.ContainsKey(designId) ? svgClip : null);
+
+                    if (designNormClip.TryGetValue(designId, out var pdfClip))
+                    {
+                        byte[]? clippedPdf = PdfSpotCutContourExtractor.TryApplyNormalizedClipRectToPdfPage(
+                            srcPdfBytes, srcPageIdx, pdfClip.U0, pdfClip.V0, pdfClip.U1, pdfClip.V1);
+                        if (clippedPdf is { Length: > 0 })
+                            srcPdfBytes = clippedPdf;
+                    }
                 }
                 else
                 {
-                    // PNG / JPG mixed on same sheet -> lossless/CMYK/DCT-passthrough mini-PDF -> shared Form XObject
+                    // PNG / JPG / BMP / WEBP mixed on same sheet -> lossless/CMYK/DCT-passthrough mini-PDF -> shared Form XObject
                     srcWPt = Math.Max(1.0, maxSize.W * PointsPerMm);
                     srcHPt = Math.Max(1.0, maxSize.H * PointsPerMm);
-                    designNormClip.TryGetValue(designId, out var imgClip);
-                    srcPdfBytes = NativePdfWriter.BuildSingleArtworkMiniPdf(asset, maxSize.W, maxSize.H, options, designNormClip.ContainsKey(designId) ? imgClip : null);
+                    bool hasClip = designNormClip.TryGetValue(designId, out var imgClip);
+                    srcPdfBytes = NativePdfWriter.BuildSingleArtworkMiniPdf(asset, maxSize.W, maxSize.H, options, hasClip ? imgClip : null);
                 }
 
                 if (srcPdfBytes == null || srcPdfBytes.Length == 0)
+                {
+                    if (isNativePdf)
+                    {
+                        failureReason = "Dữ liệu PDF gốc của một tem bị rỗng hoặc không hợp lệ.";
+                        return false;
+                    }
                     continue;
+                }
 
                 var pinned = GCHandle.Alloc(srcPdfBytes, GCHandleType.Pinned);
                 IntPtr srcDoc = FPDF_LoadMemDocument(pinned.AddrOfPinnedObject(), srcPdfBytes.Length, null);
                 if (srcDoc == IntPtr.Zero)
                 {
                     pinned.Free();
-                    continue;
+                    failureReason = isNativePdf
+                        ? "PDFium không thể mở file PDF gốc (file có thể bị lỗi cấu trúc hoặc được đặt mật khẩu)."
+                        : "PDFium không thể đọc mini-PDF trung gian cho tem ảnh.";
+                    return false;
                 }
                 openSourceDocs.Add((srcDoc, pinned));
 
                 IntPtr xobj = FPDF_NewXObjectFromPage(destDoc, srcDoc, srcPageIdx);
-                if (xobj != IntPtr.Zero)
-                    xObjects[designId] = (xobj, srcWPt, srcHPt);
+                if (xobj == IntPtr.Zero)
+                {
+                    failureReason = isNativePdf
+                        ? $"Không thể trích Form XObject vector từ trang {srcPageIdx + 1} của file PDF gốc."
+                        : "Không thể tạo Form XObject cho tem ảnh trên tờ in.";
+                    return false;
+                }
+                xObjects[designId] = (xobj, srcWPt, srcHPt);
             }
 
             // 2. Compose all sheets with exact 1:1 mm affine transforms
+            var insertedPerPage = new List<List<NestedPlacement>>(sheets.Count);
             for (int pageIdx = 0; pageIdx < sheets.Count; pageIdx++)
             {
                 var sheet = sheets[pageIdx];
@@ -247,8 +321,12 @@ internal static class PdfiumImpositionComposer
 
                 IntPtr page = FPDFPage_New(destDoc, pageIdx, pageW, pageH);
                 if (page == IntPtr.Zero)
+                {
+                    failureReason = $"PDFium không thể tạo trang in số {pageIdx + 1}.";
                     return false;
+                }
 
+                var insertedPlacements = new List<NestedPlacement>(sheet.Placements.Count);
                 try
                 {
                     FPDFPage_SetMediaBox(page, 0, 0, (float)pageW, (float)pageH);
@@ -273,15 +351,20 @@ internal static class PdfiumImpositionComposer
 
                         FPDFPageObj_Transform(formObj, a, b, c, d, ue, uf);
                         FPDFPage_InsertObject(page, formObj);
+                        insertedPlacements.Add(pl);
                     }
 
                     if (!FPDFPage_GenerateContent(page))
+                    {
+                        failureReason = $"PDFium không thể sinh nội dung trang in số {pageIdx + 1}.";
                         return false;
+                    }
                 }
                 finally
                 {
                     FPDF_ClosePage(page);
                 }
+                insertedPerPage.Add(insertedPlacements);
             }
 
             // 3. Serialize PDFium base document into memory
@@ -304,12 +387,15 @@ internal static class PdfiumImpositionComposer
             bool saved = FPDF_SaveAsCopy(destDoc, ref fileWrite, FpdfNoIncremental);
             GC.KeepAlive(writerCb);
             if (!saved || baseStream.Length == 0)
+            {
+                failureReason = "PDFium không thể ghi tệp PDF sau khi bình trang vector.";
                 return false;
+            }
 
             byte[] basePdfBytes = baseStream.ToArray();
 
-            // 4. Append ISO 32000-1 incremental overlay for K=100% vector marks, Spot CutContour & PDF/X-4 OutputIntents
-            byte[] finalBytes = AppendIncrementalOverlayAndPdfX(basePdfBytes, sheets, options);
+            // 4. Append ISO 32000-1 incremental overlay for per-placement vector clip paths, K=100% vector marks, Spot CutContour & PDF/X-4 OutputIntents
+            byte[] finalBytes = AppendIncrementalOverlayAndPdfX(basePdfBytes, sheets, insertedPerPage, options);
             output.Write(finalBytes, 0, finalBytes.Length);
             return true;
         }
@@ -379,39 +465,6 @@ internal static class PdfiumImpositionComposer
         return (u0, v0, u1, v1);
     }
 
-    private static byte[] BuildSvgVectorMiniPdf(
-        SKPicture vectorPicture,
-        double wPt,
-        double hPt,
-        int rasterDpi,
-        (double U0, double V0, double U1, double V1)? normalizedClip = null)
-    {
-        using var ms = new MemoryStream();
-        var meta = new SKDocumentPdfMetadata { RasterDpi = rasterDpi };
-        using (var doc = SKDocument.CreatePdf(ms, meta))
-        {
-            using var canvas = doc.BeginPage((float)wPt, (float)hPt);
-            if (normalizedClip is { } nc && nc.U1 > nc.U0 && nc.V1 > nc.V0)
-            {
-                canvas.ClipRect(new SKRect(
-                    (float)(nc.U0 * wPt),
-                    (float)((1.0 - nc.V1) * hPt),
-                    (float)(nc.U1 * wPt),
-                    (float)((1.0 - nc.V0) * hPt)));
-            }
-            var cull = vectorPicture.CullRect;
-            if (cull.Width > 0 && cull.Height > 0)
-            {
-                canvas.Scale((float)(wPt / cull.Width), (float)(hPt / cull.Height));
-                canvas.Translate(-cull.Left, -cull.Top);
-                canvas.DrawPicture(vectorPicture);
-            }
-            doc.EndPage();
-            doc.Close();
-        }
-        return ms.ToArray();
-    }
-
     /// <summary>
     /// Appends a clean ISO 32000-1 incremental update to PDFium's base PDF to add:
     /// - Pure CMYK 100% K vector registration marks
@@ -421,6 +474,7 @@ internal static class PdfiumImpositionComposer
     private static byte[] AppendIncrementalOverlayAndPdfX(
         byte[] basePdfBytes,
         IReadOnlyList<NestedSheet> sheets,
+        IReadOnlyList<List<NestedPlacement>> insertedPerPage,
         PdfExportOptions options)
     {
         string latin = Encoding.Latin1.GetString(basePdfBytes);
@@ -519,10 +573,41 @@ internal static class PdfiumImpositionComposer
 
         bool useCmykMarks = options.EffectiveColorSpace != PdfColorSpace.Srgb;
 
-        // Patch each page with vector registration marks + optional cut contours
+        // Patch each page with per-placement vector clip paths + vector registration marks + optional cut contours
         for (int i = 0; i < sheets.Count; i++)
         {
             var sheet = sheets[i];
+            int pageId = pageObjIds[i];
+            string? pageDict = ExtractObjectDict(latin, pageId);
+            if (pageDict == null)
+                continue;
+
+            // Apply per-placement vector polygon clipping (Unified Artwork Clipping) directly around each Form XObject Do call
+            if (i < insertedPerPage.Count && insertedPerPage[i].Any(pl => pl.ArtworkClipPathsMm is { Count: > 0 }))
+            {
+                var origContentMatch = Regex.Match(pageDict, @"/Contents\s+(\d+)\s+0\s+R");
+                if (origContentMatch.Success)
+                {
+                    int origStreamId = int.Parse(origContentMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                    byte[]? origPlain = ExtractDecompressedStreamBytes(basePdfBytes, latin, origStreamId);
+                    if (origPlain is { Length: > 0 })
+                    {
+                        string patchedContent = WrapFormXObjectCallsWithPolygonClips(
+                            Encoding.Latin1.GetString(origPlain),
+                            sheet.Paper,
+                            insertedPerPage[i]);
+                        byte[] payload = NativePdfWriter.CompressZlib(Encoding.ASCII.GetBytes(patchedContent));
+                        byte[] hdr = Encoding.ASCII.GetBytes($"<< /Filter /FlateDecode /Length {payload.Length} >>\nstream\n");
+                        byte[] ftr = Encoding.ASCII.GetBytes("\nendstream");
+                        var buf = new byte[hdr.Length + payload.Length + ftr.Length];
+                        Buffer.BlockCopy(hdr, 0, buf, 0, hdr.Length);
+                        Buffer.BlockCopy(payload, 0, buf, hdr.Length, payload.Length);
+                        Buffer.BlockCopy(ftr, 0, buf, hdr.Length + payload.Length, ftr.Length);
+                        updatedObjs[origStreamId] = buf;
+                    }
+                }
+            }
+
             var overlaySb = new StringBuilder(1024);
 
             if (options.IncludeRegistrationMarks && sheet.RegistrationMarks.IsVisible)
@@ -532,11 +617,6 @@ internal static class PdfiumImpositionComposer
                 NativePdfWriter.AppendVectorCutContours(overlaySb, sheet.Paper, sheet, options.CutLineMode, useCmykMarks);
 
             if (overlaySb.Length == 0)
-                continue;
-
-            int pageId = pageObjIds[i];
-            string? pageDict = ExtractObjectDict(latin, pageId);
-            if (pageDict == null)
                 continue;
 
             int overlayStreamId = AllocNewStream(string.Empty, Encoding.ASCII.GetBytes(overlaySb.ToString()), compress: true);
@@ -689,6 +769,144 @@ internal static class PdfiumImpositionComposer
         }
 
         return resourcesInner + $" /ColorSpace << /CS_CutContour {spotCsId} 0 R >>";
+    }
+
+    private static byte[]? ExtractDecompressedStreamBytes(byte[] pdfBytes, string pdfLatin, int objId)
+    {
+        var hdrMatch = Regex.Match(pdfLatin, $@"(?:^|\r|\n){objId}\s+0\s+obj\s*<<", RegexOptions.Singleline);
+        if (!hdrMatch.Success)
+            return null;
+
+        int dictOpen = hdrMatch.Index + hdrMatch.Length - 2;
+        int dictClose = FindMatchingDictEnd(pdfLatin, dictOpen);
+        if (dictClose <= dictOpen)
+            return null;
+
+        string dict = pdfLatin[(dictOpen + 2)..dictClose];
+        int streamIdx = pdfLatin.IndexOf("stream", dictClose + 2, StringComparison.Ordinal);
+        if (streamIdx < 0)
+            return null;
+
+        int dataStart = streamIdx + 6;
+        if (dataStart < pdfBytes.Length && pdfBytes[dataStart] == (byte)'\r') dataStart++;
+        if (dataStart < pdfBytes.Length && pdfBytes[dataStart] == (byte)'\n') dataStart++;
+
+        int endStreamIdx = pdfLatin.IndexOf("endstream", dataStart, StringComparison.Ordinal);
+        if (endStreamIdx < dataStart)
+            return null;
+
+        int dataEnd = endStreamIdx;
+        if (dataEnd > dataStart && pdfBytes[dataEnd - 1] == (byte)'\n') dataEnd--;
+        if (dataEnd > dataStart && pdfBytes[dataEnd - 1] == (byte)'\r') dataEnd--;
+
+        int len = dataEnd - dataStart;
+        var raw = new byte[len];
+        Buffer.BlockCopy(pdfBytes, dataStart, raw, 0, len);
+
+        if (!Regex.IsMatch(dict, @"/Filter\s*(?:\[\s*)?/FlateDecode\b"))
+            return raw;
+
+        try
+        {
+            using var input = new MemoryStream(raw);
+            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            zlib.CopyTo(output);
+            return output.ToArray();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string WrapFormXObjectCallsWithPolygonClips(
+        string content,
+        PaperSheet paper,
+        IReadOnlyList<NestedPlacement> insertedPlacements)
+    {
+        // Locate every innermost `q ... Do ... Q` block emitted by PDFium for each inserted Form XObject
+        var spans = new List<(int Start, int End)>(insertedPlacements.Count);
+        var qStack = new Stack<(int Start, bool HasDo)>();
+
+        int i = 0;
+        int n = content.Length;
+        while (i < n)
+        {
+            char ch = content[i];
+            if (char.IsWhiteSpace(ch)) { i++; continue; }
+            if (ch == '%')
+            {
+                while (i < n && content[i] != '\n' && content[i] != '\r') i++;
+                continue;
+            }
+            if (ch is '/' or '[' or ']' or '<' or '>' or '(' or ')')
+            {
+                i++;
+                while (i < n && !char.IsWhiteSpace(content[i]) && content[i] is not ('/' or '[' or ']' or '<' or '>' or '(' or ')' or '%'))
+                    i++;
+                continue;
+            }
+
+            int tokStart = i;
+            while (i < n && !char.IsWhiteSpace(content[i]) && content[i] is not ('/' or '[' or ']' or '<' or '>' or '(' or ')' or '%'))
+                i++;
+
+            string tok = content[tokStart..i];
+            if (tok == "q")
+            {
+                qStack.Push((tokStart, false));
+            }
+            else if (tok == "Do")
+            {
+                if (qStack.Count > 0)
+                {
+                    var top = qStack.Pop();
+                    qStack.Push((top.Start, true));
+                }
+            }
+            else if (tok == "Q")
+            {
+                if (qStack.Count > 0)
+                {
+                    var top = qStack.Pop();
+                    if (top.HasDo)
+                        spans.Add((top.Start, i));
+                }
+            }
+        }
+
+        if (spans.Count != insertedPlacements.Count)
+            return content;
+
+        var sb = new StringBuilder(content.Length + 1024);
+        int cursor = 0;
+        for (int idx = 0; idx < spans.Count; idx++)
+        {
+            var (start, end) = spans[idx];
+            if (start > cursor)
+                sb.Append(content, cursor, start - cursor);
+
+            var clips = insertedPlacements[idx].ArtworkClipPathsMm;
+            if (clips is { Count: > 0 })
+            {
+                sb.Append("q ");
+                NativePdfWriter.AppendPolygonClipPath(sb, paper, clips);
+                sb.Append(content, start, end - start);
+                sb.Append(" Q");
+            }
+            else
+            {
+                sb.Append(content, start, end - start);
+            }
+
+            cursor = end;
+        }
+
+        if (cursor < content.Length)
+            sb.Append(content, cursor, content.Length - cursor);
+
+        return sb.ToString();
     }
 
     private static string? ExtractObjectDict(string pdfLatin, int objId)

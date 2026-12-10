@@ -40,10 +40,12 @@ public partial class ExportPdfViewModel : ObservableObject
     public int TotalSheets { get; }
     public int CurrentSheetNumber { get; }
 
-    public string AllSheetsLabel => $"Tất cả các tờ ({TotalSheets} tờ)";
-    public string CurrentSheetLabel => $"Chỉ tờ đang xem (Tờ {CurrentSheetNumber} / {TotalSheets})";
+    public string AllSheetsLabel => $"Tất cả ({TotalSheets} tờ)";
+    public string CurrentSheetLabel => $"Tờ đang xem ({CurrentSheetNumber} / {TotalSheets})";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StandardValue))]
+    [NotifyPropertyChangedFor(nameof(IsPdfX1aSelected))]
     [NotifyPropertyChangedFor(nameof(IsColorSpaceSelectable))]
     [NotifyPropertyChangedFor(nameof(ShowIccSelector))]
     [NotifyPropertyChangedFor(nameof(IsCompressionSelectable))]
@@ -51,11 +53,13 @@ public partial class ExportPdfViewModel : ObservableObject
     private ChoiceItem<PdfStandard> _selectedStandard;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ColorSpaceValue))]
     [NotifyPropertyChangedFor(nameof(ShowIccSelector))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private ChoiceItem<PdfColorSpace> _selectedColorSpace;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DpiValue))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private ChoiceItem<int> _selectedDpi;
 
@@ -64,6 +68,7 @@ public partial class ExportPdfViewModel : ObservableObject
     private bool _keepOriginalImageResolution;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CompressionValue))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private ChoiceItem<PdfImageCompression> _selectedCompression;
 
@@ -72,14 +77,17 @@ public partial class ExportPdfViewModel : ObservableObject
     [ObservableProperty] private bool _includeRegistrationMarks = true;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CutLineModeValue))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private bool _includeCutLines;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CutLineModeValue))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private bool _useRedProofCutLine = true;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CutLineModeValue))]
     [NotifyPropertyChangedFor(nameof(SummaryText))]
     private bool _useSpotCutContour;
 
@@ -87,8 +95,62 @@ public partial class ExportPdfViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IccProfileDisplayLabel))]
     private string? _customCmykIccProfilePath;
 
+    public bool IsPdfX1aSelected => SelectedStandard.Value == PdfStandard.PdfX1a;
     public bool IsColorSpaceSelectable => SelectedStandard.Value != PdfStandard.PdfX1a;
     public bool IsCompressionSelectable => SelectedStandard.Value != PdfStandard.PdfX1a;
+
+    public PdfStandard StandardValue
+    {
+        get => SelectedStandard.Value;
+        set
+        {
+            var match = StandardOptions.FirstOrDefault(o => o.Value == value);
+            if (match != null) SelectedStandard = match;
+        }
+    }
+
+    public PdfColorSpace ColorSpaceValue
+    {
+        get => SelectedColorSpace.Value;
+        set
+        {
+            var match = ColorSpaceOptions.FirstOrDefault(o => o.Value == value);
+            if (match != null) SelectedColorSpace = match;
+        }
+    }
+
+    public int DpiValue
+    {
+        get => SelectedDpi.Value;
+        set
+        {
+            var match = DpiOptions.FirstOrDefault(o => o.Value == value);
+            if (match != null) SelectedDpi = match;
+        }
+    }
+
+    public PdfImageCompression CompressionValue
+    {
+        get => SelectedCompression.Value;
+        set
+        {
+            var match = CompressionOptions.FirstOrDefault(o => o.Value == value);
+            if (match != null) SelectedCompression = match;
+        }
+    }
+
+    public PdfCutLineMode CutLineModeValue
+    {
+        get => !IncludeCutLines
+            ? PdfCutLineMode.None
+            : (UseSpotCutContour ? PdfCutLineMode.SpotCutContour : PdfCutLineMode.RedProof);
+        set
+        {
+            IncludeCutLines = value != PdfCutLineMode.None;
+            UseSpotCutContour = value == PdfCutLineMode.SpotCutContour;
+            UseRedProofCutLine = value != PdfCutLineMode.SpotCutContour;
+        }
+    }
 
     public bool ShowIccSelector =>
         SelectedStandard.Value != PdfStandard.Pdf14 ||
@@ -96,8 +158,8 @@ public partial class ExportPdfViewModel : ObservableObject
 
     public string IccProfileDisplayLabel =>
         !string.IsNullOrWhiteSpace(CustomCmykIccProfilePath) && File.Exists(CustomCmykIccProfilePath)
-            ? $"ICC riêng: {Path.GetFileName(CustomCmykIccProfilePath)}"
-            : $"Mặc định hệ thống: {IccColorConverter.GetDisplayProfileName(null)}";
+            ? Path.GetFileName(CustomCmykIccProfilePath)
+            : IccColorConverter.GetDisplayProfileName(null);
 
     public string SummaryText
     {

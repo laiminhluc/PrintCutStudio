@@ -7,7 +7,6 @@ using PrintCutStudio.Core.Models;
 using PrintCutStudio.Core.Services;
 using PrintCutStudio.Drivers.Export;
 using SkiaSharp;
-using Svg.Skia;
 
 namespace PrintCutStudio.App.Services;
 
@@ -20,6 +19,15 @@ public sealed class ImportedDesignPackage : IDisposable
     public required int ContourPixelHeight { get; init; }
     public BitmapSource? Thumbnail { get; init; }
 
+    /// <summary>
+    /// Native vector Spot CutContour paths extracted directly from a customer PDF (in mm at BaseWidth/BaseHeight).
+    /// Used automatically when ShapeMode == AutoDetect without going through raster tracing.
+    /// </summary>
+    public List<CutPolyline>? EmbeddedPdfCutContoursMm { get; init; }
+    public string? EmbeddedPdfSpotName { get; init; }
+    public double EmbeddedPdfContourBaseWidthMm { get; init; }
+    public double EmbeddedPdfContourBaseHeightMm { get; init; }
+
     public ImportedDesignPackage Clone() => new()
     {
         Design = Design.Clone(),
@@ -27,7 +35,11 @@ public sealed class ImportedDesignPackage : IDisposable
         ContourPixelBuffer = (byte[])ContourPixelBuffer.Clone(),
         ContourPixelWidth = ContourPixelWidth,
         ContourPixelHeight = ContourPixelHeight,
-        Thumbnail = Thumbnail
+        Thumbnail = Thumbnail,
+        EmbeddedPdfCutContoursMm = EmbeddedPdfCutContoursMm?.Select(c => c.Clone()).ToList(),
+        EmbeddedPdfSpotName = EmbeddedPdfSpotName,
+        EmbeddedPdfContourBaseWidthMm = EmbeddedPdfContourBaseWidthMm,
+        EmbeddedPdfContourBaseHeightMm = EmbeddedPdfContourBaseHeightMm
     };
 
     public void Dispose()
@@ -37,7 +49,7 @@ public sealed class ImportedDesignPackage : IDisposable
 }
 
 /// <summary>
-/// Imports customer artwork in PNG, JPG/JPEG/BMP, SVG, and PDF formats into ready-to-contour,
+/// Imports customer artwork in Bitmap (PNG, JPG/JPEG, BMP, WEBP) and PDF formats into ready-to-contour,
 /// ready-to-nest StickerDesign packages with high-res SkiaSharp render assets and fast working contour buffers.
 /// </summary>
 public static class DesignImportService
@@ -54,10 +66,9 @@ public static class DesignImportService
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
         return ext switch
         {
-            ".svg" => new[] { ImportSvg(filePath) },
             ".pdf" => ImportPdf(filePath),
             ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp" => new[] { ImportBitmapFile(filePath, ext.TrimStart('.').ToUpperInvariant()) },
-            _ => throw new NotSupportedException($"Định dạng '{ext}' chưa được hỗ trợ. Hỗ trợ: PNG, JPG, SVG, PDF.")
+            _ => throw new NotSupportedException($"Định dạng '{ext}' không được hỗ trợ. Ứng dụng chỉ hỗ trợ ảnh Bitmap (PNG, JPG, BMP, WEBP) và PDF.")
         };
     }
 
@@ -65,28 +76,55 @@ public static class DesignImportService
     {
         ArgumentNullException.ThrowIfNull(package);
         var d = package.Design;
-        var opts = new AutoContourOptions(
-            OffsetMm: d.ContourOffsetMm,
-            Smoothness: d.ContourSmoothness,
-            BackgroundThreshold: d.BackgroundThreshold,
-            IncludeInnerHoles: d.IncludeInnerHoles,
-            ShapeMode: d.ShapeMode,
-            CornerRadiusMm: d.CornerRadiusMm);
 
-        var gen = AutoContourEngine.GenerateContoursWithInfo(
-            package.ContourPixelBuffer,
-            package.ContourPixelWidth,
-            package.ContourPixelHeight,
-            d.WidthMm,
-            d.HeightMm,
-            opts,
-            isBgra: true,
-            contourNamePrefix: d.Name);
+        if (package.EmbeddedPdfCutContoursMm is { Count: > 0 } &&
+            d.ShapeMode == ContourShapeMode.AutoDetect &&
+            d.CornerRadiusMm <= 0.02)
+        {
+            var scaledContours = ScaleContoursIfResized(
+                package.EmbeddedPdfCutContoursMm,
+                package.EmbeddedPdfContourBaseWidthMm,
+                package.EmbeddedPdfContourBaseHeightMm,
+                d.WidthMm,
+                d.HeightMm);
 
-        d.CutContoursMm = gen.Contours;
-        d.DetectedShape = gen.DetectedShape;
-        d.DetectedCornerRadiusMm = gen.DetectedCornerRadiusMm;
-        d.DetectedShapeLabel = gen.ShapeLabel;
+            d.CutContoursMm = AutoContourEngine.OffsetContoursMm(
+                scaledContours,
+                d.ContourOffsetMm,
+                d.ContourSmoothness,
+                d.IncludeInnerHoles,
+                d.Name);
+            d.DetectedShape = ContourShapeMode.Freeform;
+            d.DetectedCornerRadiusMm = 0.0;
+            int bezierNodes = d.CutContoursMm.Sum(c => c.VectorNodeCount);
+            string spotLabel = string.IsNullOrWhiteSpace(package.EmbeddedPdfSpotName) ? "CutContour" : package.EmbeddedPdfSpotName;
+            d.DetectedShapeLabel = $"Đường bế Spot gốc từ PDF ({spotLabel}) · {bezierNodes} node";
+        }
+        else
+        {
+            var opts = new AutoContourOptions(
+                OffsetMm: d.ContourOffsetMm,
+                Smoothness: d.ContourSmoothness,
+                BackgroundThreshold: d.BackgroundThreshold,
+                IncludeInnerHoles: d.IncludeInnerHoles,
+                ShapeMode: d.ShapeMode,
+                CornerRadiusMm: d.CornerRadiusMm);
+
+            var gen = AutoContourEngine.GenerateContoursWithInfo(
+                package.ContourPixelBuffer,
+                package.ContourPixelWidth,
+                package.ContourPixelHeight,
+                d.WidthMm,
+                d.HeightMm,
+                opts,
+                isBgra: true,
+                contourNamePrefix: d.Name);
+
+            d.CutContoursMm = gen.Contours;
+            d.DetectedShape = gen.DetectedShape;
+            d.DetectedCornerRadiusMm = gen.DetectedCornerRadiusMm;
+            d.DetectedShapeLabel = gen.ShapeLabel;
+        }
 
         var (opaqueMask, maskW, maskH) = AutoContourEngine.BuildCompactOpaquePixelMask(
             package.ContourPixelBuffer,
@@ -104,12 +142,89 @@ public static class DesignImportService
             package.ContourPixelHeight);
     }
 
+    private static List<CutPolyline> ScaleContoursIfResized(
+        IReadOnlyList<CutPolyline> contours,
+        double baseWidthMm,
+        double baseHeightMm,
+        double targetWidthMm,
+        double targetHeightMm)
+    {
+        if (baseWidthMm <= 0.1 || baseHeightMm <= 0.1)
+            return contours.Select(c => c.Clone()).ToList();
+
+        double sx = targetWidthMm / baseWidthMm;
+        double sy = targetHeightMm / baseHeightMm;
+        if (Math.Abs(sx - 1.0) <= 1e-4 && Math.Abs(sy - 1.0) <= 1e-4)
+            return contours.Select(c => c.Clone()).ToList();
+
+        var scaled = new List<CutPolyline>(contours.Count);
+        foreach (var c in contours)
+        {
+            var copy = new CutPolyline
+            {
+                Name = c.Name,
+                LayerName = c.LayerName,
+                IsClosed = c.IsClosed,
+                IsVisible = c.IsVisible,
+                Points = c.Points.Select(p => new PointMm(p.X * sx, p.Y * sy)).ToList(),
+                BezierStart = new PointMm(c.BezierStart.X * sx, c.BezierStart.Y * sy),
+                BezierSegments = c.BezierSegments?.Select(seg => seg.Transform(p => new PointMm(p.X * sx, p.Y * sy))).ToList()
+            };
+            scaled.Add(copy);
+        }
+        return scaled;
+    }
+
+    public static ImportedDesignPackage ImportDecodedBitmap(
+        SKBitmap sourceBitmap,
+        string displayName,
+        string fileType = "PNG",
+        double? sourceDpi = null,
+        byte[]? originalJpegBytes = null,
+        bool originalJpegIsCmyk = false,
+        string sourceFilePath = "")
+    {
+        ArgumentNullException.ThrowIfNull(sourceBitmap);
+        var highRes = ConvertToStandardBgra(sourceBitmap);
+
+        double effectiveDpi = sourceDpi is >= 36.0 and <= 2400.0 ? sourceDpi.Value : DefaultBitmapDpi;
+        double widthMm = Math.Round(highRes.Width * 25.4 / effectiveDpi, 1);
+        double heightMm = Math.Round(highRes.Height * 25.4 / effectiveDpi, 1);
+        if (sourceDpi == null)
+        {
+            NormalizeDefaultSizeIfExtreme(ref widthMm, ref heightMm, highRes.Width, highRes.Height);
+        }
+        else
+        {
+            widthMm = Math.Max(5.0, widthMm);
+            heightMm = Math.Max(5.0, heightMm);
+        }
+
+        var design = new StickerDesign
+        {
+            Name = string.IsNullOrWhiteSpace(displayName) ? "Clipboard" : displayName.Trim(),
+            SourceFilePath = sourceFilePath,
+            FileType = string.IsNullOrWhiteSpace(fileType) ? "PNG" : fileType.ToUpperInvariant(),
+            WidthMm = widthMm,
+            HeightMm = heightMm,
+            NaturalAspectRatio = (double)highRes.Width / Math.Max(1, highRes.Height),
+            Quantity = 1
+        };
+
+        var renderAsset = new ArtworkRenderAsset
+        {
+            Bitmap = highRes,
+            OriginalJpegBytes = originalJpegBytes,
+            OriginalJpegIsCmyk = originalJpegIsCmyk
+        };
+
+        return FinalizePackage(design, renderAsset, highRes);
+    }
+
     private static ImportedDesignPackage ImportBitmapFile(string filePath, string fileType)
     {
         using var decoded = SKBitmap.Decode(filePath)
             ?? throw new InvalidOperationException($"Không thể giải mã ảnh '{Path.GetFileName(filePath)}'.");
-
-        var highRes = ConvertToStandardBgra(decoded);
 
         // Preserve original JPEG bytes for zero-loss DCTDecode passthrough (including original CMYK JPEGs!)
         byte[]? origJpegBytes = null;
@@ -121,7 +236,7 @@ public static class DesignImportService
             {
                 byte[] raw = File.ReadAllBytes(filePath);
                 var jpegInfo = IccColorConverter.InspectJpegHeader(raw);
-                if (jpegInfo.IsValidJpeg && jpegInfo.Width == highRes.Width && jpegInfo.Height == highRes.Height)
+                if (jpegInfo.IsValidJpeg && jpegInfo.Width == decoded.Width && jpegInfo.Height == decoded.Height)
                 {
                     origJpegBytes = raw;
                     origJpegIsCmyk = jpegInfo.IsCmyk;
@@ -133,81 +248,14 @@ public static class DesignImportService
             }
         }
 
-        // Compute sensible physical print size (default 300 DPI; clamp extreme pixel-only web images to 60mm)
-        double widthMm = Math.Round(highRes.Width * 25.4 / DefaultBitmapDpi, 1);
-        double heightMm = Math.Round(highRes.Height * 25.4 / DefaultBitmapDpi, 1);
-        NormalizeDefaultSizeIfExtreme(ref widthMm, ref heightMm, highRes.Width, highRes.Height);
-
-        var design = new StickerDesign
-        {
-            Name = Path.GetFileNameWithoutExtension(filePath),
-            SourceFilePath = filePath,
-            FileType = fileType,
-            WidthMm = widthMm,
-            HeightMm = heightMm,
-            NaturalAspectRatio = (double)highRes.Width / Math.Max(1, highRes.Height),
-            Quantity = 1
-        };
-
-        var renderAsset = new ArtworkRenderAsset
-        {
-            Bitmap = highRes,
-            OriginalJpegBytes = origJpegBytes,
-            OriginalJpegIsCmyk = origJpegIsCmyk
-        };
-
-        return FinalizePackage(design, renderAsset, highRes);
-    }
-
-    private static ImportedDesignPackage ImportSvg(string filePath)
-    {
-        byte[] svgBytes = File.ReadAllBytes(filePath);
-        using var svg = new SKSvg();
-        using var ms = new MemoryStream(svgBytes);
-        var loadedPic = svg.Load(ms)
-            ?? throw new InvalidOperationException($"Không thể đọc file SVG '{Path.GetFileName(filePath)}'.");
-
-        var cull = loadedPic.CullRect;
-        if (cull.Width <= 0 || cull.Height <= 0)
-            throw new InvalidOperationException("File SVG không có vùng vẽ hợp lệ (CullRect rỗng).");
-
-        // Record a detached SKPicture so disposing SKSvg never invalidates the render asset
-        using var recorder = new SKPictureRecorder();
-        var recordCanvas = recorder.BeginRecording(new SKRect(0, 0, cull.Width, cull.Height));
-        recordCanvas.Translate(-cull.Left, -cull.Top);
-        recordCanvas.DrawPicture(loadedPic);
-        var detachedPicture = recorder.EndRecording();
-
-        // Standard CSS SVG DPI is 96 px/inch -> mm
-        double widthMm = Math.Round(cull.Width * 25.4 / 96.0, 1);
-        double heightMm = Math.Round(cull.Height * 25.4 / 96.0, 1);
-        NormalizeDefaultSizeIfExtreme(ref widthMm, ref heightMm, cull.Width, cull.Height);
-
-        // Rasterize working bitmap at high resolution for contour extraction & thumbnail
-        double scale = Math.Min(1200.0 / Math.Max(cull.Width, cull.Height), 4.0);
-        int pxW = Math.Clamp((int)Math.Round(cull.Width * scale), 64, 1400);
-        int pxH = Math.Clamp((int)Math.Round(cull.Height * scale), 64, 1400);
-
-        var rasterBitmap = new SKBitmap(new SKImageInfo(pxW, pxH, SKColorType.Bgra8888, SKAlphaType.Premul));
-        using (var canvas = new SKCanvas(rasterBitmap))
-        {
-            canvas.Clear(SKColors.Transparent);
-            canvas.Scale(pxW / cull.Width, pxH / cull.Height);
-            canvas.DrawPicture(detachedPicture);
-        }
-
-        var design = new StickerDesign
-        {
-            Name = Path.GetFileNameWithoutExtension(filePath),
-            SourceFilePath = filePath,
-            FileType = "SVG",
-            WidthMm = widthMm,
-            HeightMm = heightMm,
-            NaturalAspectRatio = cull.Width / Math.Max(0.01, cull.Height),
-            Quantity = 1
-        };
-
-        return FinalizePackage(design, new ArtworkRenderAsset { VectorPicture = detachedPicture, Bitmap = rasterBitmap, OriginalSvgBytes = svgBytes }, rasterBitmap);
+        return ImportDecodedBitmap(
+            decoded,
+            Path.GetFileNameWithoutExtension(filePath),
+            fileType,
+            sourceDpi: null,
+            originalJpegBytes: origJpegBytes,
+            originalJpegIsCmyk: origJpegIsCmyk,
+            sourceFilePath: filePath);
     }
 
     private static IReadOnlyList<ImportedDesignPackage> ImportPdf(string filePath)
@@ -225,15 +273,19 @@ public static class DesignImportService
         for (int p = 0; p < pagesToImport; p++)
         {
             var pageSizePt = Conversion.GetPageSize(pdfBytes, page: p);
-            double widthMm = Math.Round(pageSizePt.Width * 25.4 / 72.0, 1);
-            double heightMm = Math.Round(pageSizePt.Height * 25.4 / 72.0, 1);
+            double widthMm = Math.Max(5.0, Math.Round(pageSizePt.Width * 25.4 / 72.0, 1));
+            double heightMm = Math.Max(5.0, Math.Round(pageSizePt.Height * 25.4 / 72.0, 1));
+
+            // Detect native Spot CutContour paths directly from PDF vector streams and strip them from print preview/export
+            var spotRes = PdfSpotCutContourExtractor.ExtractAndStripSpotCutContours(pdfBytes, p, widthMm, heightMm);
+            byte[] renderSourcePdf = spotRes.CleanPrintPdfBytes is { Length: > 0 } ? spotRes.CleanPrintPdfBytes : pdfBytes;
 
             // Render sharp 400 DPI preview/contour bitmap (capped safely at 3600px) while keeping original PDF vector bytes intact for export!
             double maxIn = Math.Max(pageSizePt.Width, pageSizePt.Height) / 72.0;
             int previewDpi = Math.Clamp((int)Math.Floor(3600.0 / Math.Max(0.5, maxIn)), 300, 400);
 
             using var rendered = Conversion.ToImage(
-                pdfBytes,
+                renderSourcePdf,
                 page: p,
                 options: new PDFtoImage.RenderOptions(Dpi: previewDpi, BackgroundColor: SKColors.Transparent));
 
@@ -245,8 +297,8 @@ public static class DesignImportService
                 Name = name,
                 SourceFilePath = filePath,
                 FileType = "PDF",
-                WidthMm = Math.Max(5.0, widthMm),
-                HeightMm = Math.Max(5.0, heightMm),
+                WidthMm = widthMm,
+                HeightMm = heightMm,
                 NaturalAspectRatio = Math.Max(0.01, pageSizePt.Width / Math.Max(0.01, pageSizePt.Height)),
                 Quantity = 1
             };
@@ -255,18 +307,28 @@ public static class DesignImportService
             {
                 Bitmap = highRes,
                 OriginalPdfBytes = pdfBytes,
+                CleanPrintPdfBytes = spotRes.CleanPrintPdfBytes,
                 OriginalPdfPageIndex = p,
                 OriginalPdfWidthPt = pageSizePt.Width,
                 OriginalPdfHeightPt = pageSizePt.Height
             };
 
-            results.Add(FinalizePackage(design, renderAsset, highRes));
+            List<CutPolyline>? embeddedContours = spotRes.ExtractedContoursMm.Count > 0 ? spotRes.ExtractedContoursMm : null;
+            string? embeddedSpotName = embeddedContours != null ? spotRes.DetectedSpotName : null;
+            results.Add(FinalizePackage(design, renderAsset, highRes, embeddedContours, embeddedSpotName, widthMm, heightMm));
         }
 
         return results;
     }
 
-    private static ImportedDesignPackage FinalizePackage(StickerDesign design, ArtworkRenderAsset asset, SKBitmap sourceBitmap)
+    private static ImportedDesignPackage FinalizePackage(
+        StickerDesign design,
+        ArtworkRenderAsset asset,
+        SKBitmap sourceBitmap,
+        List<CutPolyline>? embeddedPdfCutContoursMm = null,
+        string? embeddedPdfSpotName = null,
+        double embeddedBaseWidthMm = 0,
+        double embeddedBaseHeightMm = 0)
     {
         var (buf, cw, ch) = BuildContourBuffer(sourceBitmap);
         var thumb = CreateWpfThumbnail(sourceBitmap, 52);
@@ -278,7 +340,11 @@ public static class DesignImportService
             ContourPixelBuffer = buf,
             ContourPixelWidth = cw,
             ContourPixelHeight = ch,
-            Thumbnail = thumb
+            Thumbnail = thumb,
+            EmbeddedPdfCutContoursMm = embeddedPdfCutContoursMm,
+            EmbeddedPdfSpotName = embeddedPdfSpotName,
+            EmbeddedPdfContourBaseWidthMm = embeddedBaseWidthMm,
+            EmbeddedPdfContourBaseHeightMm = embeddedBaseHeightMm
         };
 
         RecomputeContours(package);
@@ -304,6 +370,9 @@ public static class DesignImportService
 
         ArtworkRenderAsset asset;
         SKBitmap sourceBitmap;
+        List<CutPolyline>? embeddedContours = null;
+        string? embeddedSpotName = null;
+        double embeddedBaseW = 0, embeddedBaseH = 0;
 
         if (ext == ".pdf")
         {
@@ -313,8 +382,13 @@ public static class DesignImportService
             double maxIn = Math.Max(pageSizePt.Width, pageSizePt.Height) / 72.0;
             int previewDpi = Math.Clamp((int)Math.Floor(3600.0 / Math.Max(0.5, maxIn)), 300, 400);
 
+            double baseW = Math.Max(5.0, savedDesign.WidthMm);
+            double baseH = Math.Max(5.0, savedDesign.HeightMm);
+            var spotRes = PdfSpotCutContourExtractor.ExtractAndStripSpotCutContours(assetBytes, safePage, baseW, baseH);
+            byte[] renderSourcePdf = spotRes.CleanPrintPdfBytes is { Length: > 0 } ? spotRes.CleanPrintPdfBytes : assetBytes;
+
             using var rendered = Conversion.ToImage(
-                assetBytes,
+                renderSourcePdf,
                 page: safePage,
                 options: new PDFtoImage.RenderOptions(Dpi: previewDpi, BackgroundColor: SKColors.Transparent));
 
@@ -323,41 +397,23 @@ public static class DesignImportService
             {
                 Bitmap = sourceBitmap,
                 OriginalPdfBytes = assetBytes,
+                CleanPrintPdfBytes = spotRes.CleanPrintPdfBytes,
                 OriginalPdfPageIndex = safePage,
                 OriginalPdfWidthPt = pageSizePt.Width,
                 OriginalPdfHeightPt = pageSizePt.Height
             };
+
+            if (spotRes.ExtractedContoursMm.Count > 0)
+            {
+                embeddedContours = spotRes.ExtractedContoursMm;
+                embeddedSpotName = spotRes.DetectedSpotName;
+                embeddedBaseW = baseW;
+                embeddedBaseH = baseH;
+            }
         }
         else if (ext == ".svg")
         {
-            using var svg = new SKSvg();
-            using var ms = new MemoryStream(assetBytes);
-            var loadedPic = svg.Load(ms)
-                ?? throw new InvalidOperationException($"Không thể giải mã SVG cho tem '{savedDesign.Name}'.");
-            var cull = loadedPic.CullRect;
-            using var recorder = new SKPictureRecorder();
-            var recordCanvas = recorder.BeginRecording(new SKRect(0, 0, Math.Max(1, cull.Width), Math.Max(1, cull.Height)));
-            recordCanvas.Translate(-cull.Left, -cull.Top);
-            recordCanvas.DrawPicture(loadedPic);
-            var detachedPicture = recorder.EndRecording();
-
-            double scale = Math.Min(1200.0 / Math.Max(1f, Math.Max(cull.Width, cull.Height)), 4.0);
-            int pxW = Math.Clamp((int)Math.Round(cull.Width * scale), 64, 1400);
-            int pxH = Math.Clamp((int)Math.Round(cull.Height * scale), 64, 1400);
-            sourceBitmap = new SKBitmap(new SKImageInfo(pxW, pxH, SKColorType.Bgra8888, SKAlphaType.Premul));
-            using (var canvas = new SKCanvas(sourceBitmap))
-            {
-                canvas.Clear(SKColors.Transparent);
-                canvas.Scale(pxW / Math.Max(1f, cull.Width), pxH / Math.Max(1f, cull.Height));
-                canvas.DrawPicture(detachedPicture);
-            }
-
-            asset = new ArtworkRenderAsset
-            {
-                VectorPicture = detachedPicture,
-                Bitmap = sourceBitmap,
-                OriginalSvgBytes = assetBytes
-            };
+            throw new NotSupportedException($"Định dạng SVG đã ngừng hỗ trợ (tem '{savedDesign.Name}'). Ứng dụng hiện chỉ hỗ trợ ảnh Bitmap (PNG/JPG/BMP/WEBP) và PDF.");
         }
         else
         {
@@ -404,7 +460,11 @@ public static class DesignImportService
             ContourPixelBuffer = buf,
             ContourPixelWidth = cw,
             ContourPixelHeight = ch,
-            Thumbnail = thumb
+            Thumbnail = thumb,
+            EmbeddedPdfCutContoursMm = embeddedContours,
+            EmbeddedPdfSpotName = embeddedSpotName,
+            EmbeddedPdfContourBaseWidthMm = embeddedBaseW,
+            EmbeddedPdfContourBaseHeightMm = embeddedBaseH
         };
     }
 

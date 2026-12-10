@@ -29,7 +29,7 @@
                 <TextBlock DockPanel.Dock="Top" Text="Danh sách máy cắt" Style="{StaticResource SectionHeader}"/>
 
                 <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-                    <Button Content="⧉ Nhân bản máy đang chọn (tự tăng IP)"
+                    <Button Content="⧉ Nhân bản máy đang chọn"
                             Command="{Binding CloneSelectedProfileCommand}"
                             IsEnabled="{Binding HasSelectedProfile}"
                             ToolTip="Copy toàn bộ cấu hình .PLT, kiểu bon, nhóm &amp; khổ cắt sang máy mới và tự động tăng số đuôi IP +1"
@@ -149,7 +149,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
-                            <TextBlock Text="Máy in USB (Windows RAW Printer)" Style="{StaticResource FieldLabel}"/>
+                            <TextBlock Text="Máy in USB" Style="{StaticResource FieldLabel}" ToolTip="Gửi lệnh cắt trực tiếp qua hàng đợi máy in USB (Windows RAW)."/>
                             <ComboBox ItemsSource="{Binding AvailablePrinters}" Text="{Binding WindowsPrinterName}" IsEditable="True"/>
                         </StackPanel>
                         <Button Grid.Column="2" Content="Test máy in" Command="{Binding TestConnectionCommand}" VerticalAlignment="Bottom"/>
@@ -163,9 +163,9 @@
 
                     <!-- Portrait Sheet Feed Orientation & 2D Max Cutting Dimensions -->
                     <StackPanel>
-                        <TextBlock Text="Chiều nạp khổ dọc (khi Cao &gt; Rộng, vd: 320×420 mm)"
+                        <TextBlock Text="Chiều nạp khổ dọc"
                                    Style="{StaticResource FieldLabel}"
-                                   ToolTip="Với máy kéo tờ ngang như K8 Pro / B13 Plus (cạnh dài trục X, cạnh ngắn trục Y), tùy chọn này tự xoay lệnh cắt 270° để giữ nguyên bố cục trên Canvas và file in PDF."/>
+                                   ToolTip="Áp dụng khi Cao > Rộng (ví dụ 320×420 mm). Với máy kéo tờ ngang như K8 Pro / B13 Plus, tùy chọn này tự xoay lệnh cắt 270° để giữ nguyên bố cục trên Canvas và file in PDF."/>
                         <ComboBox ItemsSource="{Binding PortraitFeedModeOptions}"
                                   DisplayMemberPath="Label"
                                   SelectedValuePath="Value"
@@ -214,7 +214,7 @@
                                     Padding="9,4"
                                     FontSize="11.5"/>
                             <StackPanel Margin="0,0,8,0">
-                                <TextBlock Text="Bon tròn (4 chấm tròn đen Ø5mm)" FontWeight="SemiBold" FontSize="12"/>
+                                <TextBlock Text="Bon tròn (Ø5mm)" FontWeight="SemiBold" FontSize="12"/>
                                 <TextBlock Text="{Binding CircleMarkStatusText}" Foreground="{DynamicResource TextSecondary}" FontSize="11.5" Margin="0,2,0,0"/>
                             </StackPanel>
                         </DockPanel>
@@ -234,7 +234,7 @@
                                     Padding="9,4"
                                     FontSize="11.5"/>
                             <StackPanel Margin="0,0,8,0">
-                                <TextBlock Text="Bon góc chữ L (4 góc chữ L)" FontWeight="SemiBold" FontSize="12"/>
+                                <TextBlock Text="Bon góc chữ L" FontWeight="SemiBold" FontSize="12"/>
                                 <TextBlock Text="{Binding CornerLMarkStatusText}" Foreground="{DynamicResource TextSecondary}" FontSize="11.5" Margin="0,2,0,0"/>
                             </StackPanel>
                         </DockPanel>

@@ -157,6 +157,10 @@ internal static class NativePdfWriter
 
                 var (a, b, c, d, e, f) = ComputeUnitPlacementMatrixPt(paper, pl);
                 content.Append("q ");
+                if (pl.ArtworkClipPathsMm is { Count: > 0 })
+                {
+                    AppendPolygonClipPath(content, paper, pl.ArtworkClipPathsMm);
+                }
                 if (sheet.ClipArtworkToCutBounds)
                 {
                     var (cMinX, cMinY, cMaxX, cMaxY) = pl.GetCutBoundsMm();
@@ -318,7 +322,7 @@ internal static class NativePdfWriter
                         continue;
 
                     // If source is original PDF, render directly via PDFium at exact target DPI for razor-sharp PDF/X-1a!
-                    if (asset.OriginalPdfBytes != null && asset.OriginalPdfBytes.Length > 0)
+                    if (asset.EffectivePrintPdfBytes is { Length: > 0 })
                     {
                         using var pdfPageBmp = RenderPdfPageAtTargetSize(asset, pl.ArtworkWidthMm, pl.ArtworkHeightMm, dpi);
                         if (pdfPageBmp != null)
@@ -381,7 +385,8 @@ internal static class NativePdfWriter
 
     private static SKBitmap? RenderPdfPageAtTargetSize(ArtworkRenderAsset asset, double widthMm, double heightMm, int dpi)
     {
-        if (asset.OriginalPdfBytes == null || asset.OriginalPdfBytes.Length == 0)
+        byte[]? pdfBytes = asset.EffectivePrintPdfBytes;
+        if (pdfBytes == null || pdfBytes.Length == 0)
             return null;
 
         try
@@ -391,7 +396,7 @@ internal static class NativePdfWriter
             double scaleFactor = Math.Max(widthMm / origWMm, heightMm / origHMm);
             int effectiveDpi = Math.Clamp((int)Math.Ceiling(dpi * Math.Max(1.0, scaleFactor)), dpi, 1200);
             return PDFtoImage.Conversion.ToImage(
-                asset.OriginalPdfBytes,
+                pdfBytes,
                 page: asset.OriginalPdfPageIndex,
                 options: new PDFtoImage.RenderOptions(Dpi: effectiveDpi, BackgroundColor: SKColors.Transparent));
         }
@@ -544,6 +549,34 @@ internal static class NativePdfWriter
     /// Appends crisp 100% vector registration marks to a PDF content stream (Y-up points).
     /// Uses pure 100% K-only CMYK (0 0 0 1 k) when useCmyk=true so laser/digital presses print razor-sharp black marks.
     /// </summary>
+    internal static void AppendPolygonClipPath(
+        StringBuilder sb,
+        PaperSheet paper,
+        IReadOnlyList<List<PointMm>> polygons)
+    {
+        bool any = false;
+        foreach (var poly in polygons)
+        {
+            if (poly.Count < 3)
+                continue;
+
+            double x0 = (paper.MarginLeftMm + poly[0].X) * PointsPerMm;
+            double y0 = (paper.MarginBottomMm + poly[0].Y) * PointsPerMm;
+            sb.Append(Fmt(x0)).Append(' ').Append(Fmt(y0)).Append(" m ");
+            for (int k = 1; k < poly.Count; k++)
+            {
+                double x = (paper.MarginLeftMm + poly[k].X) * PointsPerMm;
+                double y = (paper.MarginBottomMm + poly[k].Y) * PointsPerMm;
+                sb.Append(Fmt(x)).Append(' ').Append(Fmt(y)).Append(" l ");
+            }
+            sb.Append("h ");
+            any = true;
+        }
+
+        if (any)
+            sb.Append("W n ");
+    }
+
     public static void AppendVectorRegistrationMarks(
         StringBuilder sb,
         PaperSheet paper,

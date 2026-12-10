@@ -10,6 +10,7 @@
     <RollForward>Major</RollForward>
     <AssemblyTitle>PrintCutStudio</AssemblyTitle>
     <Product>PrintCutStudio</Product>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,7 +22,10 @@
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.3.2" />
     <PackageReference Include="PDFtoImage" Version="4.0.1" />
     <PackageReference Include="SkiaSharp.Views.WPF" Version="2.88.9" />
-    <PackageReference Include="Svg.Skia" Version="2.0.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\AppIcon.ico" />
   </ItemGroup>
 
   <ItemGroup>

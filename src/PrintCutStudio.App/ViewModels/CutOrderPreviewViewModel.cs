@@ -111,25 +111,25 @@ public partial class CutOrderPreviewViewModel : ObservableObject
 
     public IReadOnlyList<ModeOption> ModeOptions { get; } = new[]
     {
-        new ModeOption(CutOrderMode.ReduceFeed, "Giảm kéo giấy (Reduce Feed — Khuyên dùng)"),
-        new ModeOption(CutOrderMode.StripMode, "Cắt theo dải băng (Strip Mode)"),
-        new ModeOption(CutOrderMode.ReduceTravel, "Giảm đường chạy không tải (Reduce Travel)"),
-        new ModeOption(CutOrderMode.None, "Không tối ưu (None — Hàng 1 chiều từ đầu tờ)")
+        new ModeOption(CutOrderMode.ReduceFeed, "Giảm kéo giấy"),
+        new ModeOption(CutOrderMode.StripMode, "Cắt theo dải băng"),
+        new ModeOption(CutOrderMode.ReduceTravel, "Giảm chạy không tải"),
+        new ModeOption(CutOrderMode.None, "Không sắp xếp")
     };
 
     public IReadOnlyList<CornerOption> CornerOptions { get; } = new[]
     {
-        new CornerOption(CutStartCorner.LeadingHome, "Dưới - Phải · Đầu tờ / Home (X=0, Y=0)"),
-        new CornerOption(CutStartCorner.LeadingFar, "Dưới - Trái · Đầu tờ (X=0, Y=max)"),
-        new CornerOption(CutStartCorner.TrailingHome, "Trên - Phải · Cuối tờ (X=max, Y=0)"),
-        new CornerOption(CutStartCorner.TrailingFar, "Trên - Trái · Cuối tờ (X=max, Y=max)")
+        new CornerOption(CutStartCorner.LeadingHome, "Dưới - Phải (Đầu tờ / Home)"),
+        new CornerOption(CutStartCorner.LeadingFar, "Dưới - Trái (Đầu tờ)"),
+        new CornerOption(CutStartCorner.TrailingHome, "Trên - Phải (Cuối tờ)"),
+        new CornerOption(CutStartCorner.TrailingFar, "Trên - Trái (Cuối tờ)")
     };
 
     public IReadOnlyList<PassOption> PassOptions { get; } = new[]
     {
-        new PassOption(1, "1 lượt (Decal chuẩn)"),
-        new PassOption(2, "2 lượt (Giấy dày / cán màng)"),
-        new PassOption(3, "3 lượt (Bìa cứng)")
+        new PassOption(1, "1 lượt"),
+        new PassOption(2, "2 lượt"),
+        new PassOption(3, "3 lượt")
     };
 
     public IReadOnlyList<SpeedOption> SpeedOptions { get; } = new[]
@@ -152,14 +152,24 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsStripModeSelected))]
     private CutOrderMode _selectedMode;
 
-    [ObservableProperty] private CutStartCorner _selectedStartCorner;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasCustomStartCorner))]
+    [NotifyPropertyChangedFor(nameof(StartCornerShortLabel))]
+    private CutStartCorner _selectedStartCorner;
     [ObservableProperty] private double _stripWidthMm;
     [ObservableProperty] private bool _cutInnerHolesFirst;
     [ObservableProperty] private bool _optimizeClosedStartPoint;
-    [ObservableProperty] private int _cutPasses;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsCutPass1))]
+    [NotifyPropertyChangedFor(nameof(IsCutPass2))]
+    [NotifyPropertyChangedFor(nameof(IsCutPass3))]
+    [NotifyPropertyChangedFor(nameof(HasCutPassBadge))]
+    [NotifyPropertyChangedFor(nameof(CutPassBadgeText))]
+    private int _cutPasses;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SLineStatusBadgeText))]
+    [NotifyPropertyChangedFor(nameof(SLineShortChipText))]
     private bool _useSLineOrSharedForThisCut;
 
     [ObservableProperty]
@@ -172,31 +182,79 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     private int _failedMachineCount;
 
     [ObservableProperty] private string _fleetSummaryText = "0 máy được chọn";
-    [ObservableProperty] private string _lastDispatchSummary = string.Empty;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FooterStatusText))]
+    private string _lastDispatchSummary = string.Empty;
     [ObservableProperty] private bool _hasCompletedAtLeastOneBatch;
+
+    public bool HasInnerHoles { get; }
+    public bool IsCutPass1 => CutPasses == 1;
+    public bool IsCutPass2 => CutPasses == 2;
+    public bool IsCutPass3 => CutPasses == 3;
+    public bool HasCutPassBadge => CutPasses > 1;
+    public string CutPassBadgeText => $"Cắt {CutPasses} lượt";
+    public bool HasCustomStartCorner => SelectedStartCorner != CutStartCorner.LeadingHome;
+    public string StartCornerShortLabel => SelectedStartCorner switch
+    {
+        CutStartCorner.LeadingFar => "Dưới-Trái",
+        CutStartCorner.TrailingHome => "Trên-Phải",
+        CutStartCorner.TrailingFar => "Trên-Trái",
+        _ => "Dưới-Phải"
+    };
 
     public bool IsNotDispatching => !IsDispatching;
     public bool HasFailedMachines => FailedMachineCount > 0 && !IsDispatching;
-    public string RetryFailedButtonLabel => $"↻ Gửi lại {FailedMachineCount} máy lỗi";
+    public string RetryFailedButtonLabel => $"↻ Gửi lại ({FailedMachineCount})";
     public string CloseButtonLabel => HasCompletedAtLeastOneBatch ? "Đóng" : "Hủy";
     public bool HasNoMachines => AllMachines.Count == 0;
+
+    public string FooterStatusText
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(LastDispatchSummary))
+                return LastDispatchSummary;
+            int count = AllMachines.Count(m => m.IsChecked);
+            return count > 0
+                ? $"Sẵn sàng gửi tới {count} máy cắt đã chọn"
+                : "Chưa chọn máy cắt nào";
+        }
+    }
 
     public string SendButtonLabel
     {
         get
         {
             if (IsDispatching)
-                return "Đang gửi lệnh...";
+                return "Đang gửi...";
             int count = AllMachines.Count(m => m.IsChecked);
             if (count <= 0)
                 return "Chọn máy để cắt";
-            return count == 1
-                ? "Bắt đầu cắt ngay (1 máy)"
-                : $"Gửi lệnh cắt đồng loạt ({count} máy)";
+            return $"Gửi lệnh cắt ({count} máy)";
         }
     }
 
     public bool CanToggleSLineOrShared => SourceSheet != null && SourceSheet.Placements.Count > 0;
+
+    public string SLineToggleShortLabel
+        => SourceSheet?.GeneratedMode == NestingMode.GridSharedCut
+            ? "Cắt thẳng kẻ ô"
+            : "Cắt liên tục S-Line";
+
+    public string SLineShortChipText
+    {
+        get
+        {
+            if (!CanToggleSLineOrShared || SourceSheet == null)
+                return string.Empty;
+            if (!UseSLineOrSharedForThisCut)
+                return $"{SourceSheet.Placements.Sum(p => p.CutPathsMm.Count)} vòng kín";
+            int activeCount = BuildEffectiveCutJob().CutPaths.Count;
+            return SourceSheet.GeneratedMode == NestingMode.GridSharedCut
+                ? $"{activeCount} đường thẳng"
+                : $"{activeCount} nét liền";
+        }
+    }
 
     public string SLineToggleCheckboxLabel
         => SourceSheet?.GeneratedMode == NestingMode.GridSharedCut
@@ -234,12 +292,14 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsRotation180))]
     [NotifyPropertyChangedFor(nameof(IsRotation270))]
     [NotifyPropertyChangedFor(nameof(IsCustomRotationActive))]
+    [NotifyPropertyChangedFor(nameof(RotationBadgeText))]
     [NotifyPropertyChangedFor(nameof(RotationWarningBannerText))]
     private int _feedRotationCwDegrees;
 
     [ObservableProperty] private double _selectedSpeedMultiplier = 1.0;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PlayPauseButtonLabel))]
+    [NotifyPropertyChangedFor(nameof(PlayPauseShortIcon))]
     private bool _isPlaying;
 
     [ObservableProperty]
@@ -263,18 +323,24 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     [ObservableProperty] private bool _isExceedingMachineSize;
     [ObservableProperty] private string _machineSizeWarningText = string.Empty;
 
+    // Compact V4 header display properties
+    [ObservableProperty] private string _previewMachineName = "Chưa có máy";
+    [ObservableProperty] private string _previewSheetSizeText = string.Empty;
+
     public bool IsStripModeSelected => SelectedMode == CutOrderMode.StripMode;
     public bool IsRotation0 => FeedRotationCwDegrees == 0;
     public bool IsRotation90 => FeedRotationCwDegrees == 90;
     public bool IsRotation180 => FeedRotationCwDegrees == 180;
     public bool IsRotation270 => FeedRotationCwDegrees == 270;
     public bool IsCustomRotationActive => FeedRotationCwDegrees != 0;
+    public string RotationBadgeText => FeedRotationCwDegrees == 0 ? string.Empty : $"Xoay {FeedRotationCwDegrees}°";
 
     public string RotationWarningBannerText => FeedRotationCwDegrees == 0
         ? string.Empty
         : $"⚠ Đang xoay lệnh cắt {FeedRotationCwDegrees}° (chỉ áp dụng lần cắt này, không đổi Canvas) — Đặt tờ in khớp hình bên phải trước khi cắt!";
 
     public string PlayPauseButtonLabel => IsPlaying ? "⏸ Tạm dừng" : "▶ Phát";
+    public string PlayPauseShortIcon => IsPlaying ? "⏸" : "▶";
     public string StepProgressLabel => $"{CurrentStep} / {TotalSteps}";
 
     public PaperSheet MachinePaper { get; private set; }
@@ -315,6 +381,11 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         // Sync initial S-Line / Shared-Grid checkbox from the sheet's current state (operator can freely toggle ON or OFF at cut time!)
         _useSLineOrSharedForThisCut = sourceSheet != null &&
             (sourceSheet.IsSLineEnabled || sourceSheet.SharedCutPathsMm is { Count: > 0 });
+
+        var holeCheckPaths = sourceSheet != null && sourceSheet.Placements.Count > 0
+            ? sourceSheet.ToCutJob(_sourceJob.Name, useSharedPaths: false).CutPaths
+            : _sourceJob.CutPaths;
+        HasInnerHoles = DetectHasInnerHoles(holeCheckPaths);
 
         var opts = (initialOptions ?? new CutOrderOptions()).Clone();
 
@@ -524,23 +595,24 @@ public partial class CutOrderPreviewViewModel : ObservableObject
             }
 
             item.StatusKind = "Ready";
-            item.StatusText = item.IsChecked ? "● Đã chọn — Sẵn sàng" : "Sẵn sàng";
+            item.StatusText = item.IsChecked ? "● Sẵn sàng" : "Chưa chọn";
             if (item.IsChecked) readyChecked++;
         }
 
         FailedMachineCount = 0;
         OnPropertyChanged(nameof(HasFailedMachines));
         OnPropertyChanged(nameof(SendButtonLabel));
+        OnPropertyChanged(nameof(FooterStatusText));
 
         if (checkedMachines.Count == 0)
         {
-            FleetSummaryText = $"Chưa chọn máy nào (Tổng {AllMachines.Count} máy)";
+            FleetSummaryText = $"0/{AllMachines.Count} máy";
         }
         else
         {
             string extra = blockedChecked > 0
-                ? $" · {blockedChecked} lỗi cấu hình"
-                : (warnChecked > 0 ? $" · {warnChecked} vượt khổ" : " · Tất cả hợp lệ");
+                ? $" · {blockedChecked} lỗi"
+                : (warnChecked > 0 ? $" · {warnChecked} vượt khổ" : string.Empty);
             FleetSummaryText = $"Đã chọn {checkedMachines.Count}/{AllMachines.Count} máy{extra}";
         }
     }
@@ -576,6 +648,17 @@ public partial class CutOrderPreviewViewModel : ObservableObject
             int normalized = ((deg % 360) + 360) % 360;
             if (normalized is 0 or 90 or 180 or 270 && FeedRotationCwDegrees != normalized)
                 FeedRotationCwDegrees = normalized;
+        }
+    }
+
+    [RelayCommand]
+    private void SetCutPasses(string? passParam)
+    {
+        if (int.TryParse(passParam, out int passes))
+        {
+            int clamped = Math.Clamp(passes, 1, 3);
+            if (CutPasses != clamped)
+                CutPasses = clamped;
         }
     }
 
@@ -924,6 +1007,7 @@ public partial class CutOrderPreviewViewModel : ObservableObject
     {
         IsPlaying = false;
         var profile = ActivePreviewProfile;
+        PreviewMachineName = AllMachines.Count == 0 ? "Chưa có máy" : profile.ProfileName;
         MachineHeaderText = AllMachines.Count == 0
             ? "Chưa có máy cắt nào — bấm '+ Thêm máy' ở cột trái"
             : $"Đang xem hệ quy chiếu: {profile.ToolbarDisplayName} · {profile.EndpointDisplayText}";
@@ -932,6 +1016,7 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         var effectiveJob = BuildEffectiveCutJob();
         var (machinePaper, result, _) = ProfileCommandGenerator.PrepareMachineSpacePreview(effectiveJob, profile, opts);
         MachinePaper = machinePaper;
+        PreviewSheetSizeText = $"{machinePaper.HeightMm:0.#} × {machinePaper.WidthMm:0.#} mm";
         OptimizationResult = result;
 
         TotalCcwSteps = ProfileCommandGenerator.ComputeTotalCcwSteps(_sourceJob.Paper, profile.PortraitFeedMode, opts.FeedRotationCwDegrees);
@@ -1061,5 +1146,74 @@ public partial class CutOrderPreviewViewModel : ObservableObject
         {
             MessageBox.Show($"Không thể lưu file .PLT: {ex.Message}", "Lỗi", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    /// <summary>
+    /// Pure read-only UI check matching CutPathOptimizer's inner-hole containment rule so
+    /// the "Cắt lỗ rỗng trước" checkbox is only shown when the job actually contains holes.
+    /// </summary>
+    private static bool DetectHasInnerHoles(IReadOnlyList<CutPolyline> paths)
+    {
+        const double eps = 0.05;
+        var closed = new List<(CutPolyline Poly, double MinX, double MaxX, double MinY, double MaxY, double Area)>();
+        for (int i = 0; i < paths.Count; i++)
+        {
+            var p = paths[i];
+            if (!p.IsVisible || !p.IsClosed || p.Points.Count < 3)
+                continue;
+
+            double minX = p.Points[0].X, maxX = minX;
+            double minY = p.Points[0].Y, maxY = minY;
+            double area2 = 0.0;
+            for (int k = 0; k < p.Points.Count; k++)
+            {
+                var a = p.Points[k];
+                var b = p.Points[(k + 1) % p.Points.Count];
+                if (a.X < minX) minX = a.X;
+                if (a.X > maxX) maxX = a.X;
+                if (a.Y < minY) minY = a.Y;
+                if (a.Y > maxY) maxY = a.Y;
+                area2 += a.X * b.Y - b.X * a.Y;
+            }
+            closed.Add((p, minX, maxX, minY, maxY, Math.Abs(area2) * 0.5));
+        }
+
+        for (int outerIdx = 0; outerIdx < closed.Count; outerIdx++)
+        {
+            var outer = closed[outerIdx];
+            if (outer.Area < 1.0)
+                continue;
+
+            for (int innerIdx = 0; innerIdx < closed.Count; innerIdx++)
+            {
+                if (innerIdx == outerIdx)
+                    continue;
+                var inner = closed[innerIdx];
+                if (inner.MinX < outer.MinX - eps || inner.MaxX > outer.MaxX + eps ||
+                    inner.MinY < outer.MinY - eps || inner.MaxY > outer.MaxY + eps)
+                    continue;
+                if (inner.Area >= outer.Area * 0.98)
+                    continue;
+
+                if (IsPointInPolygon(inner.Poly.Points[0], outer.Poly.Points))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPointInPolygon(PointMm pt, IReadOnlyList<PointMm> poly)
+    {
+        bool inside = false;
+        for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+        {
+            var pi = poly[i];
+            var pj = poly[j];
+            bool crosses = (pi.Y > pt.Y) != (pj.Y > pt.Y);
+            if (crosses && pt.X < (pj.X - pi.X) * (pt.Y - pi.Y) / (pj.Y - pi.Y) + pi.X)
+                inside = !inside;
+        }
+        return inside;
     }
 }

@@ -54,9 +54,10 @@
         <Border Style="{StaticResource CardBorder}">
             <StackPanel>
                 <TextBlock Text="2. Kiểm thử máy cắt &amp; thao tác file .PLT" Style="{StaticResource SectionHeader}"/>
-                <Button Content="Cắt hình vuông test 50×50 mm (kiểm tra tỷ lệ máy)"
+                <Button Content="Cắt hình vuông test 50×50 mm"
                         Command="{Binding GenerateAndCutSquare50x50Command}"
                         IsEnabled="{Binding IsNotBusy}"
+                        ToolTip="Cắt thử hình vuông 50×50 mm để kiểm tra độ chính xác tỷ lệ máy."
                         Margin="0,0,0,6"/>
                 <Button Content="Gửi file .PLT có sẵn tới máy cắt..."
                         Command="{Binding SendExistingPltFileCommand}"

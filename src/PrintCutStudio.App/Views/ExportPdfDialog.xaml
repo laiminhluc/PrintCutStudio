@@ -1,10 +1,13 @@
 <Window x:Class="PrintCutStudio.App.Views.ExportPdfDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Xuất file PDF in chuẩn tỷ lệ 1:1"
-        Width="560"
+        xmlns:sys="clr-namespace:System;assembly=mscorlib"
+        xmlns:controls="clr-namespace:PrintCutStudio.App.Controls"
+        xmlns:coreModels="clr-namespace:PrintCutStudio.Core.Models;assembly=PrintCutStudio.Core"
+        Title="Xuất PDF in 1:1"
+        Width="500"
         SizeToContent="Height"
-        MinWidth="500"
+        MinWidth="460"
         ResizeMode="CanMinimize"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource WindowBg}"
@@ -12,43 +15,98 @@
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <controls:EnumEqualsConverter x:Key="EnumEquals"/>
+        <sys:Int32 x:Key="Dpi300">300</sys:Int32>
+        <sys:Int32 x:Key="Dpi600">600</sys:Int32>
     </Window.Resources>
 
     <StackPanel Margin="14">
 
-        <!-- 1. PDF Standard & Color Space -->
+        <!-- 1. CHUẨN & HỆ MÀU -->
         <Border Style="{StaticResource CardBorder}">
             <StackPanel>
-                <TextBlock Text="1. Chuẩn PDF &amp; Không gian màu" Style="{StaticResource SectionHeader}"/>
+                <TextBlock Text="Chuẩn &amp; Hệ màu" Style="{StaticResource SectionHeader}"/>
 
-                <TextBlock Text="Chuẩn PDF đầu ra" Style="{StaticResource FieldLabel}"/>
-                <ComboBox ItemsSource="{Binding StandardOptions}"
-                          SelectedItem="{Binding SelectedStandard}"
-                          DisplayMemberPath="Label"
-                          Margin="0,0,0,8"/>
+                <!-- Chuẩn PDF: 3 nút chọn ngang -->
+                <TextBlock Text="Chuẩn PDF" Style="{StaticResource FieldLabel}"/>
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <RadioButton Grid.Column="0"
+                                 Content="PDF/X-4"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfStdGroup"
+                                 IsChecked="{Binding StandardValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfStandard.PdfX4}}"
+                                 ToolTip="PDF/X-4 — Chuẩn nhà in hiện đại (giữ trong suốt, vector &amp; ICC)."/>
+                    <RadioButton Grid.Column="2"
+                                 Content="PDF 1.4"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfStdGroup"
+                                 IsChecked="{Binding StandardValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfStandard.Pdf14}}"
+                                 ToolTip="PDF 1.4 — Chuẩn phổ thông, tương thích mọi máy in &amp; trình xem."/>
+                    <RadioButton Grid.Column="4"
+                                 Content="PDF/X-1a"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfStdGroup"
+                                 IsChecked="{Binding StandardValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfStandard.PdfX1a}}"
+                                 ToolTip="PDF/X-1a:2001 — Chuẩn RIP/Offset đời cũ (CMYK thuần, phẳng nền)."/>
+                </Grid>
 
-                <TextBlock Text="Không gian màu" Style="{StaticResource FieldLabel}"/>
-                <ComboBox ItemsSource="{Binding ColorSpaceOptions}"
-                          SelectedItem="{Binding SelectedColorSpace}"
-                          DisplayMemberPath="Label"
-                          IsEnabled="{Binding IsColorSpaceSelectable}"
-                          Margin="0,0,0,6"/>
+                <!-- Hệ màu: 3 nút chọn ngang -->
+                <DockPanel Margin="0,0,0,3">
+                    <TextBlock DockPanel.Dock="Right"
+                               Text="PDF/X-1a bắt buộc CMYK"
+                               Foreground="{DynamicResource TextMuted}"
+                               FontSize="11"
+                               Visibility="{Binding IsPdfX1aSelected, Converter={StaticResource BoolToVis}}"/>
+                    <TextBlock Text="Hệ màu" Style="{StaticResource FieldLabel}" Margin="0"/>
+                </DockPanel>
+                <Grid IsEnabled="{Binding IsColorSpaceSelectable}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <RadioButton Grid.Column="0"
+                                 Content="Theo file gốc"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfColorGroup"
+                                 IsChecked="{Binding ColorSpaceValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfColorSpace.KeepOriginal}}"
+                                 ToolTip="Giữ nguyên theo file gốc (PDF/JPG CMYK giữ CMYK, PNG giữ RGB)."/>
+                    <RadioButton Grid.Column="2"
+                                 Content="CMYK"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfColorGroup"
+                                 IsChecked="{Binding ColorSpaceValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfColorSpace.CmykIcc}}"
+                                 ToolTip="Chuyển ảnh sang CMYK chuẩn in bằng hồ sơ ICC."/>
+                    <RadioButton Grid.Column="4"
+                                 Content="sRGB"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfColorGroup"
+                                 IsChecked="{Binding ColorSpaceValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfColorSpace.Srgb}}"
+                                 ToolTip="Hệ màu sRGB nhẹ, phù hợp máy in phun văn phòng."/>
+                </Grid>
 
-                <!-- Optional Custom CMYK ICC Profile Picker -->
-                <Border Background="{DynamicResource PanelBg}"
-                        BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="5"
-                        Padding="8,6"
-                        Margin="0,2,0,0"
+                <!-- 1 dòng gọn Hồ sơ ICC dưới đường kẻ mảnh -->
+                <Border BorderBrush="{DynamicResource SubtleBorderBrush}"
+                        BorderThickness="0,1,0,0"
+                        Padding="0,8,0,0"
+                        Margin="0,10,0,0"
                         Visibility="{Binding ShowIccSelector, Converter={StaticResource BoolToVis}}">
                     <DockPanel>
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
-                            <Button Content="Chọn .icc..." Command="{Binding BrowseCustomIccCommand}" Padding="8,3" FontSize="11.5" Margin="0,0,4,0"/>
-                            <Button Content="Mặc định" Command="{Binding ResetDefaultIccCommand}" Padding="7,3" FontSize="11.5"/>
+                            <Button Content="Chọn..." Command="{Binding BrowseCustomIccCommand}" Padding="8,3" FontSize="11.5" Margin="0,0,4,0"/>
+                            <Button Content="Mặc định" Command="{Binding ResetDefaultIccCommand}" Padding="8,3" FontSize="11.5"/>
                         </StackPanel>
-                        <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="Hồ sơ màu CMYK (ICC Profile)" Style="{StaticResource FieldLabel}" Margin="0,0,0,1"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Hồ sơ màu ICC CMYK chuẩn in đang áp dụng.">
+                            <TextBlock Text="Hồ sơ ICC: " Foreground="{DynamicResource TextSecondary}" FontSize="11.5"/>
                             <TextBlock Text="{Binding IccProfileDisplayLabel}" FontSize="11.5" FontWeight="Medium" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
                     </DockPanel>
@@ -56,76 +114,129 @@
             </StackPanel>
         </Border>
 
-        <!-- 2. Resolution & Image Compression -->
+        <!-- 2. ĐỘ PHÂN GIẢI & ẢNH -->
         <Border Style="{StaticResource CardBorder}">
             <StackPanel>
-                <TextBlock Text="2. Độ phân giải &amp; Chất lượng ảnh" Style="{StaticResource SectionHeader}"/>
+                <TextBlock Text="Độ phân giải &amp; Ảnh" Style="{StaticResource SectionHeader}"/>
 
-                <Grid Margin="0,0,0,8">
+                <Grid Margin="0,0,0,10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="10"/>
+                        <ColumnDefinition Width="12"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
+
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Độ phân giải (DPI)" Style="{StaticResource FieldLabel}"/>
-                        <ComboBox ItemsSource="{Binding DpiOptions}"
-                                  SelectedItem="{Binding SelectedDpi}"
-                                  DisplayMemberPath="Label"/>
+                        <TextBlock Text="Độ phân giải" Style="{StaticResource FieldLabel}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <RadioButton Grid.Column="0"
+                                         Content="300 DPI"
+                                         Style="{StaticResource SegmentedRadioButton}"
+                                         GroupName="PdfDpiGroup"
+                                         IsChecked="{Binding DpiValue, Converter={StaticResource EnumEquals}, ConverterParameter={StaticResource Dpi300}}"
+                                         ToolTip="300 DPI — Chuẩn in tem nhanh."/>
+                            <RadioButton Grid.Column="2"
+                                         Content="600 DPI"
+                                         Style="{StaticResource SegmentedRadioButton}"
+                                         GroupName="PdfDpiGroup"
+                                         IsChecked="{Binding DpiValue, Converter={StaticResource EnumEquals}, ConverterParameter={StaticResource Dpi600}}"
+                                         ToolTip="600 DPI — Siêu nét cho chữ nhỏ 3–5 pt."/>
+                        </Grid>
                     </StackPanel>
-                    <StackPanel Grid.Column="2">
-                        <TextBlock Text="Nén ảnh raster" Style="{StaticResource FieldLabel}"/>
-                        <ComboBox ItemsSource="{Binding CompressionOptions}"
-                                  SelectedItem="{Binding SelectedCompression}"
-                                  DisplayMemberPath="Label"
-                                  IsEnabled="{Binding IsCompressionSelectable}"/>
+
+                    <StackPanel Grid.Column="2" IsEnabled="{Binding IsCompressionSelectable}">
+                        <TextBlock Text="Nén ảnh" Style="{StaticResource FieldLabel}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <RadioButton Grid.Column="0"
+                                         Content="Không nén"
+                                         Style="{StaticResource SegmentedRadioButton}"
+                                         GroupName="PdfCmpGroup"
+                                         IsChecked="{Binding CompressionValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfImageCompression.LosslessFlate}}"
+                                         ToolTip="Không suy hao (Lossless) — sắc nét tối đa."/>
+                            <RadioButton Grid.Column="2"
+                                         Content="JPEG 95%"
+                                         Style="{StaticResource SegmentedRadioButton}"
+                                         GroupName="PdfCmpGroup"
+                                         IsChecked="{Binding CompressionValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfImageCompression.JpegHigh95}}"
+                                         ToolTip="JPEG chất lượng cao 95% — file nhẹ, RIP nhanh."/>
+                        </Grid>
                     </StackPanel>
                 </Grid>
 
-                <CheckBox Content="Giữ nguyên độ phân giải gốc của ảnh (không hạ xuống mức DPI trên; file PDF/SVG luôn giữ vector gốc)"
-                          IsChecked="{Binding KeepOriginalImageResolution}"/>
+                <CheckBox Content="Giữ nguyên độ phân giải gốc"
+                          IsChecked="{Binding KeepOriginalImageResolution}"
+                          ToolTip="Không hạ độ phân giải gốc của ảnh xuống mức DPI đã chọn; file PDF luôn giữ nguyên vector gốc."/>
             </StackPanel>
         </Border>
 
-        <!-- 3. Output Content: Page Range, Marks & Cut Contours -->
+        <!-- 3. NỘI DUNG XUẤT -->
         <Border Style="{StaticResource CardBorder}">
             <StackPanel>
-                <TextBlock Text="3. Nội dung xuất &amp; Đường bế" Style="{StaticResource SectionHeader}"/>
+                <TextBlock Text="Nội dung xuất" Style="{StaticResource SectionHeader}"/>
 
-                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                    <RadioButton Content="{Binding AllSheetsLabel}"
+                <!-- Phạm vi trang -->
+                <TextBlock Text="Phạm vi trang" Style="{StaticResource FieldLabel}"/>
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <RadioButton Grid.Column="0"
+                                 Content="{Binding AllSheetsLabel}"
+                                 Style="{StaticResource SegmentedRadioButton}"
                                  IsChecked="{Binding ExportAllSheets}"
-                                 GroupName="PdfPageRange"
-                                 Margin="0,0,18,0"/>
-                    <RadioButton Content="{Binding CurrentSheetLabel}"
+                                 GroupName="PdfPageRange"/>
+                    <RadioButton Grid.Column="2"
+                                 Content="{Binding CurrentSheetLabel}"
+                                 Style="{StaticResource SegmentedRadioButton}"
                                  IsChecked="{Binding ExportCurrentSheetOnly}"
                                  GroupName="PdfPageRange"/>
-                </StackPanel>
+                </Grid>
 
-                <CheckBox Content="Xuất kèm 4 bon cắt (Vector đen thuần K=100%)"
+                <!-- Đường bế trên PDF: 3 nút chọn ngang cố định -->
+                <TextBlock Text="Đường bế trên PDF" Style="{StaticResource FieldLabel}"/>
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="6"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <RadioButton Grid.Column="0"
+                                 Content="Không xuất"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfCutModeGroup"
+                                 IsChecked="{Binding CutLineModeValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfCutLineMode.None}}"
+                                 ToolTip="Chỉ xuất hình in, không vẽ đường bế lên file PDF."/>
+                    <RadioButton Grid.Column="2"
+                                 Content="Đỏ kiểm thử"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfCutModeGroup"
+                                 IsChecked="{Binding CutLineModeValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfCutLineMode.RedProof}}"
+                                 ToolTip="Vẽ nét cắt đỏ mảnh dùng để in test kiểm tra lệch in/cắt."/>
+                    <RadioButton Grid.Column="4"
+                                 Content="Spot CutContour"
+                                 Style="{StaticResource SegmentedRadioButton}"
+                                 GroupName="PdfCutModeGroup"
+                                 IsChecked="{Binding CutLineModeValue, Converter={StaticResource EnumEquals}, ConverterParameter={x:Static coreModels:PdfCutLineMode.SpotCutContour}}"
+                                 ToolTip="Xuất đường bế bằng màu pha Spot 'CutContour' theo chuẩn phần mềm RIP bế (Mimaki, Roland, Corel)."/>
+                </Grid>
+
+                <CheckBox Content="Xuất kèm 4 bon cắt"
                           IsChecked="{Binding IncludeRegistrationMarks}"
-                          Margin="0,0,0,6"/>
-
-                <CheckBox Content="Xuất kèm đường bế vector trên file PDF"
-                          IsChecked="{Binding IncludeCutLines}"/>
-
-                <Border Background="{DynamicResource PanelBg}"
-                        BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="5"
-                        Padding="10,7"
-                        Margin="20,6,0,0"
-                        Visibility="{Binding IncludeCutLines, Converter={StaticResource BoolToVis}}">
-                    <StackPanel>
-                        <RadioButton Content="Đường đỏ kiểm thử (dùng để in test kiểm tra lệch in/cắt)"
-                                     IsChecked="{Binding UseRedProofCutLine}"
-                                     GroupName="PdfCutStyle"
-                                     Margin="0,0,0,5"/>
-                        <RadioButton Content="Màu pha Spot Color 'CutContour' (chuẩn RIP bế Mimaki / Roland / Corel)"
-                                     IsChecked="{Binding UseSpotCutContour}"
-                                     GroupName="PdfCutStyle"/>
-                    </StackPanel>
-                </Border>
+                          ToolTip="Xuất 4 bon định vị bằng vector đen thuần K=100%."/>
             </StackPanel>
         </Border>
 
@@ -136,7 +247,7 @@
                         Click="OnExportClicked"
                         IsDefault="True"
                         Style="{StaticResource PrimaryButton}"
-                        MinWidth="115"
+                        MinWidth="112"
                         Margin="0,0,8,0"/>
                 <Button Content="Hủy"
                         Click="OnCancelClicked"

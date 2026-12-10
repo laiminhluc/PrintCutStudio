@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using PrintCutStudio.App.Models;
@@ -21,6 +22,7 @@ public partial class MainWindow : Window
         _viewModel.CanvasRefreshRequested += (_, _) => CanvasControl.InvalidateCanvas();
         _viewModel.CanvasFitRequested += (_, _) => CanvasControl.FitToPage();
         Loaded += (_, _) => CanvasControl.FitToPage();
+        PreviewKeyDown += OnWindowPreviewKeyDown;
         Closing += OnMainWindowClosing;
         Closed += (_, _) => _viewModel.Dispose();
     }
@@ -67,6 +69,25 @@ public partial class MainWindow : Window
 
     private void OnZoomOutClick(object sender, RoutedEventArgs e)
         => CanvasControl.ZoomBy(0.8);
+
+    private void OnCutColorSwatchClick(object sender, RoutedEventArgs e)
+        => CutColorToggleBtn.IsChecked = false;
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.V &&
+            (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
+            (Keyboard.Modifiers & (ModifierKeys.Alt | ModifierKeys.Shift)) == ModifierKeys.None)
+        {
+            // Never hijack Ctrl+V while typing inside a TextBox, PasswordBox, or editable ComboBox
+            if (Keyboard.FocusedElement is TextBoxBase or PasswordBox)
+                return;
+
+            e.Handled = true;
+            CommitFocusedTextBox();
+            _viewModel.PasteFromClipboardCommand.Execute(null);
+        }
+    }
 
     private void OnExitMenuClick(object sender, RoutedEventArgs e)
         => Close();

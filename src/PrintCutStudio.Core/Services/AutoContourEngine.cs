@@ -275,6 +275,111 @@ public static class AutoContourEngine
                 0.0);
     }
 
+    /// <summary>
+    /// Offsets already-vectorized contours (such as native PDF Spot CutContours) in millimeters
+    /// using Clipper2 Round-Join offset + Potrace Cubic Bézier re-fitting.
+    /// When <paramref name="offsetMm"/> is effectively zero, clones the original native Bézier paths untouched.
+    /// </summary>
+    public static List<CutPolyline> OffsetContoursMm(
+        IReadOnlyList<CutPolyline> sourceContours,
+        double offsetMm,
+        double smoothness = 35.0,
+        bool includeInnerHoles = true,
+        string contourNamePrefix = "Contour")
+    {
+        if (sourceContours == null || sourceContours.Count == 0)
+            return new List<CutPolyline>();
+
+        if (Math.Abs(offsetMm) <= 0.005)
+        {
+            var cloned = new List<CutPolyline>(sourceContours.Count);
+            int idx0 = 1;
+            foreach (var c in sourceContours)
+            {
+                var copy = c.Clone();
+                copy.Name = $"{contourNamePrefix}_{idx0++}";
+                copy.LayerName = "CutContour";
+                copy.IsVisible = true;
+                cloned.Add(copy);
+            }
+            return cloned;
+        }
+
+        var subject = new Paths64(sourceContours.Count);
+        foreach (var c in sourceContours)
+        {
+            var basePts = c.HasBezierCurve
+                ? PotraceVectorizer.FlattenBezierLoopToPolyline(c.BezierStart, c.BezierSegments!, flatnessMm: 0.012)
+                : c.Points;
+            if (basePts == null || basePts.Count < 3)
+                continue;
+
+            var path64 = new Path64(basePts.Count);
+            foreach (var pt in basePts)
+                path64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+            subject.Add(path64);
+        }
+
+        if (subject.Count == 0)
+            return sourceContours.Select(c => c.Clone()).ToList();
+
+        Paths64 cleaned = Clipper.Union(subject, FillRule.NonZero);
+        if (cleaned.Count == 0)
+            return sourceContours.Select(c => c.Clone()).ToList();
+
+        var offsetter = new ClipperOffset
+        {
+            ArcTolerance = 0.010 * ClipperScale,
+            MiterLimit = 2.5
+        };
+        offsetter.AddPaths(cleaned, JoinType.Round, EndType.Polygon);
+        var offsetPaths = new Paths64();
+        offsetter.Execute(offsetMm * ClipperScale, offsetPaths);
+
+        double smoothNorm = Math.Clamp(smoothness, 0.0, 100.0) / 100.0;
+        double alphaMax = smoothNorm < 0.02 ? 0.0 : (0.72 + smoothNorm * 0.56);
+        double postOptTolMm = 0.016 + smoothNorm * 0.032;
+
+        var result = new List<CutPolyline>(offsetPaths.Count);
+        int idx = 1;
+        foreach (var path in offsetPaths)
+        {
+            if (path.Count < 3)
+                continue;
+
+            double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
+            if (Math.Abs(areaMm2) < 0.35)
+                continue;
+            bool isHole = areaMm2 < 0;
+            if (!includeInnerHoles && isHole)
+                continue;
+
+            var rawPts = new List<PointMm>(path.Count);
+            foreach (var p64 in path)
+                rawPts.Add(new PointMm(p64.X / ClipperScale, p64.Y / ClipperScale));
+
+            var fittedLoop = PotraceVectorizer.FitBezierToCleanPolygonMm(rawPts, isHole, alphaMax, postOptTolMm);
+            var flatPts = fittedLoop.Segments.Count >= 2
+                ? PotraceVectorizer.FlattenBezierLoopToPolyline(fittedLoop.Start, fittedLoop.Segments, flatnessMm: 0.015)
+                : rawPts;
+            if (flatPts.Count < 3)
+                flatPts = rawPts;
+
+            result.Add(new CutPolyline
+            {
+                Name = $"{contourNamePrefix}_{idx++}",
+                LayerName = "CutContour",
+                IsClosed = true,
+                IsVisible = true,
+                Points = flatPts,
+                BezierStart = fittedLoop.Segments.Count >= 2 ? fittedLoop.Start : default,
+                BezierSegments = fittedLoop.Segments.Count >= 2 ? fittedLoop.Segments : null
+            });
+        }
+
+        return result.Count > 0 ? result : sourceContours.Select(c => c.Clone()).ToList();
+    }
+
     private static ContourGenerationResult GenerateForcedRectangleContour(
         byte[] pixels,
         int pixelWidth,

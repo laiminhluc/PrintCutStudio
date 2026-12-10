@@ -130,6 +130,12 @@ public sealed class NestingOptions
     /// Outer corner over-extension (mm, default 1.5 mm) applied to sharp square/rectangular S-Line serpentines.
     /// </summary>
     public double SLineExtendMm { get; set; } = 1.5;
+
+    /// <summary>
+    /// When true (default), automatically clips outer artwork overflow that enters within 0.2 mm of neighboring
+    /// cut contours (while never encroaching inside each sticker's own cut contour when Spacing &lt; 0.2 mm).
+    /// </summary>
+    public bool AutoClipNeighborIntrusion { get; set; } = true;
     public PaperSheet Paper { get; set; } = PaperSheet.CreateDefaultA4();
     public RegistrationMarkSpec RegistrationMarks { get; set; } = new();
 }
@@ -284,6 +290,13 @@ public sealed class NestedPlacement
     public List<CutPolyline> CutPathsMm { get; init; } = new();
 
     /// <summary>
+    /// Optional sheet-space (Cut-Area mm) polygon clip regions computed by AutoNestingEngine
+    /// to crop artwork overflow outside the 3 mm non-bleed paper inset, registration mark keep-out zones,
+    /// and 0.2 mm safety zones around neighboring cut contours. Null means no clipping needed.
+    /// </summary>
+    public List<List<PointMm>>? ArtworkClipPathsMm { get; set; }
+
+    /// <summary>
     /// Single canonical transform from sticker-local mm (Bottom-Left origin) to cut-area mm.
     /// Shared identically by AutoNestingEngine, SkiaCanvasControl, and PrintPdfExporter.
     /// </summary>
@@ -360,7 +373,8 @@ public sealed class NestedPlacement
         ArtworkWidthMm = ArtworkWidthMm,
         ArtworkHeightMm = ArtworkHeightMm,
         RotationDegrees = RotationDegrees,
-        CutPathsMm = CutPathsMm.Select(p => p.Clone()).ToList()
+        CutPathsMm = CutPathsMm.Select(p => p.Clone()).ToList(),
+        ArtworkClipPathsMm = ArtworkClipPathsMm?.Select(poly => new List<PointMm>(poly)).ToList()
     };
 }
 
@@ -448,4 +462,8 @@ public sealed record NestingResult(
     bool HasContourIntrusion = false,
     double MaxContourIntrusionMm = 0.0,
     double RecommendedMinSpacingMm = 0.0,
-    string? IntrusionWarning = null);
+    string? IntrusionWarning = null,
+    int ClippedPageEdgeCount = 0,
+    int ClippedMarkZoneCount = 0,
+    int ClippedNeighborCount = 0,
+    string? AutoClipNotice = null);
