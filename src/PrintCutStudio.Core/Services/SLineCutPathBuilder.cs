@@ -142,6 +142,38 @@ public static class SLineCutPathBuilder
         double paperMinY = -sheet.Paper.MarginBottomMm + 0.2;
         double paperMaxY = sheet.Paper.HeightMm - sheet.Paper.MarginBottomMm - 0.2;
 
+        double obsMinX = double.MaxValue, obsMinY = double.MaxValue;
+        double obsMaxX = double.MinValue, obsMaxY = double.MinValue;
+        double sumObsW = 0.0;
+        for (int i = 0; i < allObstacles.Count; i++)
+        {
+            var obs = allObstacles[i];
+            if (obs.MinX < obsMinX) obsMinX = obs.MinX;
+            if (obs.MinY < obsMinY) obsMinY = obs.MinY;
+            if (obs.MaxX > obsMaxX) obsMaxX = obs.MaxX;
+            if (obs.MaxY > obsMaxY) obsMaxY = obs.MaxY;
+            sumObsW += obs.MaxX - obs.MinX;
+        }
+
+        double cellSize = allObstacles.Count > 0 ? Math.Clamp(sumObsW / allObstacles.Count, 10.0, 40.0) : 20.0;
+        int gridCols = allObstacles.Count > 0 ? Math.Clamp((int)Math.Ceiling((obsMaxX - obsMinX) / cellSize) + 1, 1, 64) : 1;
+        int gridRows = allObstacles.Count > 0 ? Math.Clamp((int)Math.Ceiling((obsMaxY - obsMinY) / cellSize) + 1, 1, 64) : 1;
+        var obstacleGrid = new List<SheetObstaclePolygon>?[gridCols * gridRows];
+        for (int i = 0; i < allObstacles.Count; i++)
+        {
+            var obs = allObstacles[i];
+            int cx0 = Math.Clamp((int)Math.Floor((obs.MinX - obsMinX) / cellSize), 0, gridCols - 1);
+            int cx1 = Math.Clamp((int)Math.Floor((obs.MaxX - obsMinX) / cellSize), cx0, gridCols - 1);
+            int cy0 = Math.Clamp((int)Math.Floor((obs.MinY - obsMinY) / cellSize), 0, gridRows - 1);
+            int cy1 = Math.Clamp((int)Math.Floor((obs.MaxY - obsMinY) / cellSize), cy0, gridRows - 1);
+            for (int cy = cy0; cy <= cy1; cy++)
+            {
+                int rowBase = cy * gridCols;
+                for (int cx = cx0; cx <= cx1; cx++)
+                    (obstacleGrid[rowBase + cx] ??= new List<SheetObstaclePolygon>(4)).Add(obs);
+            }
+        }
+
         bool IsBridgePointSafe(PointMm pt)
         {
             if (pt.X < paperMinX || pt.X > paperMaxX || pt.Y < paperMinY || pt.Y > paperMaxY)
@@ -149,10 +181,22 @@ public static class SLineCutPathBuilder
             if (isWasteBridgePointSafe != null && !isWasteBridgePointSafe(pt))
                 return false;
 
+            if (allObstacles.Count == 0 || pt.X <= obsMinX || pt.X >= obsMaxX || pt.Y <= obsMinY || pt.Y >= obsMaxY)
+                return true;
+
+            int gx = (int)Math.Floor((pt.X - obsMinX) / cellSize);
+            int gy = (int)Math.Floor((pt.Y - obsMinY) / cellSize);
+            if ((uint)gx >= (uint)gridCols || (uint)gy >= (uint)gridRows)
+                return true;
+
+            var cell = obstacleGrid[gy * gridCols + gx];
+            if (cell == null)
+                return true;
+
             const double eps = 0.04;
-            for (int i = 0; i < allObstacles.Count; i++)
+            for (int i = 0; i < cell.Count; i++)
             {
-                var obs = allObstacles[i];
+                var obs = cell[i];
                 if (pt.X <= obs.MinX + eps || pt.X >= obs.MaxX - eps ||
                     pt.Y <= obs.MinY + eps || pt.Y >= obs.MaxY - eps)
                 {

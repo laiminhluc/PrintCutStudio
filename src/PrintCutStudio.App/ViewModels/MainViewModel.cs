@@ -105,6 +105,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // Multi-sheet pagination
     [ObservableProperty] private string _sheetPaginationLabel = "Tờ 1 / 1";
+    [ObservableProperty] private string _nestingTabHeader = "Xếp khổ (0)";
     [ObservableProperty] private bool _hasNestedSheets;
     [ObservableProperty] private bool _canGoPreviousSheet;
     [ObservableProperty] private bool _canGoNextSheet;
@@ -1100,6 +1101,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CanGoPreviousSheet = false;
         CanGoNextSheet = false;
         SheetPaginationLabel = "Tờ 1 / 1";
+        NestingTabHeader = "Xếp khổ (0)";
         CanvasRefreshRequested?.Invoke(this, EventArgs.Empty);
     }
 
@@ -2777,6 +2779,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             ActiveSheet = null;
             HasNestedSheets = false;
+            NestingTabHeader = "Xếp khổ (0)";
             return;
         }
 
@@ -2787,6 +2790,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CanGoPreviousSheet = _currentSheetIndex > 0;
         CanGoNextSheet = _currentSheetIndex < _nestedSheets.Count - 1;
         SheetPaginationLabel = $"Tờ {sheet.SheetIndex} / {_nestedSheets.Count}  ({sheet.Placements.Count} tem · phủ {sheet.UtilizationPercent:0.#}%)";
+        NestingTabHeader = $"Xếp khổ ({_nestedSheets.Sum(s => s.Placements.Count)})";
         CanvasRefreshRequested?.Invoke(this, EventArgs.Empty);
     }
 

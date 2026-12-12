@@ -1,3 +1,4 @@
+using System.Reflection;
 using Clipper2Lib;
 using PrintCutStudio.Core.Models;
 using PrintCutStudio.Core.Services;
@@ -214,6 +215,258 @@ public sealed class NestingSpeedOptimizationTests
         {
             AssertZeroBladeOverlapAcrossPlacements(sheet.Placements);
         }
+    }
+
+    [Fact]
+    public void ContactEnvelopes_MatchBruteForceExactly_AcrossConcaveAndMultiPolygonShapes()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var eng = typeof(AutoNestingEngine);
+        var buildEnv = eng.GetMethod("BuildPolygonContactEnvelopes", flags)!;
+        var minEnv = eng.GetMethod("ComputeMinEnvelopeContactMm", flags)!;
+        var minVert = eng.GetMethod("ComputeMinVerticalContactMm", flags)!;
+        var minHoriz = eng.GetMethod("ComputeMinHorizontalContactMm", flags)!;
+
+        var curvedA = CreateCurvedConcavePolygonMm(600, 42.0);
+        var curvedB = curvedA.Select(p => new PointMm(42.0 - p.X, 42.0 - p.Y)).ToList();
+        var star = CreateStarLikeDesign(12, 36.0, 36.0, 1).CutContoursMm[0].Points;
+        var shiftedStar = star.Select(p => new PointMm(p.X + 18.0, p.Y + 6.0)).ToList();
+
+        var pairs = new (List<List<PointMm>> A, List<List<PointMm>> B)[]
+        {
+            (new() { curvedA }, new() { curvedB }),
+            (new() { curvedA, shiftedStar }, new() { curvedB, star })
+        };
+
+        foreach (var (polysA, polysB) in pairs)
+        {
+            var envA = buildEnv.Invoke(null, new object[] { polysA })!;
+            var envB = buildEnv.Invoke(null, new object[] { polysB })!;
+            var envType = envA.GetType();
+            var upperA = envType.GetProperty("UpperX")!.GetValue(envA)!;
+            var lowerB = envType.GetProperty("LowerX")!.GetValue(envB)!;
+            var rightA = envType.GetProperty("RightY")!.GetValue(envA)!;
+            var leftB = envType.GetProperty("LeftY")!.GetValue(envB)!;
+
+            for (int k = -15; k <= 15; k++)
+            {
+                double offset = k * 2.75;
+                double eV = (double)minEnv.Invoke(null, new[] { upperA, lowerB, offset })!;
+                double bV = (double)minVert.Invoke(null, new object[] { polysA, polysB, offset })!;
+                Assert.True(Math.Abs(eV - bV) < 1e-5, $"Vertical mismatch at offset {offset}: env={eV}, brute={bV}");
+
+                double eH = (double)minEnv.Invoke(null, new[] { rightA, leftB, offset })!;
+                double bH = (double)minHoriz.Invoke(null, new object[] { polysA, polysB, offset })!;
+                Assert.True(Math.Abs(eH - bH) < 1e-5, $"Horizontal mismatch at offset {offset}: env={eH}, brute={bH}");
+            }
+        }
+    }
+
+    [Fact]
+    public void ClosedFormSimulateLattice_MatchesIterativeSimulationExactly()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var eng = typeof(AutoNestingEngine);
+        var simRow = eng.GetMethod("SimulateRowLatticeRaw", flags)!;
+        var simCol = eng.GetMethod("SimulateColLatticeRaw", flags)!;
+
+        static (int Count, double Extent) IterativeRow(
+            double wA, double hA, double wB, double hB,
+            double stepX, double shiftXB, double stepYAB, double stepYBA,
+            bool startRowB, double printW, double printH)
+        {
+            int total = 0;
+            double maxEndX = 0, maxEndY = 0, curY = 0;
+            bool isRowB = startRowB;
+            int guard = 0;
+            while (guard++ < 10000)
+            {
+                double w = isRowB ? wB : wA;
+                double h = isRowB ? hB : hA;
+                if (curY + h > printH + 1e-6) break;
+                double sx = isRowB ? shiftXB : 0.0;
+                if (sx + w <= printW + 1e-6)
+                {
+                    int cols = (int)Math.Floor((printW - w - sx + 1e-6) / stepX) + 1;
+                    if (cols > 0)
+                    {
+                        total += cols;
+                        maxEndX = Math.Max(maxEndX, sx + (cols - 1) * stepX + w);
+                        maxEndY = Math.Max(maxEndY, curY + h);
+                    }
+                }
+                double dy = isRowB ? stepYBA : stepYAB;
+                if (!isRowB && dy < 1e-6 && stepYBA < 1e-6) break;
+                curY += dy;
+                isRowB = !isRowB;
+            }
+            return (total, maxEndX + maxEndY);
+        }
+
+        static (int Count, double Extent) IterativeCol(
+            double wA, double hA, double wB, double hB,
+            double stepY, double shiftYB, double stepXAB, double stepXBA,
+            bool startColB, double printW, double printH)
+        {
+            int total = 0;
+            double maxEndX = 0, maxEndY = 0, curX = 0;
+            bool isColB = startColB;
+            int guard = 0;
+            while (guard++ < 10000)
+            {
+                double w = isColB ? wB : wA;
+                double h = isColB ? hB : hA;
+                if (curX + w > printW + 1e-6) break;
+                double sy = isColB ? shiftYB : 0.0;
+                if (sy + h <= printH + 1e-6)
+                {
+                    int rows = (int)Math.Floor((printH - h - sy + 1e-6) / stepY) + 1;
+                    if (rows > 0)
+                    {
+                        total += rows;
+                        maxEndX = Math.Max(maxEndX, curX + w);
+                        maxEndY = Math.Max(maxEndY, sy + (rows - 1) * stepY + h);
+                    }
+                }
+                double dx = isColB ? stepXBA : stepXAB;
+                if (!isColB && dx < 1e-6 && stepXBA < 1e-6) break;
+                curX += dx;
+                isColB = !isColB;
+            }
+            return (total, maxEndX + maxEndY);
+        }
+
+        var cases = new (double wA, double hA, double wB, double hB, double step, double shift, double sAB, double sBA, bool startB, double pW, double pH)[]
+        {
+            (40, 38, 40, 38, 37.5, 18.2, 32.1, 31.4, false, 310, 410),
+            (40, 38, 42, 35, 39.0, 12.5, 29.0, 33.5, true,  310, 410),
+            (32, 28, 32, 28, 34.0, 17.0, 0.0,  29.5, false, 310, 410),
+            (32, 28, 32, 28, 34.0, 17.0, 0.0,  29.5, true,  310, 410),
+            (50, 50, 50, 50, 50.0, 60.0, 40.0, 40.0, false, 95,  45)
+        };
+
+        foreach (var c in cases)
+        {
+            var rFast = ((int Count, double Extent))simRow.Invoke(null, new object[] { c.wA, c.hA, c.wB, c.hB, c.step, c.shift, c.sAB, c.sBA, c.startB, c.pW, c.pH })!;
+            var rRef = IterativeRow(c.wA, c.hA, c.wB, c.hB, c.step, c.shift, c.sAB, c.sBA, c.startB, c.pW, c.pH);
+            Assert.Equal(rRef.Count, rFast.Count);
+            Assert.True(Math.Abs(rRef.Extent - rFast.Extent) < 1e-6);
+
+            var cFast = ((int Count, double Extent))simCol.Invoke(null, new object[] { c.wA, c.hA, c.wB, c.hB, c.step, c.shift, c.sAB, c.sBA, c.startB, c.pW, c.pH })!;
+            var cRef = IterativeCol(c.wA, c.hA, c.wB, c.hB, c.step, c.shift, c.sAB, c.sBA, c.startB, c.pW, c.pH);
+            Assert.Equal(cRef.Count, cFast.Count);
+            Assert.True(Math.Abs(cRef.Extent - cFast.Extent) < 1e-6);
+        }
+    }
+
+    [Fact]
+    public void CurvedHighVertex600And1200_FastNestingPreservesAllThreeUserInvariants()
+    {
+        var paper = CreatePaper320x420();
+        var d600Zero = CreateCurvedConcaveDesign(600, 42.0, hasAlpha: true);
+        var d600Spaced = CreateCurvedConcaveDesign(600, 42.0, hasAlpha: false);
+        var d1200Spaced = CreateCurvedConcaveDesign(1200, 42.0, hasAlpha: false);
+
+        var optZero = CreateOptions(paper, spacingMm: 0.0, fillSingleSheet: true, enableSpeedOptimization: true);
+        var optSpaced = CreateOptions(paper, spacingMm: 1.5, fillSingleSheet: true, enableSpeedOptimization: true);
+        optSpaced.EnableSLineCut = true;
+
+        // Warmup JIT
+        AutoNestingEngine.Nest(new[] { CreateCurvedConcaveDesign(160, 42.0, hasAlpha: true) }, optSpaced);
+
+        var resZero = AutoNestingEngine.Nest(new[] { d600Zero }, optZero);
+        Assert.True(resZero.ElapsedMilliseconds < 1_000, $"Curved600 Sp=0 took {resZero.ElapsedMilliseconds} ms (expected < 1000 ms).");
+        Assert.Equal(148, resZero.TotalPlacedCount);
+        foreach (var pl in resZero.Sheets[0].Placements)
+            Assert.Equal(600, pl.CutPathsMm[0].Points.Count);
+        AssertZeroBladeOverlapAcrossPlacements(resZero.Sheets[0].Placements);
+
+        var res600 = AutoNestingEngine.Nest(new[] { d600Spaced }, optSpaced);
+        Assert.True(res600.ElapsedMilliseconds < 1_000, $"Curved600 Sp=1.5 took {res600.ElapsedMilliseconds} ms (expected < 1000 ms).");
+        Assert.Equal(130, res600.TotalPlacedCount);
+        Assert.True(res600.ClippedNeighborCount > 0);
+        foreach (var pl in res600.Sheets[0].Placements)
+        {
+            Assert.Equal(600, pl.CutPathsMm[0].Points.Count);
+            var (x0, y0, x1, y1) = pl.GetCutBoundsMm();
+            Assert.True(x0 >= paper.PrintMarginLeftMm - paper.MarginLeftMm - 0.01);
+            Assert.True(y0 >= paper.PrintMarginBottomMm - paper.MarginBottomMm - 0.01);
+            Assert.True(x1 <= paper.WidthMm - paper.PrintMarginRightMm - paper.MarginLeftMm + 0.01);
+            Assert.True(y1 <= paper.HeightMm - paper.PrintMarginTopMm - paper.MarginBottomMm + 0.01);
+        }
+
+        double minClear600 = double.MaxValue;
+        var pls600 = res600.Sheets[0].Placements;
+        for (int i = 0; i < pls600.Count; i++)
+        {
+            var (ax0, ay0, ax1, ay1) = pls600[i].GetCutBoundsMm();
+            for (int j = i + 1; j < pls600.Count; j++)
+            {
+                var (bx0, by0, bx1, by1) = pls600[j].GetCutBoundsMm();
+                if (bx0 > ax1 + 3.0 || bx1 < ax0 - 3.0 || by0 > ay1 + 3.0 || by1 < ay0 - 3.0)
+                    continue;
+                double d = ComputeMinDistanceBetweenPolygonsMm(pls600[i].CutPathsMm[0].Points, pls600[j].CutPathsMm[0].Points);
+                if (d < minClear600) minClear600 = d;
+            }
+        }
+        Assert.True(minClear600 >= 1.45 && minClear600 <= 1.55, $"Expected ~1.50 mm clearance, got {minClear600:F4} mm.");
+
+        var res1200 = AutoNestingEngine.Nest(new[] { d1200Spaced }, optSpaced);
+        Assert.True(res1200.ElapsedMilliseconds < 1_000, $"Curved1200 Sp=1.5 took {res1200.ElapsedMilliseconds} ms (expected < 1000 ms).");
+        Assert.Equal(130, res1200.TotalPlacedCount);
+        foreach (var pl in res1200.Sheets[0].Placements)
+            Assert.Equal(1200, pl.CutPathsMm[0].Points.Count);
+    }
+
+    private static List<PointMm> CreateCurvedConcavePolygonMm(int nVerts, double sizeMm)
+    {
+        var pts = new List<PointMm>(nVerts);
+        for (int i = 0; i < nVerts; i++)
+        {
+            double th = 2.0 * Math.PI * i / nVerts;
+            double r = 1.0
+                + 0.42 * Math.Exp(-Math.Pow((th - 0.7) / 0.18, 2.0))
+                + 0.48 * Math.Exp(-Math.Pow((th - 2.3) / 0.16, 2.0))
+                + 0.38 * Math.Exp(-Math.Pow((th - 5.1) / 0.25, 2.0))
+                - 0.22 * Math.Exp(-Math.Pow((th - 1.5) / 0.30, 2.0))
+                - 0.28 * Math.Exp(-Math.Pow((th - 4.4) / 0.22, 2.0))
+                + 0.04 * Math.Sin(th * 19.0) * Math.Exp(-Math.Pow((th - 3.6) / 0.5, 2.0));
+            pts.Add(new PointMm(
+                sizeMm * 0.34 * r * Math.Cos(th) + sizeMm * 0.5,
+                sizeMm * 0.34 * r * Math.Sin(th) + sizeMm * 0.5));
+        }
+        return pts;
+    }
+
+    private static StickerDesign CreateCurvedConcaveDesign(int nVerts, double sizeMm, bool hasAlpha)
+    {
+        var pts = CreateCurvedConcavePolygonMm(nVerts, sizeMm);
+        const int maskW = 120, maskH = 120;
+        var mask = hasAlpha ? Enumerable.Repeat((byte)1, maskW * maskH).ToArray() : null;
+        return new StickerDesign
+        {
+            Name = $"Curved_{nVerts}",
+            FileType = hasAlpha ? "PNG" : "JPG",
+            WidthMm = sizeMm,
+            HeightMm = sizeMm,
+            Quantity = 1,
+            HasAlphaTransparency = hasAlpha,
+            OpaquePixelMask = mask,
+            OpaquePixelMaskWidth = hasAlpha ? maskW : 0,
+            OpaquePixelMaskHeight = hasAlpha ? maskH : 0,
+            ShapeMode = ContourShapeMode.Freeform,
+            DetectedShape = ContourShapeMode.Freeform,
+            CutContoursMm = new List<CutPolyline>
+            {
+                new()
+                {
+                    Name = "Cut",
+                    IsClosed = true,
+                    IsVisible = true,
+                    Points = pts
+                }
+            }
+        };
     }
 
     private static void AssertZeroBladeOverlapAcrossPlacements(IReadOnlyList<NestedPlacement> placements)

@@ -1244,7 +1244,7 @@
                     </TabItem>
 
                     <!-- TAB 2: XẾP KHỔ -->
-                    <TabItem Header="Xếp khổ">
+                    <TabItem Header="{Binding NestingTabHeader}">
                         <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10">
                             <StackPanel IsEnabled="{Binding IsLayoutEditable}">
 

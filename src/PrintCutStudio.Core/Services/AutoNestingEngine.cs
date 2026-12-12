@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Numerics;
 using Clipper2Lib;
 using PrintCutStudio.Core.Models;
 
@@ -61,6 +62,32 @@ public static class AutoNestingEngine
             => r.W > 0 && r.H > 0 && x >= r.X && x <= r.X + r.W && y >= r.Y && y <= r.Y + r.H;
     }
 
+    private readonly record struct EnvelopeSeg(double A0, double A1, double V0, double V1, double Slope);
+
+    private sealed class PolygonContactEnvelopes
+    {
+        public required EnvelopeSeg[] UpperX { get; init; }
+        public required EnvelopeSeg[] LowerX { get; init; }
+        public required EnvelopeSeg[] RightY { get; init; }
+        public required EnvelopeSeg[] LeftY { get; init; }
+        public required double MinX { get; init; }
+        public required double MaxX { get; init; }
+        public required double MinY { get; init; }
+        public required double MaxY { get; init; }
+    }
+
+    private readonly record struct PolyEdgeChunk(double MinX, double MaxX, double MinY, double MaxY, int StartEdge, int EdgeCount);
+
+    private sealed class IndexedPolyRing
+    {
+        public required PointMm[] Vertices { get; init; }
+        public required double MinX { get; init; }
+        public required double MaxX { get; init; }
+        public required double MinY { get; init; }
+        public required double MaxY { get; init; }
+        public required PolyEdgeChunk[] Chunks { get; init; }
+    }
+
     private sealed class PreparedDesignVariant
     {
         public required StickerDesign Design { get; init; }
@@ -76,9 +103,29 @@ public static class AutoNestingEngine
         public required List<List<PointMm>> SpacingPolygonsMm { get; init; }
         public required List<List<PointMm>> ExactSpacingPolygonsMm { get; init; }
         public required List<List<PointMm>> MarkReservePolygonsMm { get; init; }
+        public double SpacingPolygonAreaMm2 { get; init; }
+        public IndexedPolyRing[]? NormPolyIndex { get; set; }
+        public IndexedPolyRing[]? MarkReservePolyIndex { get; set; }
+        public byte[]? MarkReserveOpaqueMask { get; set; }
+        public int MarkReserveMaskW { get; set; }
+        public int MarkReserveMaskH { get; set; }
+        public int MarkReserveMinCx { get; set; }
+        public int MarkReserveMaxCx { get; set; } = -1;
+        public int MarkReserveMinCy { get; set; }
+        public int MarkReserveMaxCy { get; set; } = -1;
+        public PolygonContactEnvelopes? SpacingEnvelopes { get; set; }
+        public PolygonContactEnvelopes? ExactSpacingEnvelopes { get; set; }
         public int MaskGridW { get; set; }
         public int MaskGridH { get; set; }
+        public int MaskPopCount { get; set; }
         public ulong[][]? BitMaskRows { get; set; }
+        public (int My, int FirstWord, int LastWord)[]? MaskRowCheckOrder { get; set; }
+        public int ProbeX0 { get; set; } = -1;
+        public int ProbeY0 { get; set; } = -1;
+        public int ProbeX1 { get; set; } = -1;
+        public int ProbeY1 { get; set; } = -1;
+        public int ProbeX2 { get; set; } = -1;
+        public int ProbeY2 { get; set; } = -1;
 
         public ContourShapeMode EffectiveShape
             => Design.ShapeMode != ContourShapeMode.AutoDetect ? Design.ShapeMode : Design.DetectedShape;
@@ -633,16 +680,33 @@ public static class AutoNestingEngine
             // 1. Cut contour must stay at least fixed 1.0 mm away from the physical mark ink
             if (RectsIntersect(cutBox, mz.CutBounds))
             {
-                if (mz.IsCircle)
+                if (variant.NormPolyIndex != null)
                 {
-                    if (PolygonsIntersectCircle(variant.NormalizedPolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.CutRadius))
-                        return mz;
+                    if (mz.IsCircle)
+                    {
+                        if (IndexedRingsIntersectCircle(variant.NormPolyIndex, px, py, mz.CenterX, mz.CenterY, mz.CutRadius))
+                            return mz;
+                    }
+                    else
+                    {
+                        if (IndexedRingsIntersectRect(variant.NormPolyIndex, px, py, mz.CutArm1) ||
+                            IndexedRingsIntersectRect(variant.NormPolyIndex, px, py, mz.CutArm2))
+                            return mz;
+                    }
                 }
                 else
                 {
-                    if (PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm1) ||
-                        PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm2))
-                        return mz;
+                    if (mz.IsCircle)
+                    {
+                        if (PolygonsIntersectCircle(variant.NormalizedPolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.CutRadius))
+                            return mz;
+                    }
+                    else
+                    {
+                        if (PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm1) ||
+                            PolygonsIntersectRect(variant.NormalizedPolygonsMm, px, py, mz.CutArm2))
+                            return mz;
+                    }
                 }
             }
 
@@ -656,9 +720,23 @@ public static class AutoNestingEngine
                     if (OpaquePixelsOverlapMark(variant, px, py, mz))
                         return mz;
                 }
-                else
+                else if (variant.MarkReservePolyIndex != null)
                 {
                     // Pure geometric fallback (no raster pixel mask): protect (Cut + 0.5 mm) ∩ ArtBox against mark ink keep-out
+                    if (mz.IsCircle)
+                    {
+                        if (IndexedRingsIntersectCircle(variant.MarkReservePolyIndex, px, py, mz.CenterX, mz.CenterY, mz.Radius))
+                            return mz;
+                    }
+                    else
+                    {
+                        if (IndexedRingsIntersectRect(variant.MarkReservePolyIndex, px, py, mz.Arm1) ||
+                            IndexedRingsIntersectRect(variant.MarkReservePolyIndex, px, py, mz.Arm2))
+                            return mz;
+                    }
+                }
+                else
+                {
                     if (mz.IsCircle)
                     {
                         if (PolygonsIntersectCircle(variant.MarkReservePolygonsMm, px, py, mz.CenterX, mz.CenterY, mz.Radius))
@@ -684,6 +762,48 @@ public static class AutoNestingEngine
     /// </summary>
     private static bool OpaquePixelsOverlapMark(PreparedDesignVariant variant, double boxPlaceX, double boxPlaceY, MarkKeepOutShape mark)
     {
+        double artOriginX = boxPlaceX - variant.BoxMinX;
+        double artOriginY = boxPlaceY - variant.BoxMinY;
+
+        var preMask = variant.MarkReserveOpaqueMask;
+        if (preMask != null)
+        {
+            if (variant.MarkReserveMaxCx < variant.MarkReserveMinCx)
+                return false;
+
+            int rmW = variant.MarkReserveMaskW;
+            int rmH = variant.MarkReserveMaskH;
+            double cellW = variant.RotArtWidthMm / rmW;
+            double cellH = variant.RotArtHeightMm / rmH;
+
+            double ox0 = Math.Max(Math.Max(artOriginX, boxPlaceX - MarkBleedReserveMm), mark.Bounds.X);
+            double oy0 = Math.Max(Math.Max(artOriginY, boxPlaceY - MarkBleedReserveMm), mark.Bounds.Y);
+            double ox1 = Math.Min(Math.Min(artOriginX + variant.RotArtWidthMm, boxPlaceX + variant.BoxWidthMm + MarkBleedReserveMm), mark.Bounds.X + mark.Bounds.W);
+            double oy1 = Math.Min(Math.Min(artOriginY + variant.RotArtHeightMm, boxPlaceY + variant.BoxHeightMm + MarkBleedReserveMm), mark.Bounds.Y + mark.Bounds.H);
+            if (ox1 <= ox0 + 1e-6 || oy1 <= oy0 + 1e-6)
+                return false;
+
+            int cx0 = Math.Max(variant.MarkReserveMinCx, (int)Math.Floor((ox0 - artOriginX) / cellW));
+            int cx1 = Math.Min(variant.MarkReserveMaxCx, (int)Math.Floor((ox1 - artOriginX) / cellW));
+            int cy0 = Math.Max(variant.MarkReserveMinCy, (int)Math.Floor((oy0 - artOriginY) / cellH));
+            int cy1 = Math.Min(variant.MarkReserveMaxCy, (int)Math.Floor((oy1 - artOriginY) / cellH));
+            if (cx1 < cx0 || cy1 < cy0)
+                return false;
+
+            for (int cy = cy0; cy <= cy1; cy++)
+            {
+                double sy = artOriginY + (cy + 0.5) * cellH;
+                int rowOff = cy * rmW;
+                for (int cx = cx0; cx <= cx1; cx++)
+                {
+                    if (preMask[rowOff + cx] != 0 && mark.ContainsPoint(artOriginX + (cx + 0.5) * cellW, sy))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
         var design = variant.Design;
         var mask = design.OpaquePixelMask;
         int maskW = design.OpaquePixelMaskWidth;
@@ -693,25 +813,23 @@ public static class AutoNestingEngine
 
         double artW = Math.Max(0.1, design.WidthMm);
         double artH = Math.Max(0.1, design.HeightMm);
-        double artOriginX = boxPlaceX - variant.BoxMinX;
-        double artOriginY = boxPlaceY - variant.BoxMinY;
         var (rotW, rotH) = NestedPlacement.GetRotatedBoxSize(artW, artH, variant.RotationDegrees);
 
         // Intersect rotated artwork rect, (Cut + 0.5 mm) reserve box, and mark outer bounds
-        double ox0 = Math.Max(Math.Max(artOriginX, boxPlaceX - MarkBleedReserveMm), mark.Bounds.X);
-        double oy0 = Math.Max(Math.Max(artOriginY, boxPlaceY - MarkBleedReserveMm), mark.Bounds.Y);
-        double ox1 = Math.Min(Math.Min(artOriginX + rotW, boxPlaceX + variant.BoxWidthMm + MarkBleedReserveMm), mark.Bounds.X + mark.Bounds.W);
-        double oy1 = Math.Min(Math.Min(artOriginY + rotH, boxPlaceY + variant.BoxHeightMm + MarkBleedReserveMm), mark.Bounds.Y + mark.Bounds.H);
-        if (ox1 <= ox0 + 1e-6 || oy1 <= oy0 + 1e-6)
+        double fx0 = Math.Max(Math.Max(artOriginX, boxPlaceX - MarkBleedReserveMm), mark.Bounds.X);
+        double fy0 = Math.Max(Math.Max(artOriginY, boxPlaceY - MarkBleedReserveMm), mark.Bounds.Y);
+        double fx1 = Math.Min(Math.Min(artOriginX + rotW, boxPlaceX + variant.BoxWidthMm + MarkBleedReserveMm), mark.Bounds.X + mark.Bounds.W);
+        double fy1 = Math.Min(Math.Min(artOriginY + rotH, boxPlaceY + variant.BoxHeightMm + MarkBleedReserveMm), mark.Bounds.Y + mark.Bounds.H);
+        if (fx1 <= fx0 + 1e-6 || fy1 <= fy0 + 1e-6)
             return false;
 
         int deg = (((int)Math.Round(variant.RotationDegrees)) % 360 + 360) % 360;
         double stepX = Math.Clamp(rotW / Math.Max(1, deg is 90 or 270 ? maskH : maskW), 0.15, 0.5);
         double stepY = Math.Clamp(rotH / Math.Max(1, deg is 90 or 270 ? maskW : maskH), 0.15, 0.5);
 
-        for (double sy = oy0 + stepY * 0.5; sy < oy1; sy += stepY)
+        for (double sy = fy0 + stepY * 0.5; sy < fy1; sy += stepY)
         {
-            for (double sx = ox0 + stepX * 0.5; sx < ox1; sx += stepX)
+            for (double sx = fx0 + stepX * 0.5; sx < fx1; sx += stepX)
             {
                 if (!mark.ContainsPoint(sx, sy))
                     continue;
@@ -750,6 +868,188 @@ public static class AutoNestingEngine
                 int iy = Math.Clamp((int)((1.0 - localY / artH) * maskH), 0, maskH - 1);
                 if (mask[iy * maskW + ix] != 0)
                     return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IndexedPolyRing[] BuildIndexedPolyRings(List<List<PointMm>> polys)
+    {
+        const int chunkEdges = 16;
+        var rings = new List<IndexedPolyRing>(polys.Count);
+        foreach (var poly in polys)
+        {
+            int n = poly.Count;
+            if (n < 3) continue;
+
+            var verts = new PointMm[n + 1];
+            double rMinX = double.MaxValue, rMaxX = double.MinValue;
+            double rMinY = double.MaxValue, rMaxY = double.MinValue;
+            for (int i = 0; i < n; i++)
+            {
+                var p = poly[i];
+                verts[i] = p;
+                if (p.X < rMinX) rMinX = p.X;
+                if (p.X > rMaxX) rMaxX = p.X;
+                if (p.Y < rMinY) rMinY = p.Y;
+                if (p.Y > rMaxY) rMaxY = p.Y;
+            }
+            verts[n] = poly[0];
+
+            int chunkCount = (n + chunkEdges - 1) / chunkEdges;
+            var chunks = new PolyEdgeChunk[chunkCount];
+            for (int c = 0; c < chunkCount; c++)
+            {
+                int start = c * chunkEdges;
+                int count = Math.Min(chunkEdges, n - start);
+                double cMinX = double.MaxValue, cMaxX = double.MinValue;
+                double cMinY = double.MaxValue, cMaxY = double.MinValue;
+                for (int k = start; k <= start + count; k++)
+                {
+                    var p = verts[k];
+                    if (p.X < cMinX) cMinX = p.X;
+                    if (p.X > cMaxX) cMaxX = p.X;
+                    if (p.Y < cMinY) cMinY = p.Y;
+                    if (p.Y > cMaxY) cMaxY = p.Y;
+                }
+                chunks[c] = new PolyEdgeChunk(cMinX, cMaxX, cMinY, cMaxY, start, count);
+            }
+
+            rings.Add(new IndexedPolyRing
+            {
+                Vertices = verts,
+                MinX = rMinX,
+                MaxX = rMaxX,
+                MinY = rMinY,
+                MaxY = rMaxY,
+                Chunks = chunks
+            });
+        }
+        return rings.ToArray();
+    }
+
+    private static bool PointInIndexedRing(double lx, double ly, IndexedPolyRing ring)
+    {
+        if (lx < ring.MinX || lx > ring.MaxX || ly < ring.MinY || ly > ring.MaxY)
+            return false;
+
+        bool inside = false;
+        var verts = ring.Vertices;
+        var chunks = ring.Chunks;
+        for (int c = 0; c < chunks.Length; c++)
+        {
+            var ch = chunks[c];
+            if (ly < ch.MinY || ly > ch.MaxY || ch.MaxX < lx)
+                continue;
+
+            int end = ch.StartEdge + ch.EdgeCount;
+            for (int i = ch.StartEdge; i < end; i++)
+            {
+                var a = verts[i];
+                var b = verts[i + 1];
+                if (((a.Y > ly) != (b.Y > ly)) &&
+                    (lx < (b.X - a.X) * (ly - a.Y) / (b.Y - a.Y) + a.X))
+                {
+                    inside = !inside;
+                }
+            }
+        }
+        return inside;
+    }
+
+    private static bool IndexedRingsIntersectCircle(IndexedPolyRing[] rings, double offsetX, double offsetY, double cx, double cy, double radius)
+    {
+        double lx = cx - offsetX;
+        double ly = cy - offsetY;
+        double rSq = radius * radius;
+
+        for (int ri = 0; ri < rings.Length; ri++)
+        {
+            var ring = rings[ri];
+            if (lx < ring.MinX - radius || lx > ring.MaxX + radius ||
+                ly < ring.MinY - radius || ly > ring.MaxY + radius)
+                continue;
+
+            if (PointInIndexedRing(lx, ly, ring))
+                return true;
+
+            var verts = ring.Vertices;
+            var chunks = ring.Chunks;
+            for (int c = 0; c < chunks.Length; c++)
+            {
+                var ch = chunks[c];
+                if (lx < ch.MinX - radius || lx > ch.MaxX + radius ||
+                    ly < ch.MinY - radius || ly > ch.MaxY + radius)
+                    continue;
+
+                int end = ch.StartEdge + ch.EdgeCount;
+                for (int i = ch.StartEdge; i < end; i++)
+                {
+                    var a = verts[i];
+                    var b = verts[i + 1];
+                    if (PointToSegmentDistanceSquared(lx, ly, a.X, a.Y, b.X, b.Y) <= rSq)
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IndexedRingsIntersectRect(IndexedPolyRing[] rings, double offsetX, double offsetY, RectMm r)
+    {
+        double rx0 = r.X - offsetX, ry0 = r.Y - offsetY;
+        double rx1 = rx0 + r.W, ry1 = ry0 + r.H;
+
+        for (int ri = 0; ri < rings.Length; ri++)
+        {
+            var ring = rings[ri];
+            if (rx1 < ring.MinX || rx0 > ring.MaxX || ry1 < ring.MinY || ry0 > ring.MaxY)
+                continue;
+
+            var verts = ring.Vertices;
+            var chunks = ring.Chunks;
+
+            // 1. Any polygon vertex inside rect?
+            for (int c = 0; c < chunks.Length; c++)
+            {
+                var ch = chunks[c];
+                if (ch.MaxX < rx0 || ch.MinX > rx1 || ch.MaxY < ry0 || ch.MinY > ry1)
+                    continue;
+
+                int end = ch.StartEdge + ch.EdgeCount;
+                for (int i = ch.StartEdge; i < end; i++)
+                {
+                    var v = verts[i];
+                    if (v.X > rx0 + 1e-6 && v.X < rx1 - 1e-6 && v.Y > ry0 + 1e-6 && v.Y < ry1 - 1e-6)
+                        return true;
+                }
+            }
+
+            // 2. Any rect corner (or center) inside polygon?
+            if (PointInIndexedRing(rx0, ry0, ring) ||
+                PointInIndexedRing(rx1, ry0, ring) ||
+                PointInIndexedRing(rx1, ry1, ring) ||
+                PointInIndexedRing(rx0, ry1, ring) ||
+                PointInIndexedRing((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, ring))
+                return true;
+
+            // 3. Any polygon edge intersects any rect edge?
+            for (int c = 0; c < chunks.Length; c++)
+            {
+                var ch = chunks[c];
+                if (ch.MaxX < rx0 || ch.MinX > rx1 || ch.MaxY < ry0 || ch.MinY > ry1)
+                    continue;
+
+                int end = ch.StartEdge + ch.EdgeCount;
+                for (int i = ch.StartEdge; i < end; i++)
+                {
+                    var a = verts[i];
+                    var b = verts[i + 1];
+                    if (SegmentIntersectsRect(a.X, a.Y, b.X, b.Y, rx0, ry0, rx1, ry1))
+                        return true;
+                }
             }
         }
 
@@ -1303,36 +1603,37 @@ public static class AutoNestingEngine
             bool needFreeformResidual = !v0.IsBasicPrimitive && !isSharpRect && !profile.Is180Symmetric;
 
             var jobs = new List<(bool IsSuperTile, Func<ContinuousLatticeResult> Run)>(16);
+            var profileCache = new ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>();
 
             // Tier 1 (Row-interlocked coupled 2D lattices)
             jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                 v0, v0, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                isUpright0: true, isSharpRect: isSharpRect, allowOrthoRemainder: allow90)));
+                isUpright0: true, isSharpRect: isSharpRect, allowOrthoRemainder: allow90, profileCache)));
 
             if (allow180)
             {
                 jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                     v0, v180!, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                    isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90)));
+                    isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90, profileCache)));
                 jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                     v180!, v0, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                    isUpright0: false, isSharpRect: false, allowOrthoRemainder: allow90)));
+                    isUpright0: false, isSharpRect: false, allowOrthoRemainder: allow90, profileCache)));
             }
 
             if (allow90)
             {
                 jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                     v90!, v90!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                    isUpright0: false, isSharpRect: isSharpRect, allowOrthoRemainder: true)));
+                    isUpright0: false, isSharpRect: isSharpRect, allowOrthoRemainder: true, profileCache)));
 
                 if (allow270)
                 {
                     jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                         v90!, v270!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true)));
+                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true, profileCache)));
                     jobs.Add((false, () => RunInterlockedRowTilingContinuous(
                         v270!, v90!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true)));
+                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true, profileCache)));
                 }
             }
 
@@ -1341,32 +1642,32 @@ public static class AutoNestingEngine
             {
                 jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                     v0, v0, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                    isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90)));
+                    isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90, profileCache)));
 
                 if (allow180)
                 {
                     jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                         v0, v180!, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                        isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90)));
+                        isUpright0: true, isSharpRect: false, allowOrthoRemainder: allow90, profileCache)));
                     jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                         v180!, v0, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: allow90)));
+                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: allow90, profileCache)));
                 }
 
                 if (allow90)
                 {
                     jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                         v90!, v90!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true)));
+                        isUpright0: false, isSharpRect: false, allowOrthoRemainder: true, profileCache)));
 
                     if (allow270)
                     {
                         jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                             v90!, v270!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                            isUpright0: false, isSharpRect: false, allowOrthoRemainder: true)));
+                            isUpright0: false, isSharpRect: false, allowOrthoRemainder: true, profileCache)));
                         jobs.Add((false, () => RunInterlockedColumnTilingContinuous(
                             v270!, v90!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems,
-                            isUpright0: false, isSharpRect: false, allowOrthoRemainder: true)));
+                            isUpright0: false, isSharpRect: false, allowOrthoRemainder: true, profileCache)));
                     }
                 }
             }
@@ -1375,13 +1676,13 @@ public static class AutoNestingEngine
             if (allow180)
             {
                 jobs.Add((true, () => RunPairwiseSuperTileNesting(
-                    v0, v180!, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0: true)));
+                    v0, v180!, orthoFor0, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0: true, profileCache)));
             }
 
             if (allow270)
             {
                 jobs.Add((true, () => RunPairwiseSuperTileNesting(
-                    v90!, v270!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0: false)));
+                    v90!, v270!, orthoFor90, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0: false, profileCache)));
             }
 
             var jobResults = new ContinuousLatticeResult[jobs.Count];
@@ -1438,40 +1739,50 @@ public static class AutoNestingEngine
         }
 
         // Tier 3 Multi-Design & Asymmetric Concave Bitboard Fallback:
-        // Always runs for multi-design sheets; for single-design only when asymmetric & concave (Solidity < 0.96) and <= 160 items.
-        bool allowGreedyBitboard = ordered.Count > 1 ||
-                                   (ordered.Count == 1 &&
-                                    singleProfile.HasValue &&
-                                    !singleProfile.Value.Is180Symmetric &&
-                                    singleProfile.Value.Solidity < 0.96 &&
-                                    !variantCache[ordered[0].Id][0].IsBasicPrimitive &&
-                                    estimatedMaxItems <= 160);
+        // Runs always for multi-design; for single-design only when asymmetric, concave (Solidity < 0.96),
+        // small/medium sheet (<= 160), AND continuous fill left spare capacity or low count where greedy can still win.
+        bool singleNeedsGreedyRescue = false;
+        if (ordered.Count == 1 &&
+            singleProfile.HasValue &&
+            !singleProfile.Value.Is180Symmetric &&
+            singleProfile.Value.Solidity < 0.96 &&
+            !variantCache[ordered[0].Id][0].IsBasicPrimitive &&
+            estimatedMaxItems <= 160)
+        {
+            var v0 = variantCache[ordered[0].Id][0];
+            double v0SpacingArea = Math.Max(v0.PolygonAreaMm2, v0.SpacingPolygonAreaMm2);
+            double contSpacingFill = bestPlacements.Count * v0SpacingArea / Math.Max(1.0, printW * printH);
+            singleNeedsGreedyRescue = bestPlacements.Count <= 35 || contSpacingFill < 0.74;
+        }
+        bool allowGreedyBitboard = ordered.Count > 1 || singleNeedsGreedyRescue;
         if (allowGreedyBitboard)
         {
+            int beatTargetCount = ordered.Count == 1 ? bestPlacements.Count : 0;
             cancellationToken.ThrowIfCancellationRequested();
             (List<NestedPlacement> Placements, double UsedArea) blRes = (new List<NestedPlacement>(), 0.0);
             (List<NestedPlacement> Placements, double UsedArea) lbRes = (new List<NestedPlacement>(), 0.0);
 
             if (workerCount > 1)
             {
+                int perDirParallelism = workerCount >= 4 ? Math.Max(1, workerCount / 2) : 1;
                 Parallel.Invoke(
                     ComputeConcurrencyPolicy.CreateParallelOptions(2, cancellationToken),
                     () => blRes = RunGreedyBitboardFill(
                         ordered, variantCache, gridW, gridH, padCells, printW, printH, offsetX, offsetY, markZones, gridCellMm,
-                        leftFirst: false, maxItems, budgetMs: 250, cancellationToken),
+                        leftFirst: false, maxItems, budgetMs: 250, cancellationToken, beatTargetCount, spacingMm, perDirParallelism),
                     () => lbRes = RunGreedyBitboardFill(
                         ordered, variantCache, gridW, gridH, padCells, printW, printH, offsetX, offsetY, markZones, gridCellMm,
-                        leftFirst: true, maxItems, budgetMs: 250, cancellationToken));
+                        leftFirst: true, maxItems, budgetMs: 250, cancellationToken, beatTargetCount, spacingMm, perDirParallelism));
             }
             else
             {
                 blRes = RunGreedyBitboardFill(
                     ordered, variantCache, gridW, gridH, padCells, printW, printH, offsetX, offsetY, markZones, gridCellMm,
-                    leftFirst: false, maxItems, budgetMs: 250, cancellationToken);
+                    leftFirst: false, maxItems, budgetMs: 250, cancellationToken, beatTargetCount, spacingMm, variantParallelism: 1);
                 cancellationToken.ThrowIfCancellationRequested();
                 lbRes = RunGreedyBitboardFill(
                     ordered, variantCache, gridW, gridH, padCells, printW, printH, offsetX, offsetY, markZones, gridCellMm,
-                    leftFirst: true, maxItems, budgetMs: 250, cancellationToken);
+                    leftFirst: true, maxItems, budgetMs: 250, cancellationToken, beatTargetCount, spacingMm, variantParallelism: 1);
             }
 
             ConsiderCandidate(blRes.Placements, blRes.UsedArea);
@@ -1496,18 +1807,24 @@ public static class AutoNestingEngine
         bool leftFirst,
         int maxItems,
         int budgetMs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int beatTargetCount = 0,
+        double spacingMm = 0.0,
+        int variantParallelism = 1)
     {
         var board = CreateInitialBitboard(gridW, gridH, padCells);
-        var placements = new List<NestedPlacement>();
+        var coords = new List<(PreparedDesignVariant Variant, double Px, double Py)>();
         double usedArea = 0;
         var sw = Stopwatch.StartNew();
 
         // Monotonic scan cursor per design & variant: eliminates O(N * W * H) rescanning!
         var cursors = ordered.ToDictionary(d => d.Id, d => new int[variantCache[d.Id].Count]);
+        double singleSpacingArea = beatTargetCount > 0 && ordered.Count == 1
+            ? Math.Max(1e-3, Math.Max(variantCache[ordered[0].Id][0].PolygonAreaMm2, variantCache[ordered[0].Id][0].SpacingPolygonAreaMm2))
+            : 0.0;
 
         bool placedAny = true;
-        while (placedAny && placements.Count < maxItems)
+        while (placedAny && coords.Count < maxItems)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (sw.ElapsedMilliseconds >= budgetMs)
@@ -1522,16 +1839,46 @@ public static class AutoNestingEngine
                 var variants = variantCache[d.Id];
                 var minStarts = cursors[d.Id];
                 if (TryFindBestBitboardSlot(board, gridW, gridH, variants, printW, printH, gridCellMm, markZones, leftFirst,
-                    minStarts, cancellationToken, out var bestVar, out int bestGx, out int bestGy))
+                    minStarts, cancellationToken, out var bestVar, out int bestGx, out int bestGy, variantParallelism))
                 {
                     StampBitMask(board, bestVar.BitMaskRows!, bestGx, bestGy);
-                    placements.Add(CreatePlacement(bestVar, bestGx * gridCellMm + offsetX, bestGy * gridCellMm + offsetY));
+                    coords.Add((bestVar, bestGx * gridCellMm + offsetX, bestGy * gridCellMm + offsetY));
                     usedArea += bestVar.PolygonAreaMm2;
                     placedAny = true;
-                    if (placements.Count >= maxItems)
+                    if (coords.Count >= maxItems)
                         break;
+
+                    if (singleSpacingArea > 0)
+                    {
+                        int minCursor = int.MaxValue;
+                        for (int ci = 0; ci < minStarts.Length; ci++)
+                        {
+                            if (minStarts[ci] < minCursor)
+                                minCursor = minStarts[ci];
+                        }
+                        if (minCursor == int.MaxValue)
+                            return (new List<NestedPlacement>(), 0.0);
+
+                        double remCoord = Math.Max(0.0, minCursor * gridCellMm);
+                        double remArea = leftFirst
+                            ? Math.Max(0.0, printW - remCoord + spacingMm) * (printH + spacingMm)
+                            : (printW + spacingMm) * Math.Max(0.0, printH - remCoord + spacingMm);
+                        int upperBound = coords.Count + (int)Math.Floor(remArea / singleSpacingArea) + 2;
+                        if (upperBound <= beatTargetCount)
+                            return (new List<NestedPlacement>(), 0.0);
+                    }
                 }
             }
+        }
+
+        if (beatTargetCount > 0 && coords.Count < beatTargetCount)
+            return (new List<NestedPlacement>(), 0.0);
+
+        var placements = new List<NestedPlacement>(coords.Count);
+        for (int i = 0; i < coords.Count; i++)
+        {
+            var (v, px, py) = coords[i];
+            placements.Add(CreatePlacement(v, px, py));
         }
 
         return (placements, usedArea);
@@ -1556,7 +1903,8 @@ public static class AutoNestingEngine
         int maxItems,
         bool isUpright0,
         bool isSharpRect,
-        bool allowOrthoRemainder)
+        bool allowOrthoRemainder,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         bool sameOrient = Math.Abs(varA.RotationDegrees - varB.RotationDegrees) < 0.5;
         if (printW - varA.BoxWidthMm < -1e-6 || printH - varA.BoxHeightMm < -1e-6)
@@ -1566,7 +1914,7 @@ public static class AutoNestingEngine
                 0, double.MaxValue, true, sameOrient, isUpright0, true);
         }
 
-        var spec = FindBestCoupledRowLattice(varA, varB, printW, printH, markZones, spacingMm, maxItems, isSharpRect);
+        var spec = FindBestCoupledRowLattice(varA, varB, printW, printH, markZones, spacingMm, maxItems, isSharpRect, profileCache);
         var best = MaterializeRowLattice(
             varA, varB, spec.StepX, spec.ShiftXB, spec.StepYAB, spec.StepYBA,
             spec.StartRowB, spec.CenterLattice, maxColsOverride: 0, maxRowsOverride: 0,
@@ -1580,7 +1928,7 @@ public static class AutoNestingEngine
         {
             var mixed = TryAugmentRowLatticeWithOrthoStrip(
                 varA, varB, orthoResidualVar, spec, winner.Placements.Count,
-                printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, isSharpRect);
+                printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, isSharpRect, profileCache);
             if (mixed != null && mixed.Placements.Count > winner.Placements.Count)
                 winner = mixed;
         }
@@ -1605,7 +1953,8 @@ public static class AutoNestingEngine
         int maxItems,
         bool isUpright0,
         bool isSharpRect,
-        bool allowOrthoRemainder)
+        bool allowOrthoRemainder,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         bool sameOrient = Math.Abs(varA.RotationDegrees - varB.RotationDegrees) < 0.5;
         if (printW - varA.BoxWidthMm < -1e-6 || printH - varA.BoxHeightMm < -1e-6)
@@ -1615,7 +1964,7 @@ public static class AutoNestingEngine
                 0, double.MaxValue, true, sameOrient, isUpright0, true);
         }
 
-        var spec = FindBestCoupledColumnLattice(varA, varB, printW, printH, markZones, spacingMm, maxItems, isSharpRect);
+        var spec = FindBestCoupledColumnLattice(varA, varB, printW, printH, markZones, spacingMm, maxItems, isSharpRect, profileCache);
         var best = MaterializeColumnLattice(
             varA, varB, spec.StepY, spec.ShiftYB, spec.StepXAB, spec.StepXBA,
             spec.StartColB, spec.CenterLattice, maxColsOverride: 0, maxRowsOverride: 0,
@@ -1629,7 +1978,7 @@ public static class AutoNestingEngine
         {
             var mixed = TryAugmentColumnLatticeWithOrthoStrip(
                 varA, varB, orthoResidualVar, spec, winner.Placements.Count,
-                printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, isSharpRect);
+                printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, isSharpRect, profileCache);
             if (mixed != null && mixed.Placements.Count > winner.Placements.Count)
                 winner = mixed;
         }
@@ -1791,7 +2140,11 @@ public static class AutoNestingEngine
                 var v = matchedVariants[i];
                 if (v == null) continue;
                 var (bx, by) = boxOrigins[i];
-                if (OverlapsMarkZones(v, bx + dx, by + dy, markZones))
+                double mx = bx + dx;
+                double my = by + dy;
+                if (AnyMarkOverlapsY(v, my, markZones) &&
+                    AnyMarkOverlapsX(v, mx, markZones) &&
+                    OverlapsMarkZones(v, mx, my, markZones))
                     return false;
             }
             return true;
@@ -1915,6 +2268,22 @@ public static class AutoNestingEngine
         int budgetMs,
         CancellationToken cancellationToken)
     {
+        double minPolyArea = double.MaxValue;
+        for (int vi = 0; vi < allVariants.Count; vi++)
+        {
+            if (allVariants[vi].BitMaskRows != null && allVariants[vi].PolygonAreaMm2 > 0 && allVariants[vi].PolygonAreaMm2 < minPolyArea)
+                minPolyArea = allVariants[vi].PolygonAreaMm2;
+        }
+
+        if (minPolyArea < double.MaxValue)
+        {
+            int minCutCells = (int)Math.Floor((minPolyArea / (cellMm * cellMm)) * 0.8);
+            int padCells = Math.Max(0, (board.Length - gridH - 4) / 2);
+            int freeCells = CountFreeInteriorBitboardCells(board, gridW, gridH, padCells);
+            if (freeCells < minCutCells)
+                return;
+        }
+
         var sw = Stopwatch.StartNew();
         var minStarts = new int[allVariants.Count];
 
@@ -1929,6 +2298,35 @@ public static class AutoNestingEngine
             placements.Add(CreatePlacement(bestVar, bestGx * cellMm + offsetX, bestGy * cellMm + offsetY));
             usedArea += bestVar.PolygonAreaMm2;
         }
+    }
+
+    private static int CountFreeInteriorBitboardCells(ulong[][] board, int gridW, int gridH, int padCells)
+    {
+        int startBit = padCells;
+        int endBitExcl = padCells + gridW;
+        int wFirst = startBit >> 6;
+        int wLast = (endBitExcl - 1) >> 6;
+        ulong firstMask = ulong.MaxValue << (startBit & 63);
+        int endRem = endBitExcl & 63;
+        ulong lastMask = endRem == 0 ? ulong.MaxValue : (1UL << endRem) - 1UL;
+
+        int setCount = 0;
+        for (int gy = 0; gy < gridH; gy++)
+        {
+            ulong[] row = board[gy + padCells];
+            if (wFirst == wLast)
+            {
+                setCount += BitOperations.PopCount(row[wFirst] & firstMask & lastMask);
+            }
+            else
+            {
+                setCount += BitOperations.PopCount(row[wFirst] & firstMask);
+                for (int w = wFirst + 1; w < wLast; w++)
+                    setCount += BitOperations.PopCount(row[w]);
+                setCount += BitOperations.PopCount(row[wLast] & lastMask);
+            }
+        }
+        return Math.Max(0, gridW * gridH - setCount);
     }
 
     // ==================== 3-TIER CONTOUR-FIRST NESTING ARCHITECTURE ====================
@@ -1963,30 +2361,47 @@ public static class AutoNestingEngine
             return new ContourShapeProfile(boxFill, 1.0, Is180Symmetric: true, Is90Distinct: rect90Distinct, ContourRoutingGroup.SharpRect);
         }
 
+        var hullPolys = v0.NormalizedPolygonsMm;
+        int totalVerts = 0;
+        for (int i = 0; i < hullPolys.Count; i++)
+            totalVerts += hullPolys[i].Count;
+
+        var simPolys = hullPolys;
+        if (totalVerts >= ProxyVertexThreshold)
+        {
+            var simplified = new List<List<PointMm>>(hullPolys.Count);
+            for (int i = 0; i < hullPolys.Count; i++)
+                simplified.Add(SimplifyClosedPolygonMm(hullPolys[i], epsilonMm: 0.05, minVertices: 8));
+            simPolys = simplified;
+        }
+
         var allPts = new List<PointMm>();
-        foreach (var poly in v0.NormalizedPolygonsMm)
+        foreach (var poly in simPolys)
             allPts.AddRange(poly);
 
         double hullArea = allPts.Count >= 3 ? Math.Abs(PolygonAreaMm2(ComputeConvexHullMm(allPts))) : boxArea;
         double solidity = hullArea > 1e-6 ? Math.Clamp(v0.PolygonAreaMm2 / hullArea, 0.0, 1.0) : 1.0;
 
         // 180° rotational symmetry around tight cut-contour box center
-        var rot180Polys = new List<List<PointMm>>(v0.NormalizedPolygonsMm.Count);
-        foreach (var poly in v0.NormalizedPolygonsMm)
+        var rot180Polys = new List<List<PointMm>>(simPolys.Count);
+        foreach (var poly in simPolys)
         {
             var rp = new List<PointMm>(poly.Count);
             foreach (var p in poly)
                 rp.Add(new PointMm(v0.BoxWidthMm - p.X, v0.BoxHeightMm - p.Y));
             rot180Polys.Add(rp);
         }
-        double sym180Ratio = ComputeClipperPolygonOverlapRatio(v0.NormalizedPolygonsMm, rot180Polys);
+        double sym180Ratio = ComputeClipperPolygonOverlapRatio(simPolys, rot180Polys);
         bool is180Sym = sym180Ratio >= 0.975;
 
         double aspectDiff = Math.Abs(v0.BoxWidthMm - v0.BoxHeightMm) / Math.Max(1e-6, Math.Max(v0.BoxWidthMm, v0.BoxHeightMm));
         bool is90Distinct = aspectDiff >= 0.04;
         if (!is90Distinct && v90 != null)
         {
-            double sym90Ratio = ComputeClipperPolygonOverlapRatio(v0.NormalizedPolygonsMm, v90.NormalizedPolygonsMm);
+            var sim90 = totalVerts >= ProxyVertexThreshold
+                ? v90.NormalizedPolygonsMm.Select(r => SimplifyClosedPolygonMm(r, epsilonMm: 0.05, minVertices: 8)).ToList()
+                : v90.NormalizedPolygonsMm;
+            double sym90Ratio = ComputeClipperPolygonOverlapRatio(simPolys, sim90);
             is90Distinct = sym90Ratio < 0.975;
         }
 
@@ -2099,26 +2514,52 @@ public static class AutoNestingEngine
         }
     }
 
+    private static ContactProfile1D GetOrBuildContactProfile(
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? cache,
+        PolygonContactEnvelopes a,
+        PolygonContactEnvelopes b,
+        bool vertical,
+        double res = 0.25)
+    {
+        if (cache == null)
+            return vertical
+                ? BuildVerticalContactProfile1DFromEnvelopes(a, b, res)
+                : BuildHorizontalContactProfile1DFromEnvelopes(a, b, res);
+
+        return cache.GetOrAdd((a, b, vertical), static (key, r) =>
+            key.Vertical
+                ? BuildVerticalContactProfile1DFromEnvelopes(key.A, key.B, r)
+                : BuildHorizontalContactProfile1DFromEnvelopes(key.A, key.B, r), res);
+    }
+
     private static ContactProfile1D BuildVerticalContactProfile1D(
         IReadOnlyList<List<PointMm>> bottomPolys,
         IReadOnlyList<List<PointMm>> topPolys,
         double res = 0.25)
-    {
-        static void GetXBounds(IReadOnlyList<List<PointMm>> polys, out double minX, out double maxX)
-        {
-            minX = double.MaxValue;
-            maxX = double.MinValue;
-            foreach (var poly in polys)
-                foreach (var p in poly)
-                {
-                    if (p.X < minX) minX = p.X;
-                    if (p.X > maxX) maxX = p.X;
-                }
-        }
+        => BuildVerticalContactProfile1DFromEnvelopes(
+            BuildPolygonContactEnvelopes(bottomPolys),
+            BuildPolygonContactEnvelopes(topPolys),
+            res);
 
-        GetXBounds(bottomPolys, out double aMinX, out double aMaxX);
-        GetXBounds(topPolys, out double bMinX, out double bMaxX);
-        if (aMinX >= aMaxX || bMinX >= bMaxX)
+    private static ContactProfile1D BuildHorizontalContactProfile1D(
+        IReadOnlyList<List<PointMm>> leftPolys,
+        IReadOnlyList<List<PointMm>> rightPolys,
+        double res = 0.25)
+        => BuildHorizontalContactProfile1DFromEnvelopes(
+            BuildPolygonContactEnvelopes(leftPolys),
+            BuildPolygonContactEnvelopes(rightPolys),
+            res);
+
+    private static ContactProfile1D BuildVerticalContactProfile1DFromEnvelopes(
+        PolygonContactEnvelopes bottom,
+        PolygonContactEnvelopes top,
+        double res = 0.25)
+    {
+        var upperSegs = bottom.UpperX;
+        var lowerSegs = top.LowerX;
+        double aMinX = bottom.MinX, aMaxX = bottom.MaxX;
+        double bMinX = top.MinX, bMaxX = top.MaxX;
+        if (upperSegs.Length == 0 || lowerSegs.Length == 0 || aMinX >= aMaxX || bMinX >= bMaxX)
             return new ContactProfile1D(res, 0, 0, Array.Empty<double>(), 0, 0);
 
         int nA = Math.Max(1, (int)Math.Ceiling((aMaxX - aMinX) / res));
@@ -2128,69 +2569,35 @@ public static class AutoNestingEngine
         Array.Fill(upperA, double.NegativeInfinity);
         Array.Fill(lowerB, double.PositiveInfinity);
 
-        foreach (var poly in bottomPolys)
+        for (int i = 0; i < upperSegs.Length; i++)
         {
-            int n = poly.Count;
-            if (n < 3) continue;
-            for (int i = 0; i < n; i++)
+            var seg = upperSegs[i];
+            int b0 = Math.Clamp((int)Math.Floor((seg.A0 - aMinX) / res), 0, nA - 1);
+            int b1 = Math.Clamp((int)Math.Floor((seg.A1 - aMinX) / res), 0, nA - 1);
+            for (int b = b0; b <= b1; b++)
             {
-                var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double xLo = Math.Min(p0.X, p1.X);
-                double xHi = Math.Max(p0.X, p1.X);
-                int b0 = Math.Clamp((int)Math.Floor((xLo - aMinX) / res), 0, nA - 1);
-                int b1 = Math.Clamp((int)Math.Floor((xHi - aMinX) / res), 0, nA - 1);
-                double dx = p1.X - p0.X;
-                for (int b = b0; b <= b1; b++)
-                {
-                    double yMax;
-                    if (Math.Abs(dx) <= 1e-9)
-                    {
-                        yMax = Math.Max(p0.Y, p1.Y);
-                    }
-                    else
-                    {
-                        double seg0 = Math.Max(xLo, aMinX + b * res);
-                        double seg1 = Math.Min(xHi, aMinX + (b + 1) * res);
-                        double y0 = p0.Y + (seg0 - p0.X) / dx * (p1.Y - p0.Y);
-                        double y1 = p0.Y + (seg1 - p0.X) / dx * (p1.Y - p0.Y);
-                        yMax = Math.Max(y0, y1);
-                    }
-                    if (yMax > upperA[b]) upperA[b] = yMax;
-                }
+                double s0 = Math.Max(seg.A0, aMinX + b * res);
+                double s1 = Math.Min(seg.A1, aMinX + (b + 1) * res);
+                double y0 = seg.V0 + (s0 - seg.A0) * seg.Slope;
+                double y1 = seg.V0 + (s1 - seg.A0) * seg.Slope;
+                double yMax = y0 >= y1 ? y0 : y1;
+                if (yMax > upperA[b]) upperA[b] = yMax;
             }
         }
 
-        foreach (var poly in topPolys)
+        for (int i = 0; i < lowerSegs.Length; i++)
         {
-            int n = poly.Count;
-            if (n < 3) continue;
-            for (int i = 0; i < n; i++)
+            var seg = lowerSegs[i];
+            int b0 = Math.Clamp((int)Math.Floor((seg.A0 - bMinX) / res), 0, nB - 1);
+            int b1 = Math.Clamp((int)Math.Floor((seg.A1 - bMinX) / res), 0, nB - 1);
+            for (int b = b0; b <= b1; b++)
             {
-                var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double xLo = Math.Min(p0.X, p1.X);
-                double xHi = Math.Max(p0.X, p1.X);
-                int b0 = Math.Clamp((int)Math.Floor((xLo - bMinX) / res), 0, nB - 1);
-                int b1 = Math.Clamp((int)Math.Floor((xHi - bMinX) / res), 0, nB - 1);
-                double dx = p1.X - p0.X;
-                for (int b = b0; b <= b1; b++)
-                {
-                    double yMin;
-                    if (Math.Abs(dx) <= 1e-9)
-                    {
-                        yMin = Math.Min(p0.Y, p1.Y);
-                    }
-                    else
-                    {
-                        double seg0 = Math.Max(xLo, bMinX + b * res);
-                        double seg1 = Math.Min(xHi, bMinX + (b + 1) * res);
-                        double y0 = p0.Y + (seg0 - p0.X) / dx * (p1.Y - p0.Y);
-                        double y1 = p0.Y + (seg1 - p0.X) / dx * (p1.Y - p0.Y);
-                        yMin = Math.Min(y0, y1);
-                    }
-                    if (yMin < lowerB[b]) lowerB[b] = yMin;
-                }
+                double s0 = Math.Max(seg.A0, bMinX + b * res);
+                double s1 = Math.Min(seg.A1, bMinX + (b + 1) * res);
+                double y0 = seg.V0 + (s0 - seg.A0) * seg.Slope;
+                double y1 = seg.V0 + (s1 - seg.A0) * seg.Slope;
+                double yMin = y0 <= y1 ? y0 : y1;
+                if (yMin < lowerB[b]) lowerB[b] = yMin;
             }
         }
 
@@ -2219,26 +2626,16 @@ public static class AutoNestingEngine
         return new ContactProfile1D(res, bMinX - aMinX, kMin, profile, aMinX - bMaxX, aMaxX - bMinX);
     }
 
-    private static ContactProfile1D BuildHorizontalContactProfile1D(
-        IReadOnlyList<List<PointMm>> leftPolys,
-        IReadOnlyList<List<PointMm>> rightPolys,
+    private static ContactProfile1D BuildHorizontalContactProfile1DFromEnvelopes(
+        PolygonContactEnvelopes left,
+        PolygonContactEnvelopes right,
         double res = 0.25)
     {
-        static void GetYBounds(IReadOnlyList<List<PointMm>> polys, out double minY, out double maxY)
-        {
-            minY = double.MaxValue;
-            maxY = double.MinValue;
-            foreach (var poly in polys)
-                foreach (var p in poly)
-                {
-                    if (p.Y < minY) minY = p.Y;
-                    if (p.Y > maxY) maxY = p.Y;
-                }
-        }
-
-        GetYBounds(leftPolys, out double aMinY, out double aMaxY);
-        GetYBounds(rightPolys, out double bMinY, out double bMaxY);
-        if (aMinY >= aMaxY || bMinY >= bMaxY)
+        var rightSegs = left.RightY;
+        var leftSegs = right.LeftY;
+        double aMinY = left.MinY, aMaxY = left.MaxY;
+        double bMinY = right.MinY, bMaxY = right.MaxY;
+        if (rightSegs.Length == 0 || leftSegs.Length == 0 || aMinY >= aMaxY || bMinY >= bMaxY)
             return new ContactProfile1D(res, 0, 0, Array.Empty<double>(), 0, 0);
 
         int nA = Math.Max(1, (int)Math.Ceiling((aMaxY - aMinY) / res));
@@ -2248,69 +2645,35 @@ public static class AutoNestingEngine
         Array.Fill(rightA, double.NegativeInfinity);
         Array.Fill(leftB, double.PositiveInfinity);
 
-        foreach (var poly in leftPolys)
+        for (int i = 0; i < rightSegs.Length; i++)
         {
-            int n = poly.Count;
-            if (n < 3) continue;
-            for (int i = 0; i < n; i++)
+            var seg = rightSegs[i];
+            int b0 = Math.Clamp((int)Math.Floor((seg.A0 - aMinY) / res), 0, nA - 1);
+            int b1 = Math.Clamp((int)Math.Floor((seg.A1 - aMinY) / res), 0, nA - 1);
+            for (int b = b0; b <= b1; b++)
             {
-                var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double yLo = Math.Min(p0.Y, p1.Y);
-                double yHi = Math.Max(p0.Y, p1.Y);
-                int b0 = Math.Clamp((int)Math.Floor((yLo - aMinY) / res), 0, nA - 1);
-                int b1 = Math.Clamp((int)Math.Floor((yHi - aMinY) / res), 0, nA - 1);
-                double dy = p1.Y - p0.Y;
-                for (int b = b0; b <= b1; b++)
-                {
-                    double xMax;
-                    if (Math.Abs(dy) <= 1e-9)
-                    {
-                        xMax = Math.Max(p0.X, p1.X);
-                    }
-                    else
-                    {
-                        double seg0 = Math.Max(yLo, aMinY + b * res);
-                        double seg1 = Math.Min(yHi, aMinY + (b + 1) * res);
-                        double x0 = p0.X + (seg0 - p0.Y) / dy * (p1.X - p0.X);
-                        double x1 = p0.X + (seg1 - p0.Y) / dy * (p1.X - p0.X);
-                        xMax = Math.Max(x0, x1);
-                    }
-                    if (xMax > rightA[b]) rightA[b] = xMax;
-                }
+                double s0 = Math.Max(seg.A0, aMinY + b * res);
+                double s1 = Math.Min(seg.A1, aMinY + (b + 1) * res);
+                double x0 = seg.V0 + (s0 - seg.A0) * seg.Slope;
+                double x1 = seg.V0 + (s1 - seg.A0) * seg.Slope;
+                double xMax = x0 >= x1 ? x0 : x1;
+                if (xMax > rightA[b]) rightA[b] = xMax;
             }
         }
 
-        foreach (var poly in rightPolys)
+        for (int i = 0; i < leftSegs.Length; i++)
         {
-            int n = poly.Count;
-            if (n < 3) continue;
-            for (int i = 0; i < n; i++)
+            var seg = leftSegs[i];
+            int b0 = Math.Clamp((int)Math.Floor((seg.A0 - bMinY) / res), 0, nB - 1);
+            int b1 = Math.Clamp((int)Math.Floor((seg.A1 - bMinY) / res), 0, nB - 1);
+            for (int b = b0; b <= b1; b++)
             {
-                var p0 = poly[i];
-                var p1 = poly[(i + 1) % n];
-                double yLo = Math.Min(p0.Y, p1.Y);
-                double yHi = Math.Max(p0.Y, p1.Y);
-                int b0 = Math.Clamp((int)Math.Floor((yLo - bMinY) / res), 0, nB - 1);
-                int b1 = Math.Clamp((int)Math.Floor((yHi - bMinY) / res), 0, nB - 1);
-                double dy = p1.Y - p0.Y;
-                for (int b = b0; b <= b1; b++)
-                {
-                    double xMin;
-                    if (Math.Abs(dy) <= 1e-9)
-                    {
-                        xMin = Math.Min(p0.X, p1.X);
-                    }
-                    else
-                    {
-                        double seg0 = Math.Max(yLo, bMinY + b * res);
-                        double seg1 = Math.Min(yHi, bMinY + (b + 1) * res);
-                        double x0 = p0.X + (seg0 - p0.Y) / dy * (p1.X - p0.X);
-                        double x1 = p0.X + (seg1 - p0.Y) / dy * (p1.X - p0.X);
-                        xMin = Math.Min(x0, x1);
-                    }
-                    if (xMin < leftB[b]) leftB[b] = xMin;
-                }
+                double s0 = Math.Max(seg.A0, bMinY + b * res);
+                double s1 = Math.Min(seg.A1, bMinY + (b + 1) * res);
+                double x0 = seg.V0 + (s0 - seg.A0) * seg.Slope;
+                double x1 = seg.V0 + (s1 - seg.A0) * seg.Slope;
+                double xMin = x0 <= x1 ? x0 : x1;
+                if (xMin < leftB[b]) leftB[b] = xMin;
             }
         }
 
@@ -2353,8 +2716,8 @@ public static class AutoNestingEngine
     }
 
     private static double EvalExactRowContact(
-        IReadOnlyList<List<PointMm>> bottomPolys,
-        IReadOnlyList<List<PointMm>> topPolys,
+        PolygonContactEnvelopes bottomEnv,
+        PolygonContactEnvelopes topEnv,
         double bottomW,
         double topW,
         double spacingMm,
@@ -2370,15 +2733,15 @@ public static class AutoNestingEngine
         {
             double u = shiftX + m * stepX;
             if (u < minU || u > maxU) continue;
-            double d = ComputeMinVerticalContactMm(bottomPolys, topPolys, u);
+            double d = ComputeMinEnvelopeContactMm(bottomEnv.UpperX, topEnv.LowerX, u);
             if (d > dy) dy = d;
         }
         return dy;
     }
 
     private static double EvalExactColumnContact(
-        IReadOnlyList<List<PointMm>> leftPolys,
-        IReadOnlyList<List<PointMm>> rightPolys,
+        PolygonContactEnvelopes leftEnv,
+        PolygonContactEnvelopes rightEnv,
         double leftH,
         double rightH,
         double spacingMm,
@@ -2394,11 +2757,37 @@ public static class AutoNestingEngine
         {
             double v = shiftY + m * stepY;
             if (v < minV || v > maxV) continue;
-            double d = ComputeMinHorizontalContactMm(leftPolys, rightPolys, v);
+            double d = ComputeMinEnvelopeContactMm(leftEnv.RightY, rightEnv.LeftY, v);
             if (d > dx) dx = d;
         }
         return dx;
     }
+
+    private static double EvalExactRowContact(
+        IReadOnlyList<List<PointMm>> bottomPolys,
+        IReadOnlyList<List<PointMm>> topPolys,
+        double bottomW,
+        double topW,
+        double spacingMm,
+        double stepX,
+        double shiftX)
+        => EvalExactRowContact(
+            BuildPolygonContactEnvelopes(bottomPolys),
+            BuildPolygonContactEnvelopes(topPolys),
+            bottomW, topW, spacingMm, stepX, shiftX);
+
+    private static double EvalExactColumnContact(
+        IReadOnlyList<List<PointMm>> leftPolys,
+        IReadOnlyList<List<PointMm>> rightPolys,
+        double leftH,
+        double rightH,
+        double spacingMm,
+        double stepY,
+        double shiftY)
+        => EvalExactColumnContact(
+            BuildPolygonContactEnvelopes(leftPolys),
+            BuildPolygonContactEnvelopes(rightPolys),
+            leftH, rightH, spacingMm, stepY, shiftY);
 
     private readonly record struct CoupledRowLatticeSpec(
         double StepX,
@@ -2427,37 +2816,79 @@ public static class AutoNestingEngine
         double stepX, double shiftXB, double stepYAB, double stepYBA,
         bool startRowB, double printW, double printH)
     {
-        int total = 0;
-        double maxEndX = 0, maxEndY = 0;
-        double curY = 0;
-        bool isRowB = startRowB;
-        int guard = 0;
-        while (guard++ < 10000)
+        double pairStep = stepYAB + stepYBA;
+        if (pairStep < 1e-6)
         {
-            double w = isRowB ? wB : wA;
-            double h = isRowB ? hB : hA;
-            if (curY + h > printH + 1e-6)
-                break;
-
-            double sx = isRowB ? shiftXB : 0.0;
-            if (sx + w <= printW + 1e-6)
+            // Degenerate zero-advance fallback (0-2 rows before break)
+            int totalFb = 0;
+            double maxEndXFb = 0, maxEndYFb = 0, curY = 0;
+            bool isRowB = startRowB;
+            for (int g = 0; g < 4; g++)
             {
-                int cols = (int)Math.Floor((printW - w - sx + 1e-6) / stepX) + 1;
-                if (cols > 0)
+                double w = isRowB ? wB : wA;
+                double h = isRowB ? hB : hA;
+                if (curY + h > printH + 1e-6) break;
+                double sx = isRowB ? shiftXB : 0.0;
+                if (sx + w <= printW + 1e-6)
                 {
-                    total += cols;
-                    double endX = sx + (cols - 1) * stepX + w;
-                    if (endX > maxEndX) maxEndX = endX;
-                    double endY = curY + h;
-                    if (endY > maxEndY) maxEndY = endY;
+                    int cols = (int)Math.Floor((printW - w - sx + 1e-6) / stepX) + 1;
+                    if (cols > 0)
+                    {
+                        totalFb += cols;
+                        maxEndXFb = Math.Max(maxEndXFb, sx + (cols - 1) * stepX + w);
+                        maxEndYFb = Math.Max(maxEndYFb, curY + h);
+                    }
                 }
+                double dy = isRowB ? stepYBA : stepYAB;
+                if (!isRowB && dy < 1e-6 && stepYBA < 1e-6) break;
+                curY += dy;
+                isRowB = !isRowB;
             }
+            return (totalFb, maxEndXFb + maxEndYFb);
+        }
 
-            double dy = isRowB ? stepYBA : stepYAB;
-            if (!isRowB && dy < 1e-6 && stepYBA < 1e-6)
-                break;
-            curY += dy;
-            isRowB = !isRowB;
+        double w0 = startRowB ? wB : wA;
+        double h0 = startRowB ? hB : hA;
+        double sx0 = startRowB ? shiftXB : 0.0;
+        double step0 = startRowB ? stepYBA : stepYAB;
+
+        double w1 = startRowB ? wA : wB;
+        double h1 = startRowB ? hA : hB;
+        double sx1 = startRowB ? 0.0 : shiftXB;
+
+        int rawN0 = h0 <= printH + 1e-6 ? (int)Math.Floor((printH - h0 + 1e-6) / pairStep) + 1 : 0;
+        int rawN1 = rawN0 > 0 && step0 + h1 <= printH + 1e-6
+            ? (int)Math.Floor((printH - h1 - step0 + 1e-6) / pairStep) + 1
+            : 0;
+
+        int n0 = Math.Min(rawN0, rawN1 + 1);
+        int n1 = Math.Min(rawN1, n0);
+        if (n0 + n1 > 10000)
+        {
+            n0 = 5000;
+            n1 = 5000;
+        }
+
+        int cols0 = n0 > 0 && sx0 + w0 <= printW + 1e-6
+            ? Math.Max(0, (int)Math.Floor((printW - w0 - sx0 + 1e-6) / stepX) + 1)
+            : 0;
+        int cols1 = n1 > 0 && sx1 + w1 <= printW + 1e-6
+            ? Math.Max(0, (int)Math.Floor((printW - w1 - sx1 + 1e-6) / stepX) + 1)
+            : 0;
+
+        int total = n0 * cols0 + n1 * cols1;
+        double maxEndX = 0, maxEndY = 0;
+        if (cols0 > 0)
+        {
+            maxEndX = sx0 + (cols0 - 1) * stepX + w0;
+            maxEndY = (n0 - 1) * pairStep + h0;
+        }
+        if (cols1 > 0)
+        {
+            double ex1 = sx1 + (cols1 - 1) * stepX + w1;
+            double ey1 = step0 + (n1 - 1) * pairStep + h1;
+            if (ex1 > maxEndX) maxEndX = ex1;
+            if (ey1 > maxEndY) maxEndY = ey1;
         }
         return (total, maxEndX + maxEndY);
     }
@@ -2467,39 +2898,116 @@ public static class AutoNestingEngine
         double stepY, double shiftYB, double stepXAB, double stepXBA,
         bool startColB, double printW, double printH)
     {
-        int total = 0;
-        double maxEndX = 0, maxEndY = 0;
-        double curX = 0;
-        bool isColB = startColB;
-        int guard = 0;
-        while (guard++ < 10000)
+        double pairStep = stepXAB + stepXBA;
+        if (pairStep < 1e-6)
         {
-            double w = isColB ? wB : wA;
-            double h = isColB ? hB : hA;
-            if (curX + w > printW + 1e-6)
-                break;
-
-            double sy = isColB ? shiftYB : 0.0;
-            if (sy + h <= printH + 1e-6)
+            int totalFb = 0;
+            double maxEndXFb = 0, maxEndYFb = 0, curX = 0;
+            bool isColB = startColB;
+            for (int g = 0; g < 4; g++)
             {
-                int rows = (int)Math.Floor((printH - h - sy + 1e-6) / stepY) + 1;
-                if (rows > 0)
+                double w = isColB ? wB : wA;
+                double h = isColB ? hB : hA;
+                if (curX + w > printW + 1e-6) break;
+                double sy = isColB ? shiftYB : 0.0;
+                if (sy + h <= printH + 1e-6)
                 {
-                    total += rows;
-                    double endX = curX + w;
-                    if (endX > maxEndX) maxEndX = endX;
-                    double endY = sy + (rows - 1) * stepY + h;
-                    if (endY > maxEndY) maxEndY = endY;
+                    int rows = (int)Math.Floor((printH - h - sy + 1e-6) / stepY) + 1;
+                    if (rows > 0)
+                    {
+                        totalFb += rows;
+                        maxEndXFb = Math.Max(maxEndXFb, curX + w);
+                        maxEndYFb = Math.Max(maxEndYFb, sy + (rows - 1) * stepY + h);
+                    }
                 }
+                double dx = isColB ? stepXBA : stepXAB;
+                if (!isColB && dx < 1e-6 && stepXBA < 1e-6) break;
+                curX += dx;
+                isColB = !isColB;
             }
+            return (totalFb, maxEndXFb + maxEndYFb);
+        }
 
-            double dx = isColB ? stepXBA : stepXAB;
-            if (!isColB && dx < 1e-6 && stepXBA < 1e-6)
-                break;
-            curX += dx;
-            isColB = !isColB;
+        double w0 = startColB ? wB : wA;
+        double h0 = startColB ? hB : hA;
+        double sy0 = startColB ? shiftYB : 0.0;
+        double step0 = startColB ? stepXBA : stepXAB;
+
+        double w1 = startColB ? wA : wB;
+        double h1 = startColB ? hA : hB;
+        double sy1 = startColB ? 0.0 : shiftYB;
+
+        int rawN0 = w0 <= printW + 1e-6 ? (int)Math.Floor((printW - w0 + 1e-6) / pairStep) + 1 : 0;
+        int rawN1 = rawN0 > 0 && step0 + w1 <= printW + 1e-6
+            ? (int)Math.Floor((printW - w1 - step0 + 1e-6) / pairStep) + 1
+            : 0;
+
+        int n0 = Math.Min(rawN0, rawN1 + 1);
+        int n1 = Math.Min(rawN1, n0);
+        if (n0 + n1 > 10000)
+        {
+            n0 = 5000;
+            n1 = 5000;
+        }
+
+        int rows0 = n0 > 0 && sy0 + h0 <= printH + 1e-6
+            ? Math.Max(0, (int)Math.Floor((printH - h0 - sy0 + 1e-6) / stepY) + 1)
+            : 0;
+        int rows1 = n1 > 0 && sy1 + h1 <= printH + 1e-6
+            ? Math.Max(0, (int)Math.Floor((printH - h1 - sy1 + 1e-6) / stepY) + 1)
+            : 0;
+
+        int total = n0 * rows0 + n1 * rows1;
+        double maxEndX = 0, maxEndY = 0;
+        if (rows0 > 0)
+        {
+            maxEndX = (n0 - 1) * pairStep + w0;
+            maxEndY = sy0 + (rows0 - 1) * stepY + h0;
+        }
+        if (rows1 > 0)
+        {
+            double ex1 = step0 + (n1 - 1) * pairStep + w1;
+            double ey1 = sy1 + (rows1 - 1) * stepY + h1;
+            if (ex1 > maxEndX) maxEndX = ex1;
+            if (ey1 > maxEndY) maxEndY = ey1;
         }
         return (total, maxEndX + maxEndY);
+    }
+
+    private static bool AnyMarkOverlapsY(PreparedDesignVariant curVar, double curY, List<MarkKeepOutShape> markZones)
+    {
+        double cutY0 = curY, cutY1 = curY + curVar.BoxHeightMm;
+        double resY0 = curY - MarkBleedReserveMm, resY1 = curY + curVar.BoxHeightMm + MarkBleedReserveMm;
+        double artY0 = curY - curVar.BoxMinY, artY1 = artY0 + curVar.RotArtHeightMm;
+        double rY0 = resY0 < artY0 ? resY0 : artY0;
+        double rY1 = resY1 > artY1 ? resY1 : artY1;
+
+        for (int m = 0; m < markZones.Count; m++)
+        {
+            var mz = markZones[m];
+            if ((cutY0 < mz.CutBounds.Y + mz.CutBounds.H - 1e-6 && cutY1 > mz.CutBounds.Y + 1e-6) ||
+                (rY0 < mz.Bounds.Y + mz.Bounds.H - 1e-6 && rY1 > mz.Bounds.Y + 1e-6))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool AnyMarkOverlapsX(PreparedDesignVariant curVar, double curX, List<MarkKeepOutShape> markZones)
+    {
+        double cutX0 = curX, cutX1 = curX + curVar.BoxWidthMm;
+        double resX0 = curX - MarkBleedReserveMm, resX1 = curX + curVar.BoxWidthMm + MarkBleedReserveMm;
+        double artX0 = curX - curVar.BoxMinX, artX1 = artX0 + curVar.RotArtWidthMm;
+        double rX0 = resX0 < artX0 ? resX0 : artX0;
+        double rX1 = resX1 > artX1 ? resX1 : artX1;
+
+        for (int m = 0; m < markZones.Count; m++)
+        {
+            var mz = markZones[m];
+            if ((cutX0 < mz.CutBounds.X + mz.CutBounds.W - 1e-6 && cutX1 > mz.CutBounds.X + 1e-6) ||
+                (rX0 < mz.Bounds.X + mz.Bounds.W - 1e-6 && rX1 > mz.Bounds.X + 1e-6))
+                return true;
+        }
+        return false;
     }
 
     private static (int PlacedCount, double MaxEndX, double MaxEndY, int FullCols, int FullRows)
@@ -2515,15 +3023,18 @@ public static class AutoNestingEngine
             double printW,
             double printH,
             List<MarkKeepOutShape> markZones,
-            int maxItems)
+            int maxItems,
+            int maxColsOverride = 0,
+            int maxRowsOverride = 0)
     {
         double maxEndX = 0, maxEndY = 0;
         int fullCols = 0, fullRows = 0;
+        int rowLimit = maxRowsOverride > 0 ? maxRowsOverride : 10000;
         {
             double simY = 0;
             bool simRowB = startRowB;
             int guard = 0;
-            while (guard++ < 10000)
+            while (guard++ < rowLimit)
             {
                 var v = simRowB ? varB : varA;
                 if (simY + v.BoxHeightMm > printH + 1e-6)
@@ -2532,6 +3043,8 @@ public static class AutoNestingEngine
                 if (sx + v.BoxWidthMm <= printW + 1e-6)
                 {
                     int cols = (int)Math.Floor((printW - v.BoxWidthMm - sx + 1e-6) / stepX) + 1;
+                    if (maxColsOverride > 0 && cols > maxColsOverride)
+                        cols = maxColsOverride;
                     if (cols > 0)
                     {
                         if (cols > fullCols) fullCols = cols;
@@ -2550,6 +3063,15 @@ public static class AutoNestingEngine
             }
         }
 
+        bool hasMarks = markZones.Count > 0;
+        if (!hasMarks && maxColsOverride == 0 && maxRowsOverride == 0)
+        {
+            var (rawCount, _) = SimulateRowLatticeRaw(
+                varA.BoxWidthMm, varA.BoxHeightMm, varB.BoxWidthMm, varB.BoxHeightMm,
+                stepX, shiftXB, stepYAB, stepYBA, startRowB, printW, printH);
+            return (Math.Min(maxItems, rawCount), maxEndX, maxEndY, fullCols, fullRows);
+        }
+
         double originX = centerLattice && maxEndX > 0 ? Math.Max(0.0, (printW - maxEndX) * 0.5) : 0.0;
         double originY = centerLattice && maxEndY > 0 ? Math.Max(0.0, (printH - maxEndY) * 0.5) : 0.0;
 
@@ -2557,17 +3079,34 @@ public static class AutoNestingEngine
         double curY = originY;
         bool isRowB = startRowB;
         int rowGuard = 0;
-        while (placed < maxItems && rowGuard++ < 10000)
+        while (placed < maxItems && rowGuard++ < rowLimit)
         {
             var curVar = isRowB ? varB : varA;
             if (curY + curVar.BoxHeightMm > printH + 1e-6)
                 break;
             double startX = originX + (isRowB ? shiftXB : 0.0);
-            double curMaxX = printW - curVar.BoxWidthMm + 1e-6;
-            for (double px = startX; px <= curMaxX && placed < maxItems; px += stepX)
+            if (startX + curVar.BoxWidthMm <= printW + 1e-6)
             {
-                if (!OverlapsMarkZones(curVar, px, curY, markZones))
-                    placed++;
+                int rowCols = (int)Math.Floor((printW - curVar.BoxWidthMm - startX + 1e-6) / stepX) + 1;
+                if (maxColsOverride > 0 && rowCols > maxColsOverride)
+                    rowCols = maxColsOverride;
+
+                if (rowCols > 0)
+                {
+                    if (!hasMarks || !AnyMarkOverlapsY(curVar, curY, markZones))
+                    {
+                        placed = Math.Min(maxItems, placed + rowCols);
+                    }
+                    else
+                    {
+                        for (int c = 0; c < rowCols && placed < maxItems; c++)
+                        {
+                            double px = startX + c * stepX;
+                            if (!AnyMarkOverlapsX(curVar, px, markZones) || !OverlapsMarkZones(curVar, px, curY, markZones))
+                                placed++;
+                        }
+                    }
+                }
             }
             double dy = isRowB ? stepYBA : stepYAB;
             if (!isRowB && dy < 1e-6 && stepYBA < 1e-6)
@@ -2592,15 +3131,18 @@ public static class AutoNestingEngine
             double printW,
             double printH,
             List<MarkKeepOutShape> markZones,
-            int maxItems)
+            int maxItems,
+            int maxColsOverride = 0,
+            int maxRowsOverride = 0)
     {
         double maxEndX = 0, maxEndY = 0;
         int fullCols = 0, fullRows = 0;
+        int colLimit = maxColsOverride > 0 ? maxColsOverride : 10000;
         {
             double simX = 0;
             bool simColB = startColB;
             int guard = 0;
-            while (guard++ < 10000)
+            while (guard++ < colLimit)
             {
                 var v = simColB ? varB : varA;
                 if (simX + v.BoxWidthMm > printW + 1e-6)
@@ -2609,6 +3151,8 @@ public static class AutoNestingEngine
                 if (sy + v.BoxHeightMm <= printH + 1e-6)
                 {
                     int rows = (int)Math.Floor((printH - v.BoxHeightMm - sy + 1e-6) / stepY) + 1;
+                    if (maxRowsOverride > 0 && rows > maxRowsOverride)
+                        rows = maxRowsOverride;
                     if (rows > 0)
                     {
                         if (rows > fullRows) fullRows = rows;
@@ -2627,6 +3171,15 @@ public static class AutoNestingEngine
             }
         }
 
+        bool hasMarks = markZones.Count > 0;
+        if (!hasMarks && maxColsOverride == 0 && maxRowsOverride == 0)
+        {
+            var (rawCount, _) = SimulateColLatticeRaw(
+                varA.BoxWidthMm, varA.BoxHeightMm, varB.BoxWidthMm, varB.BoxHeightMm,
+                stepY, shiftYB, stepXAB, stepXBA, startColB, printW, printH);
+            return (Math.Min(maxItems, rawCount), maxEndX, maxEndY, fullCols, fullRows);
+        }
+
         double originX = centerLattice && maxEndX > 0 ? Math.Max(0.0, (printW - maxEndX) * 0.5) : 0.0;
         double originY = centerLattice && maxEndY > 0 ? Math.Max(0.0, (printH - maxEndY) * 0.5) : 0.0;
 
@@ -2634,17 +3187,34 @@ public static class AutoNestingEngine
         double curX = originX;
         bool isColB = startColB;
         int colGuard = 0;
-        while (placed < maxItems && colGuard++ < 10000)
+        while (placed < maxItems && colGuard++ < colLimit)
         {
             var curVar = isColB ? varB : varA;
             if (curX + curVar.BoxWidthMm > printW + 1e-6)
                 break;
             double startY = originY + (isColB ? shiftYB : 0.0);
-            double curMaxY = printH - curVar.BoxHeightMm + 1e-6;
-            for (double py = startY; py <= curMaxY && placed < maxItems; py += stepY)
+            if (startY + curVar.BoxHeightMm <= printH + 1e-6)
             {
-                if (!OverlapsMarkZones(curVar, curX, py, markZones))
-                    placed++;
+                int colRows = (int)Math.Floor((printH - curVar.BoxHeightMm - startY + 1e-6) / stepY) + 1;
+                if (maxRowsOverride > 0 && colRows > maxRowsOverride)
+                    colRows = maxRowsOverride;
+
+                if (colRows > 0)
+                {
+                    if (!hasMarks || !AnyMarkOverlapsX(curVar, curX, markZones))
+                    {
+                        placed = Math.Min(maxItems, placed + colRows);
+                    }
+                    else
+                    {
+                        for (int r = 0; r < colRows && placed < maxItems; r++)
+                        {
+                            double py = startY + r * stepY;
+                            if (!AnyMarkOverlapsY(curVar, py, markZones) || !OverlapsMarkZones(curVar, curX, py, markZones))
+                                placed++;
+                        }
+                    }
+                }
             }
             double dx = isColB ? stepXBA : stepXAB;
             if (!isColB && dx < 1e-6 && stepXBA < 1e-6)
@@ -2664,15 +3234,19 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> markZones,
         double spacingMm,
         int maxItems,
-        bool isSharpRect)
+        bool isSharpRect,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         bool sameVar = ReferenceEquals(varA, varB);
+        var envA = varA.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(varA.SpacingPolygonsMm);
+        var envB = sameVar ? envA : (varB.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(varB.SpacingPolygonsMm));
+
         double baseStepX = Math.Max(1e-3, Math.Max(
-            ComputeMinHorizontalContactMm(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0),
-            sameVar ? 0.0 : ComputeMinHorizontalContactMm(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0)));
+            ComputeMinEnvelopeContactMm(envA.RightY, envA.LeftY, 0.0),
+            sameVar ? 0.0 : ComputeMinEnvelopeContactMm(envB.RightY, envB.LeftY, 0.0)));
         double minSameRowY = Math.Max(1e-3, Math.Max(
-            ComputeMinVerticalContactMm(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0),
-            sameVar ? 0.0 : ComputeMinVerticalContactMm(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0)));
+            ComputeMinEnvelopeContactMm(envA.UpperX, envA.LowerX, 0.0),
+            sameVar ? 0.0 : ComputeMinEnvelopeContactMm(envB.UpperX, envB.LowerX, 0.0)));
 
         // Fast O(1) path for SharpRect (no stagger or relaxation needed)
         if (isSharpRect && sameVar)
@@ -2687,13 +3261,15 @@ public static class AutoNestingEngine
             return new CoupledRowLatticeSpec(baseStepX, 0.0, minSameRowY, minSameRowY, false, true, true, cTrue.FullCols, cTrue.FullRows);
         }
 
-        var profAB = BuildVerticalContactProfile1D(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.25);
-        var profBA = sameVar ? profAB : BuildVerticalContactProfile1D(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.25);
+        var profAB = GetOrBuildContactProfile(profileCache, envA, envB, vertical: true, 0.25);
+        var profBA = sameVar ? profAB : GetOrBuildContactProfile(profileCache, envB, envA, vertical: true, 0.25);
 
         double maxW = Math.Max(varA.BoxWidthMm, varB.BoxWidthMm);
+        double minW = Math.Min(varA.BoxWidthMm, varB.BoxWidthMm);
         int cMax = Math.Max(1, (int)Math.Floor((printW - maxW + 1e-6) / baseStepX) + 1);
 
         var shortlist = new List<(double StepX, double ShiftX, bool IsTight, int EstCount, double EstExtent)>(24);
+        int pruneMinLooseCount = 0;
 
         void RecordRoughCandidate(double stepX, double shiftX, bool isTight)
         {
@@ -2724,7 +3300,8 @@ public static class AutoNestingEngine
                 }
             }
 
-            if (cnt <= 0) return;
+            if (cnt <= 0 || (!isTight && cnt < pruneMinLooseCount))
+                return;
 
             for (int i = 0; i < shortlist.Count; i++)
             {
@@ -2757,6 +3334,7 @@ public static class AutoNestingEngine
                 shortlist.RemoveRange(16, shortlist.Count - 16);
                 if (bestTightIdx >= 16)
                     shortlist[^1] = bestTight;
+                pruneMinLooseCount = shortlist[14].EstCount;
             }
         }
 
@@ -2805,8 +3383,9 @@ public static class AutoNestingEngine
                 }
 
                 // Sweep full stagger period [0, stepX) to catch (C, C-1) honeycombs & asymmetric teeth
+                double maxUsefulShift = c == 1 ? Math.Min(stepX, Math.Max(0.0, printW - minW)) : stepX;
                 double fullStep = Math.Max(1.0, stepX / 24.0);
-                for (double sx = fullStep; sx < stepX - 1e-4; sx += fullStep)
+                for (double sx = fullStep; sx < maxUsefulShift - 1e-4; sx += fullStep)
                     RecordRoughCandidate(stepX, sx, isTight);
             }
         }
@@ -2854,28 +3433,28 @@ public static class AutoNestingEngine
         for (int i = 0; i < takeExact; i++)
         {
             var c = shortlist[i];
-            AddExactRowCandidate(exactPool, varA, varB, sameVar, spacingMm, c.StepX, c.ShiftX, c.IsTight);
+            AddExactRowCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, c.StepX, c.ShiftX, c.IsTight);
         }
 
         // Ensure canonical tight candidates (shift=0, shift=0.5*baseStepX, and best tight) are always exact-evaluated
         int tightIdx = shortlist.FindIndex(x => x.IsTight);
         if (tightIdx >= takeExact)
-            AddExactRowCandidate(exactPool, varA, varB, sameVar, spacingMm, shortlist[tightIdx].StepX, shortlist[tightIdx].ShiftX, isTight: true);
-        AddExactRowCandidate(exactPool, varA, varB, sameVar, spacingMm, baseStepX, 0.0, isTight: true);
-        AddExactRowCandidate(exactPool, varA, varB, sameVar, spacingMm, baseStepX, baseStepX * 0.5, isTight: true);
+            AddExactRowCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, shortlist[tightIdx].StepX, shortlist[tightIdx].ShiftX, isTight: true);
+        AddExactRowCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, baseStepX, 0.0, isTight: true);
+        AddExactRowCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, baseStepX, baseStepX * 0.5, isTight: true);
 
         // Flush-baseline interlock (e.g. ▲▼ triangles sharing the exact same Y baseline with stepYAB == 0)
         if (!sameVar)
         {
-            double dxAB = ComputeMinHorizontalContactMm(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0);
-            double dxBA = ComputeMinHorizontalContactMm(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0);
+            double dxAB = ComputeMinEnvelopeContactMm(envA.RightY, envB.LeftY, 0.0);
+            double dxBA = ComputeMinEnvelopeContactMm(envB.RightY, envA.LeftY, 0.0);
             double flushStepX = Math.Max(baseStepX, dxAB + dxBA);
             if (flushStepX > 1e-3 && dxAB >= 0.0 && dxAB < flushStepX)
             {
-                double fyAA = EvalExactRowContact(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, flushStepX, 0.0);
-                double fyBB = EvalExactRowContact(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, flushStepX, 0.0);
-                double fyAB = EvalExactRowContact(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, flushStepX, dxAB);
-                double fyBA = EvalExactRowContact(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, flushStepX, -dxAB);
+                double fyAA = EvalExactRowContact(envA, envA, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, flushStepX, 0.0);
+                double fyBB = EvalExactRowContact(envB, envB, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, flushStepX, 0.0);
+                double fyAB = EvalExactRowContact(envA, envB, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, flushStepX, dxAB);
+                double fyBA = EvalExactRowContact(envB, envA, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, flushStepX, -dxAB);
                 double flushStepYBA = Math.Max(Math.Max(fyAA, fyBB), Math.Max(fyAB, fyBA));
                 if (flushStepYBA > 1e-3)
                     exactPool.Add((flushStepX, dxAB, 0.0, flushStepYBA, true));
@@ -2923,19 +3502,22 @@ public static class AutoNestingEngine
         if (!ReferenceEquals(varA.SpacingPolygonsMm, varA.ExactSpacingPolygonsMm) ||
             !ReferenceEquals(varB.SpacingPolygonsMm, varB.ExactSpacingPolygonsMm))
         {
+            var exEnvA = varA.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(varA.ExactSpacingPolygonsMm);
+            var exEnvB = sameVar ? exEnvA : (varB.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(varB.ExactSpacingPolygonsMm));
+
             double exactStepX = bestSpec.IsTightNoRelaxation
                 ? Math.Max(1e-3, Math.Max(
-                    ComputeMinHorizontalContactMm(varA.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, 0.0),
-                    sameVar ? 0.0 : ComputeMinHorizontalContactMm(varB.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, 0.0)))
+                    ComputeMinEnvelopeContactMm(exEnvA.RightY, exEnvA.LeftY, 0.0),
+                    sameVar ? 0.0 : ComputeMinEnvelopeContactMm(exEnvB.RightY, exEnvB.LeftY, 0.0)))
                 : bestSpec.StepX;
 
-            double dyAB = EvalExactRowContact(varA.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, exactStepX, bestSpec.ShiftXB);
+            double dyAB = EvalExactRowContact(exEnvA, exEnvB, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, exactStepX, bestSpec.ShiftXB);
             double dyBA = sameVar && Math.Abs(bestSpec.ShiftXB) < 1e-6
                 ? dyAB
-                : EvalExactRowContact(varB.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, exactStepX, -bestSpec.ShiftXB);
+                : EvalExactRowContact(exEnvB, exEnvA, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, exactStepX, -bestSpec.ShiftXB);
             double sameParityY = Math.Max(
-                EvalExactRowContact(varA.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, exactStepX, 0.0),
-                sameVar ? 0.0 : EvalExactRowContact(varB.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, exactStepX, 0.0));
+                EvalExactRowContact(exEnvA, exEnvA, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, exactStepX, 0.0),
+                sameVar ? 0.0 : EvalExactRowContact(exEnvB, exEnvB, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, exactStepX, 0.0));
 
             if (dyAB + dyBA < sameParityY)
             {
@@ -2965,6 +3547,8 @@ public static class AutoNestingEngine
         List<(double StepX, double ShiftX, double StepYAB, double StepYBA, bool IsTight)> pool,
         PreparedDesignVariant varA,
         PreparedDesignVariant varB,
+        PolygonContactEnvelopes envA,
+        PolygonContactEnvelopes envB,
         bool sameVar,
         double spacingMm,
         double stepX,
@@ -2979,13 +3563,13 @@ public static class AutoNestingEngine
                 return;
         }
 
-        double dyAB = EvalExactRowContact(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, stepX, shiftX);
+        double dyAB = EvalExactRowContact(envA, envB, varA.BoxWidthMm, varB.BoxWidthMm, spacingMm, stepX, shiftX);
         double dyBA = sameVar && Math.Abs(shiftX) < 1e-6
             ? dyAB
-            : EvalExactRowContact(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, stepX, -shiftX);
+            : EvalExactRowContact(envB, envA, varB.BoxWidthMm, varA.BoxWidthMm, spacingMm, stepX, -shiftX);
         double sameParityY = Math.Max(
-            EvalExactRowContact(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, stepX, 0.0),
-            sameVar ? 0.0 : EvalExactRowContact(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, stepX, 0.0));
+            EvalExactRowContact(envA, envA, varA.BoxWidthMm, varA.BoxWidthMm, spacingMm, stepX, 0.0),
+            sameVar ? 0.0 : EvalExactRowContact(envB, envB, varB.BoxWidthMm, varB.BoxWidthMm, spacingMm, stepX, 0.0));
 
         if (dyAB + dyBA < sameParityY)
         {
@@ -3006,15 +3590,19 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> markZones,
         double spacingMm,
         int maxItems,
-        bool isSharpRect)
+        bool isSharpRect,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         bool sameVar = ReferenceEquals(varA, varB);
+        var envA = varA.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(varA.SpacingPolygonsMm);
+        var envB = sameVar ? envA : (varB.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(varB.SpacingPolygonsMm));
+
         double baseStepY = Math.Max(1e-3, Math.Max(
-            ComputeMinVerticalContactMm(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0),
-            sameVar ? 0.0 : ComputeMinVerticalContactMm(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0)));
+            ComputeMinEnvelopeContactMm(envA.UpperX, envA.LowerX, 0.0),
+            sameVar ? 0.0 : ComputeMinEnvelopeContactMm(envB.UpperX, envB.LowerX, 0.0)));
         double minSameColX = Math.Max(1e-3, Math.Max(
-            ComputeMinHorizontalContactMm(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0),
-            sameVar ? 0.0 : ComputeMinHorizontalContactMm(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0)));
+            ComputeMinEnvelopeContactMm(envA.RightY, envA.LeftY, 0.0),
+            sameVar ? 0.0 : ComputeMinEnvelopeContactMm(envB.RightY, envB.LeftY, 0.0)));
 
         if (isSharpRect && sameVar)
         {
@@ -3028,13 +3616,15 @@ public static class AutoNestingEngine
             return new CoupledColLatticeSpec(baseStepY, 0.0, minSameColX, minSameColX, false, true, true, cTrue.FullCols, cTrue.FullRows);
         }
 
-        var profAB = BuildHorizontalContactProfile1D(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.25);
-        var profBA = sameVar ? profAB : BuildHorizontalContactProfile1D(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.25);
+        var profAB = GetOrBuildContactProfile(profileCache, envA, envB, vertical: false, 0.25);
+        var profBA = sameVar ? profAB : GetOrBuildContactProfile(profileCache, envB, envA, vertical: false, 0.25);
 
         double maxH = Math.Max(varA.BoxHeightMm, varB.BoxHeightMm);
+        double minH = Math.Min(varA.BoxHeightMm, varB.BoxHeightMm);
         int rMax = Math.Max(1, (int)Math.Floor((printH - maxH + 1e-6) / baseStepY) + 1);
 
         var shortlist = new List<(double StepY, double ShiftY, bool IsTight, int EstCount, double EstExtent)>(24);
+        int pruneMinLooseCount = 0;
 
         void RecordRoughCandidate(double stepY, double shiftY, bool isTight)
         {
@@ -3065,7 +3655,8 @@ public static class AutoNestingEngine
                 }
             }
 
-            if (cnt <= 0) return;
+            if (cnt <= 0 || (!isTight && cnt < pruneMinLooseCount))
+                return;
 
             for (int i = 0; i < shortlist.Count; i++)
             {
@@ -3096,6 +3687,7 @@ public static class AutoNestingEngine
                 shortlist.RemoveRange(16, shortlist.Count - 16);
                 if (bestTightIdx >= 16)
                     shortlist[^1] = bestTight;
+                pruneMinLooseCount = shortlist[14].EstCount;
             }
         }
 
@@ -3140,8 +3732,9 @@ public static class AutoNestingEngine
                         RecordRoughCandidate(stepY, sy, isTight);
                 }
 
+                double maxUsefulShift = r == 1 ? Math.Min(stepY, Math.Max(0.0, printH - minH)) : stepY;
                 double fullStep = Math.Max(1.0, stepY / 24.0);
-                for (double sy = fullStep; sy < stepY - 1e-4; sy += fullStep)
+                for (double sy = fullStep; sy < maxUsefulShift - 1e-4; sy += fullStep)
                     RecordRoughCandidate(stepY, sy, isTight);
             }
         }
@@ -3187,27 +3780,27 @@ public static class AutoNestingEngine
         for (int i = 0; i < takeExact; i++)
         {
             var c = shortlist[i];
-            AddExactColCandidate(exactPool, varA, varB, sameVar, spacingMm, c.StepY, c.ShiftY, c.IsTight);
+            AddExactColCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, c.StepY, c.ShiftY, c.IsTight);
         }
 
         int tightIdx = shortlist.FindIndex(x => x.IsTight);
         if (tightIdx >= takeExact)
-            AddExactColCandidate(exactPool, varA, varB, sameVar, spacingMm, shortlist[tightIdx].StepY, shortlist[tightIdx].ShiftY, isTight: true);
-        AddExactColCandidate(exactPool, varA, varB, sameVar, spacingMm, baseStepY, 0.0, isTight: true);
-        AddExactColCandidate(exactPool, varA, varB, sameVar, spacingMm, baseStepY, baseStepY * 0.5, isTight: true);
+            AddExactColCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, shortlist[tightIdx].StepY, shortlist[tightIdx].ShiftY, isTight: true);
+        AddExactColCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, baseStepY, 0.0, isTight: true);
+        AddExactColCandidate(exactPool, varA, varB, envA, envB, sameVar, spacingMm, baseStepY, baseStepY * 0.5, isTight: true);
 
         // Flush-baseline vertical interlock (e.g. rotated triangles sharing the same X column baseline)
         if (!sameVar)
         {
-            double dyAB = ComputeMinVerticalContactMm(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, 0.0);
-            double dyBA = ComputeMinVerticalContactMm(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, 0.0);
+            double dyAB = ComputeMinEnvelopeContactMm(envA.UpperX, envB.LowerX, 0.0);
+            double dyBA = ComputeMinEnvelopeContactMm(envB.UpperX, envA.LowerX, 0.0);
             double flushStepY = Math.Max(baseStepY, dyAB + dyBA);
             if (flushStepY > 1e-3 && dyAB >= 0.0 && dyAB < flushStepY)
             {
-                double fxAA = EvalExactColumnContact(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, flushStepY, 0.0);
-                double fxBB = EvalExactColumnContact(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, flushStepY, 0.0);
-                double fxAB = EvalExactColumnContact(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, flushStepY, dyAB);
-                double fxBA = EvalExactColumnContact(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, flushStepY, -dyAB);
+                double fxAA = EvalExactColumnContact(envA, envA, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, flushStepY, 0.0);
+                double fxBB = EvalExactColumnContact(envB, envB, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, flushStepY, 0.0);
+                double fxAB = EvalExactColumnContact(envA, envB, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, flushStepY, dyAB);
+                double fxBA = EvalExactColumnContact(envB, envA, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, flushStepY, -dyAB);
                 double flushStepXBA = Math.Max(Math.Max(fxAA, fxBB), Math.Max(fxAB, fxBA));
                 if (flushStepXBA > 1e-3)
                     exactPool.Add((flushStepY, dyAB, 0.0, flushStepXBA, true));
@@ -3254,19 +3847,22 @@ public static class AutoNestingEngine
         if (!ReferenceEquals(varA.SpacingPolygonsMm, varA.ExactSpacingPolygonsMm) ||
             !ReferenceEquals(varB.SpacingPolygonsMm, varB.ExactSpacingPolygonsMm))
         {
+            var exEnvA = varA.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(varA.ExactSpacingPolygonsMm);
+            var exEnvB = sameVar ? exEnvA : (varB.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(varB.ExactSpacingPolygonsMm));
+
             double exactStepY = bestSpec.IsTightNoRelaxation
                 ? Math.Max(1e-3, Math.Max(
-                    ComputeMinVerticalContactMm(varA.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, 0.0),
-                    sameVar ? 0.0 : ComputeMinVerticalContactMm(varB.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, 0.0)))
+                    ComputeMinEnvelopeContactMm(exEnvA.UpperX, exEnvA.LowerX, 0.0),
+                    sameVar ? 0.0 : ComputeMinEnvelopeContactMm(exEnvB.UpperX, exEnvB.LowerX, 0.0)))
                 : bestSpec.StepY;
 
-            double dxAB = EvalExactColumnContact(varA.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, exactStepY, bestSpec.ShiftYB);
+            double dxAB = EvalExactColumnContact(exEnvA, exEnvB, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, exactStepY, bestSpec.ShiftYB);
             double dxBA = sameVar && Math.Abs(bestSpec.ShiftYB) < 1e-6
                 ? dxAB
-                : EvalExactColumnContact(varB.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, exactStepY, -bestSpec.ShiftYB);
+                : EvalExactColumnContact(exEnvB, exEnvA, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, exactStepY, -bestSpec.ShiftYB);
             double sameParityX = Math.Max(
-                EvalExactColumnContact(varA.ExactSpacingPolygonsMm, varA.ExactSpacingPolygonsMm, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, exactStepY, 0.0),
-                sameVar ? 0.0 : EvalExactColumnContact(varB.ExactSpacingPolygonsMm, varB.ExactSpacingPolygonsMm, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, exactStepY, 0.0));
+                EvalExactColumnContact(exEnvA, exEnvA, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, exactStepY, 0.0),
+                sameVar ? 0.0 : EvalExactColumnContact(exEnvB, exEnvB, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, exactStepY, 0.0));
 
             if (dxAB + dxBA < sameParityX)
             {
@@ -3296,6 +3892,8 @@ public static class AutoNestingEngine
         List<(double StepY, double ShiftY, double StepXAB, double StepXBA, bool IsTight)> pool,
         PreparedDesignVariant varA,
         PreparedDesignVariant varB,
+        PolygonContactEnvelopes envA,
+        PolygonContactEnvelopes envB,
         bool sameVar,
         double spacingMm,
         double stepY,
@@ -3310,13 +3908,13 @@ public static class AutoNestingEngine
                 return;
         }
 
-        double dxAB = EvalExactColumnContact(varA.SpacingPolygonsMm, varB.SpacingPolygonsMm, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, stepY, shiftY);
+        double dxAB = EvalExactColumnContact(envA, envB, varA.BoxHeightMm, varB.BoxHeightMm, spacingMm, stepY, shiftY);
         double dxBA = sameVar && Math.Abs(shiftY) < 1e-6
             ? dxAB
-            : EvalExactColumnContact(varB.SpacingPolygonsMm, varA.SpacingPolygonsMm, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, stepY, -shiftY);
+            : EvalExactColumnContact(envB, envA, varB.BoxHeightMm, varA.BoxHeightMm, spacingMm, stepY, -shiftY);
         double sameParityX = Math.Max(
-            EvalExactColumnContact(varA.SpacingPolygonsMm, varA.SpacingPolygonsMm, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, stepY, 0.0),
-            sameVar ? 0.0 : EvalExactColumnContact(varB.SpacingPolygonsMm, varB.SpacingPolygonsMm, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, stepY, 0.0));
+            EvalExactColumnContact(envA, envA, varA.BoxHeightMm, varA.BoxHeightMm, spacingMm, stepY, 0.0),
+            sameVar ? 0.0 : EvalExactColumnContact(envB, envB, varB.BoxHeightMm, varB.BoxHeightMm, spacingMm, stepY, 0.0));
 
         if (dxAB + dxBA < sameParityX)
         {
@@ -3389,6 +3987,7 @@ public static class AutoNestingEngine
         double originX = centerLattice && maxEndX > 0 ? Math.Max(0.0, (printW - maxEndX) * 0.5) : 0.0;
         double originY = centerLattice && maxEndY > 0 ? Math.Max(0.0, (printH - maxEndY) * 0.5) : 0.0;
 
+        bool hasMarks = markZones.Count > 0;
         double curY = originY;
         bool isRowB = startRowB;
         int placedRowIdx = 0;
@@ -3400,13 +3999,14 @@ public static class AutoNestingEngine
 
             double startX = originX + (isRowB ? shiftXB : 0.0);
             double curMaxX = printW - curVar.BoxWidthMm + 1e-6;
+            bool rowHitsMarkY = hasMarks && AnyMarkOverlapsY(curVar, curY, markZones);
             int colCount = 0;
             for (double px = startX; px <= curMaxX && placements.Count < maxItems; px += stepX)
             {
                 if (maxColsOverride > 0 && colCount >= maxColsOverride)
                     break;
                 colCount++;
-                if (OverlapsMarkZones(curVar, px, curY, markZones))
+                if (rowHitsMarkY && AnyMarkOverlapsX(curVar, px, markZones) && OverlapsMarkZones(curVar, px, curY, markZones))
                     continue;
 
                 placements.Add(CreatePlacement(curVar, px + offsetX, curY + offsetY));
@@ -3485,6 +4085,7 @@ public static class AutoNestingEngine
         double originX = centerLattice && maxEndX > 0 ? Math.Max(0.0, (printW - maxEndX) * 0.5) : 0.0;
         double originY = centerLattice && maxEndY > 0 ? Math.Max(0.0, (printH - maxEndY) * 0.5) : 0.0;
 
+        bool hasMarks = markZones.Count > 0;
         double curX = originX;
         bool isColB = startColB;
         int placedColIdx = 0;
@@ -3496,13 +4097,14 @@ public static class AutoNestingEngine
 
             double startY = originY + (isColB ? shiftYB : 0.0);
             double curMaxY = printH - curVar.BoxHeightMm + 1e-6;
+            bool colHitsMarkX = hasMarks && AnyMarkOverlapsX(curVar, curX, markZones);
             int rowCount = 0;
             for (double py = startY; py <= curMaxY && placements.Count < maxItems; py += stepY)
             {
                 if (maxRowsOverride > 0 && rowCount >= maxRowsOverride)
                     break;
                 rowCount++;
-                if (OverlapsMarkZones(curVar, curX, py, markZones))
+                if (colHitsMarkX && AnyMarkOverlapsY(curVar, py, markZones) && OverlapsMarkZones(curVar, curX, py, markZones))
                     continue;
 
                 placements.Add(CreatePlacement(curVar, curX + offsetX, py + offsetY));
@@ -3556,17 +4158,18 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> stripMarks,
         double spacingMm,
         int remainingMaxItems,
-        bool isSharpRect)
+        bool isSharpRect,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         var rowRes = RunInterlockedRowTilingContinuous(
             orthoVar, orthoVar, null, stripW, stripH, stripOffsetX, stripOffsetY, stripMarks, spacingMm, remainingMaxItems,
-            isUpright0: false, isSharpRect: isSharpRect, allowOrthoRemainder: false);
+            isUpright0: false, isSharpRect: isSharpRect, allowOrthoRemainder: false, profileCache);
         if (isSharpRect)
             return rowRes;
 
         var colRes = RunInterlockedColumnTilingContinuous(
             orthoVar, orthoVar, null, stripW, stripH, stripOffsetX, stripOffsetY, stripMarks, spacingMm, remainingMaxItems,
-            isUpright0: false, isSharpRect: false, allowOrthoRemainder: false);
+            isUpright0: false, isSharpRect: false, allowOrthoRemainder: false, profileCache);
 
         return colRes.Placements.Count > rowRes.Placements.Count ||
                (colRes.Placements.Count == rowRes.Placements.Count && colRes.LatticeExtentMm < rowRes.LatticeExtentMm)
@@ -3592,33 +4195,47 @@ public static class AutoNestingEngine
         double spacingMm,
         int maxItems,
         bool isUpright0,
-        bool isSharpRect)
+        bool isSharpRect,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         ContinuousLatticeResult? bestMixed = null;
         int bestCount = baselineCount;
+        double orthoArea = Math.Max(1e-3, orthoVar.PolygonAreaMm2);
 
         void TryCombo(int maxColsOverride, int maxRowsOverride, bool rightStrip)
         {
-            var main = MaterializeRowLattice(
+            var mainEval = EvaluateRowLatticeMarkSafeCount(
                 varA, varB, spec.StepX, spec.ShiftXB, spec.StepYAB, spec.StepYBA,
-                spec.StartRowB, centerLattice: false, maxColsOverride, maxRowsOverride,
-                printW, printH, offsetX, offsetY, markZones, maxItems);
-            if (main.Placements.Count == 0 || main.Placements.Count >= maxItems)
+                spec.StartRowB, centerLattice: false, printW, printH, markZones, maxItems,
+                maxColsOverride, maxRowsOverride);
+            if (mainEval.PlacedCount == 0 || mainEval.PlacedCount >= maxItems)
                 return;
 
-            int remCap = maxItems - main.Placements.Count;
+            int remCap = maxItems - mainEval.PlacedCount;
             if (rightStrip)
             {
-                double stripX0 = main.MaxEndX + spacingMm;
+                double stripX0 = mainEval.MaxEndX + spacingMm;
                 double remW = printW - stripX0;
                 if (remW < orthoVar.BoxWidthMm - 1e-6 || printH < orthoVar.BoxHeightMm - 1e-6)
                     return;
 
+                int stripAreaCap = Math.Min(remCap, (int)Math.Floor((remW * printH) / orthoArea) + 1);
+                if (mainEval.PlacedCount + stripAreaCap <= bestCount)
+                    return;
+
                 var stripMarks = TranslateMarkZones(markZones, -stripX0, 0.0);
-                var strip = BuildBestOrthoSubStrip(orthoVar, remW, printH, offsetX + stripX0, offsetY, stripMarks, spacingMm, remCap, isSharpRect);
-                int totalCount = main.Placements.Count + strip.Placements.Count;
+                var strip = BuildBestOrthoSubStrip(orthoVar, remW, printH, offsetX + stripX0, offsetY, stripMarks, spacingMm, remCap, isSharpRect, profileCache);
+                int totalCount = mainEval.PlacedCount + strip.Placements.Count;
                 if (strip.Placements.Count > 0 && totalCount > bestCount)
                 {
+                    var main = MaterializeRowLattice(
+                        varA, varB, spec.StepX, spec.ShiftXB, spec.StepYAB, spec.StepYBA,
+                        spec.StartRowB, centerLattice: false, maxColsOverride, maxRowsOverride,
+                        printW, printH, offsetX, offsetY, markZones, maxItems);
+                    totalCount = main.Placements.Count + strip.Placements.Count;
+                    if (totalCount <= bestCount)
+                        return;
+
                     bestCount = totalCount;
                     var combinedP = new List<NestedPlacement>(totalCount);
                     combinedP.AddRange(main.Placements);
@@ -3634,16 +4251,28 @@ public static class AutoNestingEngine
             }
             else
             {
-                double stripY0 = main.MaxEndY + spacingMm;
+                double stripY0 = mainEval.MaxEndY + spacingMm;
                 double remH = printH - stripY0;
                 if (remH < orthoVar.BoxHeightMm - 1e-6 || printW < orthoVar.BoxWidthMm - 1e-6)
                     return;
 
+                int stripAreaCap = Math.Min(remCap, (int)Math.Floor((printW * remH) / orthoArea) + 1);
+                if (mainEval.PlacedCount + stripAreaCap <= bestCount)
+                    return;
+
                 var stripMarks = TranslateMarkZones(markZones, 0.0, -stripY0);
-                var strip = BuildBestOrthoSubStrip(orthoVar, printW, remH, offsetX, offsetY + stripY0, stripMarks, spacingMm, remCap, isSharpRect);
-                int totalCount = main.Placements.Count + strip.Placements.Count;
+                var strip = BuildBestOrthoSubStrip(orthoVar, printW, remH, offsetX, offsetY + stripY0, stripMarks, spacingMm, remCap, isSharpRect, profileCache);
+                int totalCount = mainEval.PlacedCount + strip.Placements.Count;
                 if (strip.Placements.Count > 0 && totalCount > bestCount)
                 {
+                    var main = MaterializeRowLattice(
+                        varA, varB, spec.StepX, spec.ShiftXB, spec.StepYAB, spec.StepYBA,
+                        spec.StartRowB, centerLattice: false, maxColsOverride, maxRowsOverride,
+                        printW, printH, offsetX, offsetY, markZones, maxItems);
+                    totalCount = main.Placements.Count + strip.Placements.Count;
+                    if (totalCount <= bestCount)
+                        return;
+
                     bestCount = totalCount;
                     var combinedP = new List<NestedPlacement>(totalCount);
                     combinedP.AddRange(main.Placements);
@@ -3688,33 +4317,47 @@ public static class AutoNestingEngine
         double spacingMm,
         int maxItems,
         bool isUpright0,
-        bool isSharpRect)
+        bool isSharpRect,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         ContinuousLatticeResult? bestMixed = null;
         int bestCount = baselineCount;
+        double orthoArea = Math.Max(1e-3, orthoVar.PolygonAreaMm2);
 
         void TryCombo(int maxColsOverride, int maxRowsOverride, bool rightStrip)
         {
-            var main = MaterializeColumnLattice(
+            var mainEval = EvaluateColLatticeMarkSafeCount(
                 varA, varB, spec.StepY, spec.ShiftYB, spec.StepXAB, spec.StepXBA,
-                spec.StartColB, centerLattice: false, maxColsOverride, maxRowsOverride,
-                printW, printH, offsetX, offsetY, markZones, maxItems);
-            if (main.Placements.Count == 0 || main.Placements.Count >= maxItems)
+                spec.StartColB, centerLattice: false, printW, printH, markZones, maxItems,
+                maxColsOverride, maxRowsOverride);
+            if (mainEval.PlacedCount == 0 || mainEval.PlacedCount >= maxItems)
                 return;
 
-            int remCap = maxItems - main.Placements.Count;
+            int remCap = maxItems - mainEval.PlacedCount;
             if (rightStrip)
             {
-                double stripX0 = main.MaxEndX + spacingMm;
+                double stripX0 = mainEval.MaxEndX + spacingMm;
                 double remW = printW - stripX0;
                 if (remW < orthoVar.BoxWidthMm - 1e-6 || printH < orthoVar.BoxHeightMm - 1e-6)
                     return;
 
+                int stripAreaCap = Math.Min(remCap, (int)Math.Floor((remW * printH) / orthoArea) + 1);
+                if (mainEval.PlacedCount + stripAreaCap <= bestCount)
+                    return;
+
                 var stripMarks = TranslateMarkZones(markZones, -stripX0, 0.0);
-                var strip = BuildBestOrthoSubStrip(orthoVar, remW, printH, offsetX + stripX0, offsetY, stripMarks, spacingMm, remCap, isSharpRect);
-                int totalCount = main.Placements.Count + strip.Placements.Count;
+                var strip = BuildBestOrthoSubStrip(orthoVar, remW, printH, offsetX + stripX0, offsetY, stripMarks, spacingMm, remCap, isSharpRect, profileCache);
+                int totalCount = mainEval.PlacedCount + strip.Placements.Count;
                 if (strip.Placements.Count > 0 && totalCount > bestCount)
                 {
+                    var main = MaterializeColumnLattice(
+                        varA, varB, spec.StepY, spec.ShiftYB, spec.StepXAB, spec.StepXBA,
+                        spec.StartColB, centerLattice: false, maxColsOverride, maxRowsOverride,
+                        printW, printH, offsetX, offsetY, markZones, maxItems);
+                    totalCount = main.Placements.Count + strip.Placements.Count;
+                    if (totalCount <= bestCount)
+                        return;
+
                     bestCount = totalCount;
                     var combinedP = new List<NestedPlacement>(totalCount);
                     combinedP.AddRange(main.Placements);
@@ -3730,16 +4373,28 @@ public static class AutoNestingEngine
             }
             else
             {
-                double stripY0 = main.MaxEndY + spacingMm;
+                double stripY0 = mainEval.MaxEndY + spacingMm;
                 double remH = printH - stripY0;
                 if (remH < orthoVar.BoxHeightMm - 1e-6 || printW < orthoVar.BoxWidthMm - 1e-6)
                     return;
 
+                int stripAreaCap = Math.Min(remCap, (int)Math.Floor((printW * remH) / orthoArea) + 1);
+                if (mainEval.PlacedCount + stripAreaCap <= bestCount)
+                    return;
+
                 var stripMarks = TranslateMarkZones(markZones, 0.0, -stripY0);
-                var strip = BuildBestOrthoSubStrip(orthoVar, printW, remH, offsetX, offsetY + stripY0, stripMarks, spacingMm, remCap, isSharpRect);
-                int totalCount = main.Placements.Count + strip.Placements.Count;
+                var strip = BuildBestOrthoSubStrip(orthoVar, printW, remH, offsetX, offsetY + stripY0, stripMarks, spacingMm, remCap, isSharpRect, profileCache);
+                int totalCount = mainEval.PlacedCount + strip.Placements.Count;
                 if (strip.Placements.Count > 0 && totalCount > bestCount)
                 {
+                    var main = MaterializeColumnLattice(
+                        varA, varB, spec.StepY, spec.ShiftYB, spec.StepXAB, spec.StepXBA,
+                        spec.StartColB, centerLattice: false, maxColsOverride, maxRowsOverride,
+                        printW, printH, offsetX, offsetY, markZones, maxItems);
+                    totalCount = main.Placements.Count + strip.Placements.Count;
+                    if (totalCount <= bestCount)
+                        return;
+
                     bestCount = totalCount;
                     var combinedP = new List<NestedPlacement>(totalCount);
                     combinedP.AddRange(main.Placements);
@@ -3785,11 +4440,17 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> markZones,
         double spacingMm,
         int maxItems,
-        bool isUpright0)
+        bool isUpright0,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         var empty = new ContinuousLatticeResult(
             new List<NestedPlacement>(), new List<(PreparedDesignVariant, double, double)>(),
             0, double.MaxValue, true, IsSameOrientation: false, isUpright0, IsTightNoRelaxation: false);
+
+        var env0 = var0.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(var0.SpacingPolygonsMm);
+        var env180 = var180.SpacingEnvelopes ??= BuildPolygonContactEnvelopes(var180.SpacingPolygonsMm);
+        var exEnv0 = var0.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(var0.ExactSpacingPolygonsMm);
+        var exEnv180 = var180.ExactSpacingEnvelopes ??= BuildPolygonContactEnvelopes(var180.ExactSpacingPolygonsMm);
 
         double singleBoxArea = var0.BoxWidthMm * var0.BoxHeightMm;
         double maxQualifyingPairArea = 1.88 * singleBoxArea;
@@ -3798,7 +4459,7 @@ public static class AutoNestingEngine
 
         // 1) Best Vertical-contact pair (v180 seated above/into v0)
         {
-            var profV = BuildVerticalContactProfile1D(var0.SpacingPolygonsMm, var180.SpacingPolygonsMm, 0.25);
+            var profV = GetOrBuildContactProfile(profileCache, env0, env180, vertical: true, 0.25);
             double minDx = -var180.BoxWidthMm;
             double maxDx = var0.BoxWidthMm;
             double step = Math.Max(0.5, (maxDx - minDx) / 96.0);
@@ -3820,7 +4481,7 @@ public static class AutoNestingEngine
             double bestDx = 0, bestDy = 0, bestArea = double.MaxValue;
             foreach (var r in rough.OrderBy(x => x.Area).Take(5))
             {
-                double proxyDy = ComputeMinVerticalContactMm(var0.SpacingPolygonsMm, var180.SpacingPolygonsMm, r.Dx);
+                double proxyDy = ComputeMinEnvelopeContactMm(env0.UpperX, env180.LowerX, r.Dx);
                 double pw = Math.Max(var0.BoxWidthMm, r.Dx + var180.BoxWidthMm) - Math.Min(0.0, r.Dx);
                 double ph = Math.Max(var0.BoxHeightMm, proxyDy + var180.BoxHeightMm) - Math.Min(0.0, proxyDy);
                 double area = pw * ph;
@@ -3837,7 +4498,7 @@ public static class AutoNestingEngine
                 if (!ReferenceEquals(var0.SpacingPolygonsMm, var0.ExactSpacingPolygonsMm) ||
                     !ReferenceEquals(var180.SpacingPolygonsMm, var180.ExactSpacingPolygonsMm))
                 {
-                    bestDy = ComputeMinVerticalContactMm(var0.ExactSpacingPolygonsMm, var180.ExactSpacingPolygonsMm, bestDx);
+                    bestDy = ComputeMinEnvelopeContactMm(exEnv0.UpperX, exEnv180.LowerX, bestDx);
                     double pw = Math.Max(var0.BoxWidthMm, bestDx + var180.BoxWidthMm) - Math.Min(0.0, bestDx);
                     double ph = Math.Max(var0.BoxHeightMm, bestDy + var180.BoxHeightMm) - Math.Min(0.0, bestDy);
                     bestArea = pw * ph;
@@ -3848,7 +4509,7 @@ public static class AutoNestingEngine
 
         // 2) Best Horizontal-contact pair (v180 seated right/into v0)
         {
-            var profH = BuildHorizontalContactProfile1D(var0.SpacingPolygonsMm, var180.SpacingPolygonsMm, 0.25);
+            var profH = GetOrBuildContactProfile(profileCache, env0, env180, vertical: false, 0.25);
             double minDy = -var180.BoxHeightMm;
             double maxDy = var0.BoxHeightMm;
             double step = Math.Max(0.5, (maxDy - minDy) / 96.0);
@@ -3870,7 +4531,7 @@ public static class AutoNestingEngine
             double bestDx = 0, bestDy = 0, bestArea = double.MaxValue;
             foreach (var r in rough.OrderBy(x => x.Area).Take(5))
             {
-                double proxyDx = ComputeMinHorizontalContactMm(var0.SpacingPolygonsMm, var180.SpacingPolygonsMm, r.Dy);
+                double proxyDx = ComputeMinEnvelopeContactMm(env0.RightY, env180.LeftY, r.Dy);
                 double pw = Math.Max(var0.BoxWidthMm, proxyDx + var180.BoxWidthMm) - Math.Min(0.0, proxyDx);
                 double ph = Math.Max(var0.BoxHeightMm, r.Dy + var180.BoxHeightMm) - Math.Min(0.0, r.Dy);
                 double area = pw * ph;
@@ -3890,7 +4551,7 @@ public static class AutoNestingEngine
                 if (!ReferenceEquals(var0.SpacingPolygonsMm, var0.ExactSpacingPolygonsMm) ||
                     !ReferenceEquals(var180.SpacingPolygonsMm, var180.ExactSpacingPolygonsMm))
                 {
-                    bestDx = ComputeMinHorizontalContactMm(var0.ExactSpacingPolygonsMm, var180.ExactSpacingPolygonsMm, bestDy);
+                    bestDx = ComputeMinEnvelopeContactMm(exEnv0.RightY, exEnv180.LeftY, bestDy);
                     double pw = Math.Max(var0.BoxWidthMm, bestDx + var180.BoxWidthMm) - Math.Min(0.0, bestDx);
                     double ph = Math.Max(var0.BoxHeightMm, bestDy + var180.BoxHeightMm) - Math.Min(0.0, bestDy);
                     bestArea = pw * ph;
@@ -3925,6 +4586,11 @@ public static class AutoNestingEngine
             if (combinedExactSpacing.Count == 0)
                 combinedExactSpacing = combinedSpacing;
 
+            var superEnv = BuildPolygonContactEnvelopes(combinedSpacing);
+            var superExEnv = ReferenceEquals(combinedSpacing, combinedExactSpacing)
+                ? superEnv
+                : BuildPolygonContactEnvelopes(combinedExactSpacing);
+
             var superVar = new PreparedDesignVariant
             {
                 Design = var0.Design,
@@ -3936,21 +4602,24 @@ public static class AutoNestingEngine
                 RotArtWidthMm = tileW,
                 RotArtHeightMm = tileH,
                 PolygonAreaMm2 = var0.PolygonAreaMm2 + var180.PolygonAreaMm2,
+                SpacingPolygonAreaMm2 = var0.SpacingPolygonAreaMm2 + var180.SpacingPolygonAreaMm2,
                 NormalizedPolygonsMm = combinedSpacing,
                 SpacingPolygonsMm = combinedSpacing,
                 ExactSpacingPolygonsMm = combinedExactSpacing,
-                MarkReservePolygonsMm = combinedSpacing
+                MarkReservePolygonsMm = combinedSpacing,
+                SpacingEnvelopes = superEnv,
+                ExactSpacingEnvelopes = superExEnv
             };
 
             // Evaluate row-tiled and column-tiled lattices of the SuperTile
-            var rowSpec = FindBestCoupledRowLattice(superVar, superVar, printW, printH, markZones, spacingMm, maxItems, isSharpRect: false);
-            var colSpec = FindBestCoupledColumnLattice(superVar, superVar, printW, printH, markZones, spacingMm, maxItems, isSharpRect: false);
+            var rowSpec = FindBestCoupledRowLattice(superVar, superVar, printW, printH, markZones, spacingMm, maxItems, isSharpRect: false, profileCache);
+            var colSpec = FindBestCoupledColumnLattice(superVar, superVar, printW, printH, markZones, spacingMm, maxItems, isSharpRect: false, profileCache);
 
             void EvalSuperRow(bool center)
             {
                 var res = MaterializeSuperTileRowLattice(
                     var0, var180, m0x, m0y, m1x, m1y, tileW, tileH,
-                    rowSpec, center, orthoResidualVar, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0);
+                    rowSpec, center, orthoResidualVar, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, profileCache);
                 if (res.Placements.Count > bestResult.Placements.Count ||
                     (res.Placements.Count == bestResult.Placements.Count && res.LatticeExtentMm < bestResult.LatticeExtentMm - 0.05))
                 {
@@ -3962,7 +4631,7 @@ public static class AutoNestingEngine
             {
                 var res = MaterializeSuperTileColLattice(
                     var0, var180, m0x, m0y, m1x, m1y, tileW, tileH,
-                    colSpec, center, orthoResidualVar, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0);
+                    colSpec, center, orthoResidualVar, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, isUpright0, profileCache);
                 if (res.Placements.Count > bestResult.Placements.Count ||
                     (res.Placements.Count == bestResult.Placements.Count && res.LatticeExtentMm < bestResult.LatticeExtentMm - 0.05))
                 {
@@ -4033,7 +4702,8 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> markZones,
         double spacingMm,
         int maxItems,
-        bool isUpright0)
+        bool isUpright0,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         var placements = new List<NestedPlacement>();
         var coords = new List<(PreparedDesignVariant, double, double)>();
@@ -4102,7 +4772,7 @@ public static class AutoNestingEngine
         }
 
         if (!centerLattice && orthoResidualVar != null && placements.Count > 0 && placements.Count < maxItems)
-            AppendBestOrthoRemainderStrip(orthoResidualVar, actualMaxX, actualMaxY, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, placements, coords, ref usedArea);
+            AppendBestOrthoRemainderStrip(orthoResidualVar, actualMaxX, actualMaxY, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, placements, coords, ref usedArea, profileCache);
 
         return new ContinuousLatticeResult(
             placements, coords, usedArea, actualMaxX + actualMaxY, centerLattice, IsSameOrientation: false, isUpright0, IsTightNoRelaxation: false);
@@ -4124,7 +4794,8 @@ public static class AutoNestingEngine
         List<MarkKeepOutShape> markZones,
         double spacingMm,
         int maxItems,
-        bool isUpright0)
+        bool isUpright0,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         var placements = new List<NestedPlacement>();
         var coords = new List<(PreparedDesignVariant, double, double)>();
@@ -4191,7 +4862,7 @@ public static class AutoNestingEngine
         }
 
         if (!centerLattice && orthoResidualVar != null && placements.Count > 0 && placements.Count < maxItems)
-            AppendBestOrthoRemainderStrip(orthoResidualVar, actualMaxX, actualMaxY, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, placements, coords, ref usedArea);
+            AppendBestOrthoRemainderStrip(orthoResidualVar, actualMaxX, actualMaxY, printW, printH, offsetX, offsetY, markZones, spacingMm, maxItems, placements, coords, ref usedArea, profileCache);
 
         return new ContinuousLatticeResult(
             placements, coords, usedArea, actualMaxX + actualMaxY, centerLattice, IsSameOrientation: false, isUpright0, IsTightNoRelaxation: false);
@@ -4210,7 +4881,8 @@ public static class AutoNestingEngine
         int maxItems,
         List<NestedPlacement> placements,
         List<(PreparedDesignVariant Variant, double Px, double Py)> coords,
-        ref double usedArea)
+        ref double usedArea,
+        ConcurrentDictionary<(PolygonContactEnvelopes A, PolygonContactEnvelopes B, bool Vertical), ContactProfile1D>? profileCache = null)
     {
         int remCap = maxItems - placements.Count;
         if (remCap <= 0) return;
@@ -4220,7 +4892,7 @@ public static class AutoNestingEngine
         if (printW - stripX0 >= orthoVar.BoxWidthMm - 1e-6 && printH >= orthoVar.BoxHeightMm - 1e-6)
         {
             var rMarks = TranslateMarkZones(markZones, -stripX0, 0.0);
-            rightStrip = BuildBestOrthoSubStrip(orthoVar, printW - stripX0, printH, offsetX + stripX0, offsetY, rMarks, spacingMm, remCap, isSharpRect: false);
+            rightStrip = BuildBestOrthoSubStrip(orthoVar, printW - stripX0, printH, offsetX + stripX0, offsetY, rMarks, spacingMm, remCap, isSharpRect: false, profileCache);
         }
 
         ContinuousLatticeResult? topStrip = null;
@@ -4228,7 +4900,7 @@ public static class AutoNestingEngine
         if (printH - stripY0 >= orthoVar.BoxHeightMm - 1e-6 && printW >= orthoVar.BoxWidthMm - 1e-6)
         {
             var tMarks = TranslateMarkZones(markZones, 0.0, -stripY0);
-            topStrip = BuildBestOrthoSubStrip(orthoVar, printW, printH - stripY0, offsetX, offsetY + stripY0, tMarks, spacingMm, remCap, isSharpRect: false);
+            topStrip = BuildBestOrthoSubStrip(orthoVar, printW, printH - stripY0, offsetX, offsetY + stripY0, tMarks, spacingMm, remCap, isSharpRect: false, profileCache);
         }
 
         int rCount = rightStrip?.Placements.Count ?? 0;
@@ -4249,6 +4921,367 @@ public static class AutoNestingEngine
                 coords.Add((v, px, py + stripY0));
             usedArea += topStrip.UsedArea;
         }
+    }
+
+    private static PolygonContactEnvelopes BuildPolygonContactEnvelopes(IReadOnlyList<List<PointMm>> polys)
+    {
+        double minX = double.MaxValue, maxX = double.MinValue;
+        double minY = double.MaxValue, maxY = double.MinValue;
+
+        var xSegs = new List<(double A0, double A1, double V0, double V1, double Slope)>();
+        var ySegs = new List<(double A0, double A1, double V0, double V1, double Slope)>();
+        const double eps = 1e-7;
+
+        for (int pi = 0; pi < polys.Count; pi++)
+        {
+            var poly = polys[pi];
+            int n = poly.Count;
+            if (n < 3) continue;
+
+            for (int i = 0; i < n; i++)
+            {
+                var p0 = poly[i];
+                var p1 = poly[(i + 1) % n];
+
+                if (p0.X < minX) minX = p0.X;
+                if (p0.X > maxX) maxX = p0.X;
+                if (p0.Y < minY) minY = p0.Y;
+                if (p0.Y > maxY) maxY = p0.Y;
+
+                double dx = p1.X - p0.X;
+                if (Math.Abs(dx) > eps)
+                {
+                    if (dx > 0)
+                        xSegs.Add((p0.X, p1.X, p0.Y, p1.Y, (p1.Y - p0.Y) / dx));
+                    else
+                        xSegs.Add((p1.X, p0.X, p1.Y, p0.Y, (p0.Y - p1.Y) / (-dx)));
+                }
+
+                double dy = p1.Y - p0.Y;
+                if (Math.Abs(dy) > eps)
+                {
+                    if (dy > 0)
+                        ySegs.Add((p0.Y, p1.Y, p0.X, p1.X, (p1.X - p0.X) / dy));
+                    else
+                        ySegs.Add((p1.Y, p0.Y, p1.X, p0.X, (p0.X - p1.X) / (-dy)));
+                }
+            }
+        }
+
+        if (minX > maxX)
+            return new PolygonContactEnvelopes
+            {
+                UpperX = Array.Empty<EnvelopeSeg>(),
+                LowerX = Array.Empty<EnvelopeSeg>(),
+                RightY = Array.Empty<EnvelopeSeg>(),
+                LeftY = Array.Empty<EnvelopeSeg>(),
+                MinX = 0,
+                MaxX = 0,
+                MinY = 0,
+                MaxY = 0
+            };
+
+        var (upperX, lowerX) = BuildAxisEnvelopePair(xSegs);
+        var (rightY, leftY) = BuildAxisEnvelopePair(ySegs);
+
+        return new PolygonContactEnvelopes
+        {
+            UpperX = upperX,
+            LowerX = lowerX,
+            RightY = rightY,
+            LeftY = leftY,
+            MinX = minX,
+            MaxX = maxX,
+            MinY = minY,
+            MaxY = maxY
+        };
+    }
+
+    private static (EnvelopeSeg[] Upper, EnvelopeSeg[] Lower) BuildAxisEnvelopePair(
+        List<(double A0, double A1, double V0, double V1, double Slope)> segs)
+    {
+        if (segs.Count == 0)
+            return (Array.Empty<EnvelopeSeg>(), Array.Empty<EnvelopeSeg>());
+
+        static double EvalSeg(in (double A0, double A1, double V0, double V1, double Slope) s, double a)
+        {
+            if (a <= s.A0) return s.V0;
+            if (a >= s.A1) return s.V1;
+            return s.V0 + (a - s.A0) * s.Slope;
+        }
+
+        segs.Sort(static (a, b) => a.A0.CompareTo(b.A0));
+
+        var coords = new double[segs.Count * 2];
+        for (int i = 0; i < segs.Count; i++)
+        {
+            coords[2 * i] = segs[i].A0;
+            coords[2 * i + 1] = segs[i].A1;
+        }
+        Array.Sort(coords);
+
+        var upperOut = new List<(EnvelopeSeg Seg, int SrcIdx)>(segs.Count);
+        var lowerOut = new List<(EnvelopeSeg Seg, int SrcIdx)>(segs.Count);
+
+        static void AppendPiece(List<(EnvelopeSeg Seg, int SrcIdx)> dst, double a0, double a1, double v0, double v1, double slope, int srcIdx)
+        {
+            if (a1 - a0 <= 1e-9)
+                return;
+
+            if (dst.Count > 0 && dst[^1].SrcIdx == srcIdx && srcIdx >= 0 && Math.Abs(dst[^1].Seg.A1 - a0) <= 1e-10)
+            {
+                var prev = dst[^1].Seg;
+                dst[^1] = (new EnvelopeSeg(prev.A0, a1, prev.V0, v1, prev.Slope), srcIdx);
+            }
+            else
+            {
+                dst.Add((new EnvelopeSeg(a0, a1, v0, v1, slope), srcIdx));
+            }
+        }
+
+        var active = new List<int>(16);
+        int nextSeg = 0;
+
+        for (int c = 0; c + 1 < coords.Length; c++)
+        {
+            double slabLo = coords[c];
+            double slabHi = coords[c + 1];
+            if (slabHi - slabLo <= 1e-9)
+                continue;
+
+            double slabMid = 0.5 * (slabLo + slabHi);
+            while (nextSeg < segs.Count && segs[nextSeg].A0 <= slabMid)
+            {
+                if (segs[nextSeg].A1 >= slabMid)
+                    active.Add(nextSeg);
+                nextSeg++;
+            }
+
+            for (int i = active.Count - 1; i >= 0; i--)
+            {
+                if (segs[active[i]].A1 < slabMid)
+                {
+                    active[i] = active[^1];
+                    active.RemoveAt(active.Count - 1);
+                }
+            }
+
+            int k = active.Count;
+            if (k == 0)
+                continue;
+
+            if (k == 1)
+            {
+                int id = active[0];
+                var s = segs[id];
+                double vLo = EvalSeg(s, slabLo);
+                double vHi = EvalSeg(s, slabHi);
+                AppendPiece(upperOut, slabLo, slabHi, vLo, vHi, s.Slope, id);
+                AppendPiece(lowerOut, slabLo, slabHi, vLo, vHi, s.Slope, id);
+                continue;
+            }
+
+            // Fast O(K) single-winner dominance check for Upper & Lower envelopes
+            int winMaxMid = active[0];
+            int winMinMid = active[0];
+            double bestMaxMid = EvalSeg(segs[winMaxMid], slabMid);
+            double bestMinMid = bestMaxMid;
+            for (int i = 1; i < k; i++)
+            {
+                int id = active[i];
+                double vm = EvalSeg(segs[id], slabMid);
+                if (vm > bestMaxMid) { bestMaxMid = vm; winMaxMid = id; }
+                if (vm < bestMinMid) { bestMinMid = vm; winMinMid = id; }
+            }
+
+            var sMax = segs[winMaxMid];
+            double uMaxLo = EvalSeg(sMax, slabLo);
+            double uMaxHi = EvalSeg(sMax, slabHi);
+            bool maxDominates = true;
+            for (int i = 0; i < k; i++)
+            {
+                int id = active[i];
+                if (id == winMaxMid) continue;
+                var o = segs[id];
+                if (EvalSeg(o, slabLo) > uMaxLo + 1e-10 || EvalSeg(o, slabHi) > uMaxHi + 1e-10)
+                {
+                    maxDominates = false;
+                    break;
+                }
+            }
+
+            if (maxDominates)
+                AppendPiece(upperOut, slabLo, slabHi, uMaxLo, uMaxHi, sMax.Slope, winMaxMid);
+            else
+                AppendHullEnvelopeOnSlab(segs, active, slabLo, slabHi, upper: true, upperOut);
+
+            var sMin = segs[winMinMid];
+            double lMinLo = EvalSeg(sMin, slabLo);
+            double lMinHi = EvalSeg(sMin, slabHi);
+            bool minDominates = true;
+            for (int i = 0; i < k; i++)
+            {
+                int id = active[i];
+                if (id == winMinMid) continue;
+                var o = segs[id];
+                if (EvalSeg(o, slabLo) < lMinLo - 1e-10 || EvalSeg(o, slabHi) < lMinHi - 1e-10)
+                {
+                    minDominates = false;
+                    break;
+                }
+            }
+
+            if (minDominates)
+                AppendPiece(lowerOut, slabLo, slabHi, lMinLo, lMinHi, sMin.Slope, winMinMid);
+            else
+                AppendHullEnvelopeOnSlab(segs, active, slabLo, slabHi, upper: false, lowerOut);
+        }
+
+        static EnvelopeSeg[] ToArray(List<(EnvelopeSeg Seg, int SrcIdx)> list)
+        {
+            var arr = new EnvelopeSeg[list.Count];
+            for (int i = 0; i < list.Count; i++)
+                arr[i] = list[i].Seg;
+            return arr;
+        }
+
+        return (ToArray(upperOut), ToArray(lowerOut));
+    }
+
+    private static void AppendHullEnvelopeOnSlab(
+        List<(double A0, double A1, double V0, double V1, double Slope)> segs,
+        List<int> active,
+        double slabLo,
+        double slabHi,
+        bool upper,
+        List<(EnvelopeSeg Seg, int SrcIdx)> dst)
+    {
+        double slabW = slabHi - slabLo;
+        double slabMid = 0.5 * (slabLo + slabHi);
+        var lines = new List<(int SrcIdx, double Y0, double Slope)>(active.Count);
+        for (int i = 0; i < active.Count; i++)
+        {
+            int id = active[i];
+            var s = segs[id];
+            double y0 = slabLo <= s.A0 ? s.V0 : (slabLo >= s.A1 ? s.V1 : s.V0 + (slabLo - s.A0) * s.Slope);
+            lines.Add((id, y0, s.Slope));
+        }
+
+        // Upper: ascending slope (hull moves up as t increases). Lower: descending slope.
+        lines.Sort((a, b) =>
+        {
+            int cmp = upper ? a.Slope.CompareTo(b.Slope) : b.Slope.CompareTo(a.Slope);
+            if (cmp != 0) return cmp;
+            double ya = a.Y0 + a.Slope * (slabMid - slabLo);
+            double yb = b.Y0 + b.Slope * (slabMid - slabLo);
+            return upper ? yb.CompareTo(ya) : ya.CompareTo(yb);
+        });
+
+        static double IntersectT((int SrcIdx, double Y0, double Slope) a, (int SrcIdx, double Y0, double Slope) b)
+            => (a.Y0 - b.Y0) / (b.Slope - a.Slope);
+
+        var hull = new List<(int SrcIdx, double Y0, double Slope)>(lines.Count);
+        foreach (var line in lines)
+        {
+            if (hull.Count > 0 && Math.Abs(hull[^1].Slope - line.Slope) <= 1e-12)
+                continue;
+
+            while (hull.Count >= 2)
+            {
+                double tPrev = IntersectT(hull[^2], hull[^1]);
+                double tNew = IntersectT(hull[^1], line);
+                if (tNew <= tPrev + 1e-11)
+                    hull.RemoveAt(hull.Count - 1);
+                else
+                    break;
+            }
+            hull.Add(line);
+        }
+
+        // Advance to the line active at t = 0
+        int start = 0;
+        while (start + 1 < hull.Count && IntersectT(hull[start], hull[start + 1]) <= 1e-11)
+            start++;
+
+        double curT = 0.0;
+        for (int i = start; i < hull.Count && curT < slabW - 1e-9; i++)
+        {
+            var cur = hull[i];
+            double nextT = slabW;
+            if (i + 1 < hull.Count)
+            {
+                double tCross = IntersectT(cur, hull[i + 1]);
+                if (tCross < nextT) nextT = tCross;
+            }
+
+            if (nextT > curT + 1e-9)
+            {
+                double a0 = slabLo + curT;
+                double a1 = slabLo + nextT;
+                double v0 = cur.Y0 + cur.Slope * curT;
+                double v1 = cur.Y0 + cur.Slope * nextT;
+                if (dst.Count > 0 && dst[^1].SrcIdx == cur.SrcIdx && Math.Abs(dst[^1].Seg.A1 - a0) <= 1e-10)
+                {
+                    var prev = dst[^1].Seg;
+                    dst[^1] = (new EnvelopeSeg(prev.A0, a1, prev.V0, v1, prev.Slope), cur.SrcIdx);
+                }
+                else
+                {
+                    dst.Add((new EnvelopeSeg(a0, a1, v0, v1, cur.Slope), cur.SrcIdx));
+                }
+                curT = nextT;
+            }
+        }
+    }
+
+    private static double ComputeMinEnvelopeContactMm(
+        EnvelopeSeg[] maxEnvA,
+        EnvelopeSeg[] minEnvB,
+        double offsetB)
+    {
+        int nA = maxEnvA.Length;
+        int nB = minEnvB.Length;
+        if (nA == 0 || nB == 0)
+            return 0.0;
+
+        const double eps = 1e-7;
+        if (maxEnvA[^1].A1 <= minEnvB[0].A0 + offsetB + eps ||
+            minEnvB[^1].A1 + offsetB <= maxEnvA[0].A0 + eps)
+            return 0.0;
+
+        double maxD = 0.0;
+        int i = 0, j = 0;
+
+        while (i < nA && j < nB)
+        {
+            var a = maxEnvA[i];
+            var b = minEnvB[j];
+            double b0 = b.A0 + offsetB;
+            double b1 = b.A1 + offsetB;
+
+            double lo = a.A0 > b0 ? a.A0 : b0;
+            double hi = a.A1 < b1 ? a.A1 : b1;
+
+            if (hi - lo > eps)
+            {
+                double aLo = lo == a.A0 ? a.V0 : a.V0 + (lo - a.A0) * a.Slope;
+                double bLo = lo == b0 ? b.V0 : b.V0 + (lo - b0) * b.Slope;
+                double dLo = aLo - bLo;
+                if (dLo > maxD) maxD = dLo;
+
+                double aHi = hi == a.A1 ? a.V1 : a.V0 + (hi - a.A0) * a.Slope;
+                double bHi = hi == b1 ? b.V1 : b.V0 + (hi - b0) * b.Slope;
+                double dHi = aHi - bHi;
+                if (dHi > maxD) maxD = dHi;
+            }
+
+            if (a.A1 <= b1)
+                i++;
+            else
+                j++;
+        }
+
+        return maxD;
     }
 
     /// <summary>
@@ -4716,6 +5749,9 @@ public static class AutoNestingEngine
             double localScore = double.MaxValue;
             int localGx = 0;
             int localGy = 0;
+            bool hasMarks = markZones.Count > 0;
+            int pX0 = v.ProbeX0, pY0 = v.ProbeY0;
+            bool hasProbes = pY0 >= 0;
 
             if (!leftFirst)
             {
@@ -4739,20 +5775,39 @@ public static class AutoNestingEngine
                     }
 
                     scannedUpTo = gy;
+                    ulong[]? probeRow0 = hasProbes ? board[gy + pY0] : null;
+                    double gyMm = gy * gridCellMm;
+                    bool rowMayHitMark = hasMarks && AnyMarkOverlapsY(v, gyMm, markZones);
 
                     for (int gx = 0; gx <= maxGx; gx += step)
                     {
-                        if (!CollidesBitMask(board, v.BitMaskRows, gx, gy) &&
-                            !OverlapsMarkZones(v, gx * gridCellMm, gy * gridCellMm, markZones))
+                        if (probeRow0 != null)
+                        {
+                            int bx0 = gx + pX0;
+                            int w0 = bx0 >> 6;
+                            ulong word = probeRow0[w0];
+                            if (word == ulong.MaxValue)
+                            {
+                                int nextGx = ((w0 + 1) << 6) - pX0;
+                                if (nextGx > gx + step)
+                                    gx += ((nextGx - gx - 1) / step) * step;
+                                continue;
+                            }
+                            if ((word & (1UL << (bx0 & 63))) != 0)
+                                continue;
+                        }
+
+                        if (!CollidesBitMaskFast(board, v, gx, gy) &&
+                            (!rowMayHitMark || !AnyMarkOverlapsX(v, gx * gridCellMm, markZones) || !OverlapsMarkZones(v, gx * gridCellMm, gyMm, markZones)))
                         {
                             int rx = gx, ry = gy;
                             while (ry > 0 &&
-                                   !CollidesBitMask(board, v.BitMaskRows, rx, ry - 1) &&
-                                   !OverlapsMarkZones(v, rx * gridCellMm, (ry - 1) * gridCellMm, markZones))
+                                   !CollidesBitMaskFast(board, v, rx, ry - 1) &&
+                                   (!hasMarks || !OverlapsMarkZones(v, rx * gridCellMm, (ry - 1) * gridCellMm, markZones)))
                                 ry--;
                             while (rx > 0 &&
-                                   !CollidesBitMask(board, v.BitMaskRows, rx - 1, ry) &&
-                                   !OverlapsMarkZones(v, (rx - 1) * gridCellMm, ry * gridCellMm, markZones))
+                                   !CollidesBitMaskFast(board, v, rx - 1, ry) &&
+                                   (!hasMarks || !OverlapsMarkZones(v, (rx - 1) * gridCellMm, ry * gridCellMm, markZones)))
                                 rx--;
 
                             localScore = ry * gridCellMm + v.BoxHeightMm + rx * gridCellMm * 0.001;
@@ -4803,20 +5858,29 @@ public static class AutoNestingEngine
                     }
 
                     scannedUpTo = gx;
+                    double gxMm = gx * gridCellMm;
+                    bool colMayHitMark = hasMarks && AnyMarkOverlapsX(v, gxMm, markZones);
 
                     for (int gy = 0; gy <= maxGy; gy += step)
                     {
-                        if (!CollidesBitMask(board, v.BitMaskRows, gx, gy) &&
-                            !OverlapsMarkZones(v, gx * gridCellMm, gy * gridCellMm, markZones))
+                        if (hasProbes)
+                        {
+                            int bx0 = gx + pX0;
+                            if ((board[gy + pY0][bx0 >> 6] & (1UL << (bx0 & 63))) != 0)
+                                continue;
+                        }
+
+                        if (!CollidesBitMaskFast(board, v, gx, gy) &&
+                            (!colMayHitMark || !AnyMarkOverlapsY(v, gy * gridCellMm, markZones) || !OverlapsMarkZones(v, gxMm, gy * gridCellMm, markZones)))
                         {
                             int rx = gx, ry = gy;
                             while (rx > 0 &&
-                                   !CollidesBitMask(board, v.BitMaskRows, rx - 1, ry) &&
-                                   !OverlapsMarkZones(v, (rx - 1) * gridCellMm, ry * gridCellMm, markZones))
+                                   !CollidesBitMaskFast(board, v, rx - 1, ry) &&
+                                   (!hasMarks || !OverlapsMarkZones(v, (rx - 1) * gridCellMm, ry * gridCellMm, markZones)))
                                 rx--;
                             while (ry > 0 &&
-                                   !CollidesBitMask(board, v.BitMaskRows, rx, ry - 1) &&
-                                   !OverlapsMarkZones(v, rx * gridCellMm, (ry - 1) * gridCellMm, markZones))
+                                   !CollidesBitMaskFast(board, v, rx, ry - 1) &&
+                                   (!hasMarks || !OverlapsMarkZones(v, rx * gridCellMm, (ry - 1) * gridCellMm, markZones)))
                                 ry--;
 
                             localScore = rx * gridCellMm + v.BoxWidthMm + ry * gridCellMm * 0.001;
@@ -4900,6 +5964,71 @@ public static class AutoNestingEngine
             if (Interlocked.CompareExchange(ref targetBits, nextBits, currentBits) == currentBits)
                 return;
         }
+    }
+
+    private static bool CollidesBitMaskFast(ulong[][] board, PreparedDesignVariant v, int gx, int gy)
+    {
+        if (v.ProbeY0 >= 0)
+        {
+            int bx0 = gx + v.ProbeX0;
+            if ((board[gy + v.ProbeY0][bx0 >> 6] & (1UL << (bx0 & 63))) != 0)
+                return true;
+            int bx1 = gx + v.ProbeX1;
+            if ((board[gy + v.ProbeY1][bx1 >> 6] & (1UL << (bx1 & 63))) != 0)
+                return true;
+            int bx2 = gx + v.ProbeX2;
+            if ((board[gy + v.ProbeY2][bx2 >> 6] & (1UL << (bx2 & 63))) != 0)
+                return true;
+        }
+
+        var order = v.MaskRowCheckOrder;
+        var maskRows = v.BitMaskRows!;
+        if (order == null)
+            return CollidesBitMask(board, maskRows, gx, gy);
+
+        int wordShift = gx >> 6;
+        int bitShift = gx & 63;
+
+        if (bitShift == 0)
+        {
+            for (int ri = 0; ri < order.Length; ri++)
+            {
+                var (my, fw, lw) = order[ri];
+                ulong[] bRow = board[gy + my];
+                ulong[] mRow = maskRows[my];
+                for (int w = fw; w <= lw; w++)
+                {
+                    if ((bRow[wordShift + w] & mRow[w]) != 0)
+                        return true;
+                }
+            }
+        }
+        else
+        {
+            int invShift = 64 - bitShift;
+            for (int ri = 0; ri < order.Length; ri++)
+            {
+                var (my, fw, lw) = order[ri];
+                ulong[] bRow = board[gy + my];
+                ulong[] mRow = maskRows[my];
+                for (int w = fw; w <= lw; w++)
+                {
+                    ulong bits = mRow[w];
+                    if (bits == 0)
+                        continue;
+
+                    int tw = wordShift + w;
+                    if ((bRow[tw] & (bits << bitShift)) != 0)
+                        return true;
+
+                    ulong carry = bits >> invShift;
+                    if (carry != 0 && tw + 1 < bRow.Length && (bRow[tw + 1] & carry) != 0)
+                        return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool CollidesBitMask(ulong[][] board, ulong[][] maskRows, int gx, int gy)
@@ -5079,6 +6208,23 @@ public static class AutoNestingEngine
         }
 
         var markReservePolys = BuildMarkReservePolygonsMm(normPolys, -minX, -minY, rotArtW, rotArtH, MarkBleedReserveMm);
+        var normIndex = BuildIndexedPolyRings(normPolys);
+        bool hasOpaqueSrcMask = design.OpaquePixelMask is { Length: > 0 } &&
+                                design.OpaquePixelMaskWidth > 0 &&
+                                design.OpaquePixelMaskHeight > 0;
+        var (rmMask, rmW, rmH, rmMinCx, rmMaxCx, rmMinCy, rmMaxCy) = hasOpaqueSrcMask
+            ? BuildMarkReserveOpaqueMask(design, deg, minX, minY, rotArtW, rotArtH, markReservePolys)
+            : (null, 0, 0, 0, -1, 0, -1);
+        var markReserveIndex = hasOpaqueSrcMask ? null : BuildIndexedPolyRings(markReservePolys);
+
+        var spacingEnv = BuildPolygonContactEnvelopes(spacingPolys);
+        var exactSpacingEnv = ReferenceEquals(spacingPolys, exactSpacingPolys)
+            ? spacingEnv
+            : BuildPolygonContactEnvelopes(exactSpacingPolys);
+        double spacingAreaSum = 0;
+        for (int i = 0; i < spacingPolys.Count; i++)
+            spacingAreaSum += Math.Abs(PolygonAreaMm2(spacingPolys[i]));
+        spacingAreaSum = Math.Max(areaSum, spacingAreaSum);
 
         var variant = new PreparedDesignVariant
         {
@@ -5091,16 +6237,139 @@ public static class AutoNestingEngine
             RotArtWidthMm = rotArtW,
             RotArtHeightMm = rotArtH,
             PolygonAreaMm2 = areaSum,
+            SpacingPolygonAreaMm2 = spacingAreaSum,
             NormalizedPolygonsMm = normPolys,
             SpacingPolygonsMm = spacingPolys,
             ExactSpacingPolygonsMm = exactSpacingPolys,
-            MarkReservePolygonsMm = markReservePolys
+            MarkReservePolygonsMm = markReservePolys,
+            NormPolyIndex = normIndex,
+            MarkReservePolyIndex = markReserveIndex,
+            MarkReserveOpaqueMask = rmMask,
+            MarkReserveMaskW = rmW,
+            MarkReserveMaskH = rmH,
+            MarkReserveMinCx = rmMinCx,
+            MarkReserveMaxCx = rmMaxCx,
+            MarkReserveMinCy = rmMinCy,
+            MarkReserveMaxCy = rmMaxCy,
+            SpacingEnvelopes = spacingEnv,
+            ExactSpacingEnvelopes = exactSpacingEnv
         };
 
         if (mode == NestingMode.TrueShapeSaving)
             RasterizeVariantBitMask(variant, gridCellMm, padCells);
 
         return variant;
+    }
+
+    private static (byte[]? Mask, int W, int H, int MinCx, int MaxCx, int MinCy, int MaxCy) BuildMarkReserveOpaqueMask(
+        StickerDesign design,
+        double deg,
+        double minX,
+        double minY,
+        double rotArtW,
+        double rotArtH,
+        List<List<PointMm>> markReservePolys)
+    {
+        var srcMask = design.OpaquePixelMask;
+        int srcW = design.OpaquePixelMaskWidth;
+        int srcH = design.OpaquePixelMaskHeight;
+        if (srcMask == null || srcW <= 0 || srcH <= 0 || srcMask.Length < srcW * srcH)
+            return (null, 0, 0, 0, -1, 0, -1);
+
+        int normDeg = NormalizeDegrees(deg);
+        int rotMaskW = normDeg is 90 or 270 ? srcH : srcW;
+        int rotMaskH = normDeg is 90 or 270 ? srcW : srcH;
+        double stepX = Math.Clamp(rotArtW / Math.Max(1, rotMaskW), 0.15, 0.5);
+        double stepY = Math.Clamp(rotArtH / Math.Max(1, rotMaskH), 0.15, 0.5);
+
+        int rmW = Math.Clamp((int)Math.Ceiling(rotArtW / stepX), 1, 512);
+        int rmH = Math.Clamp((int)Math.Ceiling(rotArtH / stepY), 1, 512);
+        double cellW = rotArtW / rmW;
+        double cellH = rotArtH / rmH;
+        double artW = Math.Max(0.1, design.WidthMm);
+        double artH = Math.Max(0.1, design.HeightMm);
+
+        var rmMask = new byte[rmW * rmH];
+        int minCx = rmW, maxCx = -1, minCy = rmH, maxCy = -1;
+        var intersections = new List<double>(32);
+
+        for (int cy = 0; cy < rmH; cy++)
+        {
+            double ry = (cy + 0.5) * cellH;
+            double polyY = ry - minY;
+            intersections.Clear();
+
+            for (int pi = 0; pi < markReservePolys.Count; pi++)
+            {
+                var poly = markReservePolys[pi];
+                int n = poly.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    var a = poly[i];
+                    var b = poly[(i + 1) % n];
+                    if ((a.Y <= polyY && b.Y > polyY) || (b.Y <= polyY && a.Y > polyY))
+                        intersections.Add(a.X + (polyY - a.Y) / (b.Y - a.Y) * (b.X - a.X));
+                }
+            }
+
+            if (intersections.Count < 2)
+                continue;
+
+            intersections.Sort();
+            int rowOff = cy * rmW;
+            for (int k = 0; k + 1 < intersections.Count; k += 2)
+            {
+                double xLo = intersections[k];
+                double xHi = intersections[k + 1];
+                int cx0 = Math.Clamp((int)Math.Ceiling((xLo + minX) / cellW - 0.5), 0, rmW - 1);
+                int cx1 = Math.Clamp((int)Math.Floor((xHi + minX) / cellW - 0.5), -1, rmW - 1);
+
+                for (int cx = cx0; cx <= cx1; cx++)
+                {
+                    double rx = (cx + 0.5) * cellW;
+                    double polyX = rx - minX;
+                    if (polyX < xLo || polyX >= xHi)
+                        continue;
+
+                    double localX, localY;
+                    switch (normDeg)
+                    {
+                        case 90:
+                            localX = ry;
+                            localY = artH - rx;
+                            break;
+                        case 180:
+                            localX = artW - rx;
+                            localY = artH - ry;
+                            break;
+                        case 270:
+                            localX = artW - ry;
+                            localY = rx;
+                            break;
+                        default:
+                            localX = rx;
+                            localY = ry;
+                            break;
+                    }
+
+                    if (localX < 0 || localX >= artW || localY < 0 || localY >= artH)
+                        continue;
+
+                    int ix = Math.Clamp((int)(localX / artW * srcW), 0, srcW - 1);
+                    int iy = Math.Clamp((int)((1.0 - localY / artH) * srcH), 0, srcH - 1);
+                    if (srcMask[iy * srcW + ix] != 0)
+                    {
+                        rmMask[rowOff + cx] = 1;
+                        if (cx < minCx) minCx = cx;
+                        if (cx > maxCx) maxCx = cx;
+                        if (cy < minCy) minCy = cy;
+                        if (cy > maxCy) maxCy = cy;
+                    }
+                }
+            }
+        }
+
+        return (rmMask, rmW, rmH, minCx, maxCx, minCy, maxCy);
     }
 
     private static void RasterizeVariantBitMask(PreparedDesignVariant variant, double cellMm, int padCells)
@@ -5194,6 +6463,69 @@ public static class AutoNestingEngine
         variant.MaskGridW = gw;
         variant.MaskGridH = gh;
         variant.BitMaskRows = rows;
+
+        int popCount = 0;
+        var activeRows = new List<(int My, int FirstWord, int LastWord)>(gh);
+        for (int my = 0; my < gh; my++)
+        {
+            ulong[] r = rows[my];
+            int fw = -1, lw = -1;
+            for (int w = 0; w < words; w++)
+            {
+                if (r[w] != 0)
+                {
+                    if (fw < 0) fw = w;
+                    lw = w;
+                    popCount += BitOperations.PopCount(r[w]);
+                }
+            }
+            if (fw >= 0)
+                activeRows.Add((my, fw, lw));
+        }
+
+        variant.MaskPopCount = popCount;
+        if (activeRows.Count > 0)
+        {
+            int centerRow = gh / 2;
+            activeRows.Sort((a, b) => Math.Abs(a.My - centerRow).CompareTo(Math.Abs(b.My - centerRow)));
+            variant.MaskRowCheckOrder = activeRows.ToArray();
+
+            static (int Px, int Py) PickRowMidBit(ulong[][] maskRows, int my, int words, bool upperHalfBit)
+            {
+                ulong[] r = maskRows[my];
+                int setBits = 0;
+                for (int w = 0; w < words; w++)
+                    setBits += BitOperations.PopCount(r[w]);
+                int target = upperHalfBit ? (setBits * 2) / 3 : Math.Max(0, setBits / 3);
+                for (int w = 0; w < words; w++)
+                {
+                    ulong val = r[w];
+                    int pc = BitOperations.PopCount(val);
+                    if (target < pc)
+                    {
+                        while (target > 0)
+                        {
+                            val &= val - 1;
+                            target--;
+                        }
+                        return ((w << 6) + BitOperations.TrailingZeroCount(val), my);
+                    }
+                    target -= pc;
+                }
+                return (0, my);
+            }
+
+            // Note: activeRows is sorted center-out: [0] is center, mid/end reach 1/4 & 3/4 interior
+            int r0 = activeRows[0].My;
+            int r1 = activeRows[Math.Min(activeRows.Count - 1, Math.Max(0, activeRows.Count / 2))].My;
+            int r2 = activeRows[Math.Min(activeRows.Count - 1, Math.Max(0, (activeRows.Count * 2) / 3))].My;
+            var (px0, py0) = PickRowMidBit(rows, r0, words, upperHalfBit: false);
+            var (px1, py1) = PickRowMidBit(rows, r1, words, upperHalfBit: false);
+            var (px2, py2) = PickRowMidBit(rows, r2, words, upperHalfBit: true);
+            variant.ProbeX0 = px0; variant.ProbeY0 = py0;
+            variant.ProbeX1 = px1; variant.ProbeY1 = py1;
+            variant.ProbeX2 = px2; variant.ProbeY2 = py2;
+        }
     }
 
     /// <summary>
@@ -5928,6 +7260,105 @@ public static class AutoNestingEngine
         if (markCutAreaPolys.Count > 1)
             markCutAreaPolys = Clipper.Union(markCutAreaPolys, FillRule.NonZero);
 
+        // Deduplicate expensive Clipper.Union & polygon simplification across identical (DesignId, RotationDegrees) placements
+        var templateMap = new Dictionary<(Guid DesignId, int RotDeg), (
+            double BaseArtX,
+            double BaseArtY,
+            long BaseTx,
+            long BaseTy,
+            int CutPathCount,
+            double ArtW,
+            double ArtH,
+            PointMm FirstLocalPt,
+            Paths64 CutPoly,
+            List<List<PointMm>> CutPointLists,
+            Paths64 VoronoiCutPoly,
+            List<List<PointMm>> VoronoiCutPointLists)>();
+
+        void BuildPathsFromPlacement(
+            NestedPlacement pl,
+            Paths64 artRect,
+            out Paths64 cutPoly,
+            out List<List<PointMm>> cutPts,
+            out Paths64 vorPoly,
+            out List<List<PointMm>> vorPts)
+        {
+            var cPaths = new Paths64();
+            foreach (var cp in pl.CutPathsMm)
+            {
+                if (cp.Points.Count < 3) continue;
+                var p64 = new Path64(cp.Points.Count);
+                foreach (var pt in cp.Points)
+                    p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+                cPaths.Add(p64);
+            }
+            cutPoly = cPaths.Count > 0 ? Clipper.Union(cPaths, FillRule.NonZero) : artRect;
+            cutPts = Paths64ToPointMmLists(cutPoly);
+
+            if (enableSpeedOptimization && cutPts.Sum(p => p.Count) >= ProxyVertexThreshold)
+            {
+                var simpLists = new List<List<PointMm>>(cutPts.Count);
+                var simpPaths = new Paths64(cutPts.Count);
+                foreach (var ring in cutPts)
+                {
+                    var simp = SimplifyClosedPolygonMm(ring, epsilonMm: 0.04, minVertices: 8);
+                    simpLists.Add(simp);
+                    var p64 = new Path64(simp.Count);
+                    foreach (var pt in simp)
+                        p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+                    if (p64.Count >= 3)
+                        simpPaths.Add(p64);
+                }
+
+                if (simpPaths.Count > 0 && simpLists.Sum(p => p.Count) < cutPts.Sum(p => p.Count))
+                {
+                    vorPoly = simpPaths;
+                    vorPts = simpLists;
+                }
+                else
+                {
+                    vorPoly = cutPoly;
+                    vorPts = cutPts;
+                }
+            }
+            else
+            {
+                vorPoly = cutPoly;
+                vorPts = cutPts;
+            }
+        }
+
+        if (n >= 2)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                var pl = sheet.Placements[i];
+                var tplKey = (pl.DesignId, NormalizeDegrees(pl.RotationDegrees));
+                if (templateMap.ContainsKey(tplKey))
+                    continue;
+
+                var (rw, rh) = NestedPlacement.GetRotatedBoxSize(pl.ArtworkWidthMm, pl.ArtworkHeightMm, pl.RotationDegrees);
+                var rect = new Paths64 { MakeRectPath64(pl.ArtworkXMm, pl.ArtworkYMm, pl.ArtworkXMm + rw, pl.ArtworkYMm + rh) };
+                BuildPathsFromPlacement(pl, rect, out var cp, out var cpts, out var vp, out var vpts);
+                PointMm firstLocal = pl.CutPathsMm.Count > 0 && pl.CutPathsMm[0].Points.Count > 0
+                    ? new PointMm(pl.CutPathsMm[0].Points[0].X - pl.ArtworkXMm, pl.CutPathsMm[0].Points[0].Y - pl.ArtworkYMm)
+                    : default;
+                templateMap[tplKey] = (
+                    pl.ArtworkXMm,
+                    pl.ArtworkYMm,
+                    (long)Math.Round(pl.ArtworkXMm * ClipperScale),
+                    (long)Math.Round(pl.ArtworkYMm * ClipperScale),
+                    pl.CutPathsMm.Count,
+                    pl.ArtworkWidthMm,
+                    pl.ArtworkHeightMm,
+                    firstLocal,
+                    cp,
+                    cpts,
+                    vp,
+                    vpts);
+            }
+        }
+
         // Precompute rotated artwork bounds, cut bounds, cut polygons, and simplified point lists
         var artBoxes = new RectMm[n];
         var artRectPaths = new Paths64[n];
@@ -5948,48 +7379,42 @@ public static class AutoNestingEngine
             var (c0x, c0y, c1x, c1y) = pl.GetCutBoundsMm();
             cutBoxes[i] = new RectMm(c0x, c0y, Math.Max(0.1, c1x - c0x), Math.Max(0.1, c1y - c0y));
 
-            var cPaths = new Paths64();
-            foreach (var cp in pl.CutPathsMm)
+            var tplKey = (pl.DesignId, NormalizeDegrees(pl.RotationDegrees));
+            bool matchedTpl = false;
+            if (templateMap.TryGetValue(tplKey, out var tpl) &&
+                pl.CutPathsMm.Count == tpl.CutPathCount &&
+                Math.Abs(pl.ArtworkWidthMm - tpl.ArtW) < 1e-6 &&
+                Math.Abs(pl.ArtworkHeightMm - tpl.ArtH) < 1e-6)
             {
-                if (cp.Points.Count < 3) continue;
-                var p64 = new Path64(cp.Points.Count);
-                foreach (var pt in cp.Points)
-                    p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
-                cPaths.Add(p64);
-            }
-            cutPolys[i] = cPaths.Count > 0 ? Clipper.Union(cPaths, FillRule.NonZero) : artRectPaths[i];
-            cutPointLists[i] = Paths64ToPointMmLists(cutPolys[i]);
+                if (pl.CutPathsMm.Count == 0 ||
+                    (pl.CutPathsMm[0].Points.Count > 0 &&
+                     Math.Abs((pl.CutPathsMm[0].Points[0].X - pl.ArtworkXMm) - tpl.FirstLocalPt.X) < 0.01 &&
+                     Math.Abs((pl.CutPathsMm[0].Points[0].Y - pl.ArtworkYMm) - tpl.FirstLocalPt.Y) < 0.01))
+                {
+                    long tx = (long)Math.Round(pl.ArtworkXMm * ClipperScale) - tpl.BaseTx;
+                    long ty = (long)Math.Round(pl.ArtworkYMm * ClipperScale) - tpl.BaseTy;
+                    double dx = pl.ArtworkXMm - tpl.BaseArtX;
+                    double dy = pl.ArtworkYMm - tpl.BaseArtY;
 
-            if (enableSpeedOptimization && cutPointLists[i].Sum(p => p.Count) >= ProxyVertexThreshold)
-            {
-                var simpLists = new List<List<PointMm>>(cutPointLists[i].Count);
-                var simpPaths = new Paths64(cutPointLists[i].Count);
-                foreach (var ring in cutPointLists[i])
-                {
-                    var simp = SimplifyClosedPolygonMm(ring, epsilonMm: 0.04, minVertices: 8);
-                    simpLists.Add(simp);
-                    var p64 = new Path64(simp.Count);
-                    foreach (var pt in simp)
-                        p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
-                    if (p64.Count >= 3)
-                        simpPaths.Add(p64);
-                }
-
-                if (simpPaths.Count > 0 && simpLists.Sum(p => p.Count) < cutPointLists[i].Sum(p => p.Count))
-                {
-                    voronoiCutPolys[i] = simpPaths;
-                    voronoiCutPointLists[i] = simpLists;
-                }
-                else
-                {
-                    voronoiCutPolys[i] = cutPolys[i];
-                    voronoiCutPointLists[i] = cutPointLists[i];
+                    cutPolys[i] = tx == 0 && ty == 0 ? tpl.CutPoly : TranslatePaths64(tpl.CutPoly, tx, ty);
+                    cutPointLists[i] = Math.Abs(dx) < 1e-9 && Math.Abs(dy) < 1e-9 ? tpl.CutPointLists : TranslatePointMmLists(tpl.CutPointLists, dx, dy);
+                    if (ReferenceEquals(tpl.VoronoiCutPoly, tpl.CutPoly))
+                    {
+                        voronoiCutPolys[i] = cutPolys[i];
+                        voronoiCutPointLists[i] = cutPointLists[i];
+                    }
+                    else
+                    {
+                        voronoiCutPolys[i] = tx == 0 && ty == 0 ? tpl.VoronoiCutPoly : TranslatePaths64(tpl.VoronoiCutPoly, tx, ty);
+                        voronoiCutPointLists[i] = Math.Abs(dx) < 1e-9 && Math.Abs(dy) < 1e-9 ? tpl.VoronoiCutPointLists : TranslatePointMmLists(tpl.VoronoiCutPointLists, dx, dy);
+                    }
+                    matchedTpl = true;
                 }
             }
-            else
+
+            if (!matchedTpl)
             {
-                voronoiCutPolys[i] = cutPolys[i];
-                voronoiCutPointLists[i] = cutPointLists[i];
+                BuildPathsFromPlacement(pl, artRectPaths[i], out cutPolys[i], out cutPointLists[i], out voronoiCutPolys[i], out voronoiCutPointLists[i]);
             }
 
             hasAlphaFlags[i] = designLookup.TryGetValue(pl.DesignId, out var dInfo) && dInfo.HasAlphaTransparency;
@@ -6013,6 +7438,231 @@ public static class AutoNestingEngine
             }
         }
 
+        // Precompute all unique NeighborClipCacheKey entries ONCE in parallel before ProcessPlacement (kills thundering herd!)
+        var interiorClipCache = enableSpeedOptimization && autoClipNeighborIntrusion && pairCache != null && n >= 2
+            ? new ConcurrentDictionary<string, (List<List<PointMm>>? LocalClipPaths, bool ClippedNeighbor)>()
+            : null;
+        string?[]? placementInteriorSig = null;
+
+        if (enableSpeedOptimization && autoClipNeighborIntrusion && pairCache != null && n >= 2)
+        {
+            var seenMissing = new HashSet<NeighborClipCacheKey>();
+            var missingOps = new List<(NeighborClipCacheKey Key, int I, int J, bool IsUnderneath)>();
+            var overlappingPairs = new List<(NeighborClipCacheKey Key, int J)>[n];
+
+            for (int i = 0; i < n; i++)
+            {
+                var pl = sheet.Placements[i];
+                designLookup.TryGetValue(pl.DesignId, out var d);
+                if (d != null && designMayHaveOuterInk != null &&
+                    designMayHaveOuterInk.TryGetValue(d.Id, out bool hasOuterInk) && !hasOuterInk)
+                    continue;
+
+                var ab = artBoxes[i];
+                int rotDegI = NormalizeDegrees(pl.RotationDegrees);
+                var list = new List<(NeighborClipCacheKey Key, int J)>(8);
+
+                for (int j = 0; j < n; j++)
+                {
+                    if (j == i) continue;
+                    if (!RectsIntersect(ab, artBoxes[j]) && !RectsIntersect(ab, cutBoxes[j]))
+                        continue;
+
+                    bool isUnderneath = i < j;
+                    var plJ = sheet.Placements[j];
+                    var key = new NeighborClipCacheKey(
+                        pl.DesignId,
+                        rotDegI,
+                        plJ.DesignId,
+                        NormalizeDegrees(plJ.RotationDegrees),
+                        (long)Math.Round((artBoxes[j].X - ab.X) * 100.0),
+                        (long)Math.Round((artBoxes[j].Y - ab.Y) * 100.0),
+                        isUnderneath,
+                        hasAlphaFlags[j]);
+                    list.Add((key, j));
+
+                    if (!pairCache.ContainsKey(key) && seenMissing.Add(key))
+                        missingOps.Add((key, i, j, isUnderneath));
+                }
+
+                overlappingPairs[i] = list;
+            }
+
+            if (missingOps.Count > 0)
+            {
+                void BuildOp(int idx)
+                {
+                    var item = missingOps[idx];
+                    int ii = item.I;
+                    int jj = item.J;
+                    double trap = item.IsUnderneath ? NeighborMicroTrapMm : 0.0;
+                    pairCache[item.Key] = ComputeLocalNeighborClipOp(
+                        artBoxes[ii], artBoxes[jj], cutBoxes[ii], cutBoxes[jj],
+                        voronoiCutPolys[ii], voronoiCutPolys[jj],
+                        cutPolys[ii], cutPolys[jj],
+                        voronoiCutPointLists[ii], voronoiCutPointLists[jj],
+                        trap, hasAlphaFlags[jj], sheetDiagMm, useFastShells: true);
+                }
+
+                if (innerWorkerCount > 1 && missingOps.Count >= 2)
+                {
+                    var pOpts = ComputeConcurrencyPolicy.CreateParallelOptions(innerWorkerCount, cancellationToken);
+                    Parallel.For(0, missingOps.Count, pOpts, idx =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        BuildOp(idx);
+                    });
+                }
+                else
+                {
+                    for (int idx = 0; idx < missingOps.Count; idx++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        BuildOp(idx);
+                    }
+                }
+            }
+
+            // Build deduplicated interior neighborhood clip signatures for identical interior placements
+            placementInteriorSig = new string?[n];
+            var interiorBuildTasks = new List<(string SigKey, RectMm ArtBoxI, List<NeighborClipCacheKey> ActiveOps)>();
+            var seenInteriorSigs = new HashSet<string>();
+
+            for (int i = 0; i < n; i++)
+            {
+                var pairs = overlappingPairs[i];
+                if (pairs == null || pairs.Count == 0)
+                    continue;
+
+                var pl = sheet.Placements[i];
+                designLookup.TryGetValue(pl.DesignId, out var d);
+                bool needsInkCheck = d != null && d.HasAlphaTransparency &&
+                                     d.OpaquePixelMask is { Length: > 0 } &&
+                                     d.OpaquePixelMaskWidth > 0 && d.OpaquePixelMaskHeight > 0;
+                if (needsInkCheck)
+                    continue;
+
+                var ab = artBoxes[i];
+                if (ab.X < pageMinX - 0.01 || ab.X + ab.W > pageMaxX + 0.01 ||
+                    ab.Y < pageMinY - 0.01 || ab.Y + ab.H > pageMaxY + 0.01)
+                    continue;
+
+                bool hitsAnyMarkBox = false;
+                for (int m = 0; m < markCutAreaBounds.Count; m++)
+                {
+                    if (RectsIntersect(ab, markCutAreaBounds[m]))
+                    {
+                        hitsAnyMarkBox = true;
+                        break;
+                    }
+                }
+                if (hitsAnyMarkBox)
+                    continue;
+
+                var activeKeys = new List<NeighborClipCacheKey>(pairs.Count);
+                for (int pi = 0; pi < pairs.Count; pi++)
+                {
+                    var k = pairs[pi].Key;
+                    if (pairCache.TryGetValue(k, out var op) && op.LocalMask is { Count: > 0 })
+                        activeKeys.Add(k);
+                }
+                if (activeKeys.Count == 0)
+                    continue;
+
+                activeKeys.Sort((a, b) =>
+                {
+                    int cmp = a.DesignJ.CompareTo(b.DesignJ);
+                    if (cmp != 0) return cmp;
+                    cmp = a.RotDegJ.CompareTo(b.RotDegJ);
+                    if (cmp != 0) return cmp;
+                    cmp = a.Dx100.CompareTo(b.Dx100);
+                    if (cmp != 0) return cmp;
+                    cmp = a.Dy100.CompareTo(b.Dy100);
+                    if (cmp != 0) return cmp;
+                    cmp = a.IsUnderneath.CompareTo(b.IsUnderneath);
+                    if (cmp != 0) return cmp;
+                    return a.NeighborHasAlpha.CompareTo(b.NeighborHasAlpha);
+                });
+
+                var sb = new System.Text.StringBuilder(160);
+                sb.Append(pl.DesignId.ToString("N")).Append(':').Append(NormalizeDegrees(pl.RotationDegrees))
+                  .Append(':').Append(Math.Round(ab.W, 2)).Append('x').Append(Math.Round(ab.H, 2));
+                for (int ak = 0; ak < activeKeys.Count; ak++)
+                {
+                    var k = activeKeys[ak];
+                    sb.Append('|').Append(k.DesignJ.ToString("N")).Append(',').Append(k.RotDegJ)
+                      .Append(',').Append(k.Dx100).Append(',').Append(k.Dy100)
+                      .Append(',').Append(k.IsUnderneath ? '1' : '0').Append(',').Append(k.NeighborHasAlpha ? '1' : '0');
+                }
+                string sigKey = sb.ToString();
+                placementInteriorSig[i] = sigKey;
+
+                if (seenInteriorSigs.Add(sigKey))
+                    interiorBuildTasks.Add((sigKey, ab, activeKeys));
+            }
+
+            if (interiorBuildTasks.Count > 0 && interiorClipCache != null)
+            {
+                void BuildInterior(int idx)
+                {
+                    var task = interiorBuildTasks[idx];
+                    var localRectPath = MakeRectPath64(0.0, 0.0, task.ArtBoxI.W, task.ArtBoxI.H);
+                    var localBase = new Paths64 { localRectPath };
+                    var working = localBase;
+                    Paths64? batchedVoronoi = null;
+
+                    for (int ak = 0; ak < task.ActiveOps.Count; ak++)
+                    {
+                        var op = pairCache[task.ActiveOps[ak]];
+                        if (op.LocalMask is not { Count: > 0 } mask)
+                            continue;
+                        if (op.IsHalfPlane)
+                        {
+                            working = Clipper.Intersect(working, mask, FillRule.NonZero);
+                        }
+                        else
+                        {
+                            batchedVoronoi ??= new Paths64(mask.Count * 4);
+                            batchedVoronoi.AddRange(mask);
+                        }
+                    }
+
+                    if (batchedVoronoi is { Count: > 0 } && working.Count > 0)
+                        working = Clipper.Difference(working, batchedVoronoi, FillRule.NonZero);
+
+                    working = Clipper.Intersect(working, localBase, FillRule.NonZero);
+                    double beforeArea = Math.Abs(Clipper.Area(localBase)) / areaScale2;
+                    double afterArea = Math.Abs(Clipper.Area(working)) / areaScale2;
+                    if (beforeArea - afterArea > areaChangeEpsMm2 && working.Count > 0)
+                    {
+                        interiorClipCache[task.SigKey] = (Paths64ToPointMmLists(working), true);
+                    }
+                    else
+                    {
+                        interiorClipCache[task.SigKey] = (null, false);
+                    }
+                }
+
+                if (innerWorkerCount > 1 && interiorBuildTasks.Count >= 2)
+                {
+                    var pOpts = ComputeConcurrencyPolicy.CreateParallelOptions(innerWorkerCount, cancellationToken);
+                    Parallel.For(0, interiorBuildTasks.Count, pOpts, idx =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        BuildInterior(idx);
+                    });
+                }
+                else
+                {
+                    for (int idx = 0; idx < interiorBuildTasks.Count; idx++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        BuildInterior(idx);
+                    }
+                }
+            }
+        }
+
         var pageFlags = new bool[n];
         var markFlags = new bool[n];
         var neighborFlags = new bool[n];
@@ -6022,6 +7672,22 @@ public static class AutoNestingEngine
             var pl = sheet.Placements[i];
             pl.ArtworkClipPathsMm = null;
             designLookup.TryGetValue(pl.DesignId, out var design);
+
+            if (placementInteriorSig?[i] is string interiorSig &&
+                interiorClipCache != null &&
+                interiorClipCache.TryGetValue(interiorSig, out var cachedInterior))
+            {
+                if (cachedInterior.LocalClipPaths is { Count: > 0 })
+                    pl.ArtworkClipPathsMm = TranslatePointMmLists(cachedInterior.LocalClipPaths, artBoxes[i].X, artBoxes[i].Y);
+                pageFlags[i] = false;
+                markFlags[i] = false;
+                neighborFlags[i] = cachedInterior.ClippedNeighbor;
+                return;
+            }
+
+            bool needsInkCheck = design != null && design.HasAlphaTransparency &&
+                                 design.OpaquePixelMask is { Length: > 0 } &&
+                                 design.OpaquePixelMaskWidth > 0 && design.OpaquePixelMaskHeight > 0;
 
             var ab = artBoxes[i];
             Paths64 current = artRectPaths[i];
@@ -6039,11 +7705,10 @@ public static class AutoNestingEngine
                 double afterArea = Math.Abs(Clipper.Area(afterPage)) / areaScale2;
                 if (beforeArea - afterArea > areaChangeEpsMm2)
                 {
-                    var removed = Clipper.Difference(current, afterPage, FillRule.NonZero);
+                    if (!needsInkCheck || RemovedRegionHasVisibleInk(pl, design, ab, Clipper.Difference(current, afterPage, FillRule.NonZero)))
+                        clippedPage = true;
                     current = afterPage;
                     anyClipped = true;
-                    if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
-                        clippedPage = true;
                 }
             }
 
@@ -6067,11 +7732,10 @@ public static class AutoNestingEngine
                     double afterArea = Math.Abs(Clipper.Area(afterMark)) / areaScale2;
                     if (beforeArea - afterArea > areaChangeEpsMm2)
                     {
-                        var removed = Clipper.Difference(current, afterMark, FillRule.NonZero);
+                        if (!needsInkCheck || RemovedRegionHasVisibleInk(pl, design, ab, Clipper.Difference(current, afterMark, FillRule.NonZero)))
+                            clippedMark = true;
                         current = afterMark;
                         anyClipped = true;
-                        if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
-                            clippedMark = true;
                     }
                 }
             }
@@ -6087,6 +7751,7 @@ public static class AutoNestingEngine
             {
                 Paths64 working = current;
                 bool touchedAnyNeighbor = false;
+                Paths64? batchedVoronoiSubtract = null;
 
                 long originTx = (long)Math.Round(ab.X * ClipperScale);
                 long originTy = (long)Math.Round(ab.Y * ClipperScale);
@@ -6124,6 +7789,8 @@ public static class AutoNestingEngine
                             cutBoxes[j],
                             voronoiCutPolys[i],
                             voronoiCutPolys[j],
+                            cutPolys[i],
+                            cutPolys[j],
                             voronoiCutPointLists[i],
                             voronoiCutPointLists[j],
                             baseTrap,
@@ -6139,12 +7806,8 @@ public static class AutoNestingEngine
                             }
                             else
                             {
-                                var trimmed = Clipper.Difference(working, translated, FillRule.NonZero);
-                                var ownSafe = Clipper.Difference(cutPolys[i], cutPolys[j], FillRule.NonZero);
-                                var merged = ownSafe.Count > 0
-                                    ? Clipper.Union(trimmed, ownSafe, FillRule.NonZero)
-                                    : trimmed;
-                                working = Clipper.Intersect(merged, working, FillRule.NonZero);
+                                batchedVoronoiSubtract ??= new Paths64(translated.Count * 4);
+                                batchedVoronoiSubtract.AddRange(translated);
                             }
                             touchedAnyNeighbor = true;
                         }
@@ -6183,6 +7846,9 @@ public static class AutoNestingEngine
                     }
                 }
 
+                if (batchedVoronoiSubtract is { Count: > 0 } && working.Count > 0)
+                    working = Clipper.Difference(working, batchedVoronoiSubtract, FillRule.NonZero);
+
                 if (touchedAnyNeighbor)
                 {
                     // Re-enforce priority invariants: 3 mm paper edge, mark ink keep-out, and original artwork bounds
@@ -6191,11 +7857,10 @@ public static class AutoNestingEngine
                     double afterArea = Math.Abs(Clipper.Area(working)) / areaScale2;
                     if (beforeArea - afterArea > areaChangeEpsMm2)
                     {
-                        var removed = Clipper.Difference(current, working, FillRule.NonZero);
+                        if (!needsInkCheck || RemovedRegionHasVisibleInk(pl, design, ab, Clipper.Difference(current, working, FillRule.NonZero)))
+                            clippedNeighbor = true;
                         current = working;
                         anyClipped = true;
-                        if (RemovedRegionHasVisibleInk(pl, design, ab, removed))
-                            clippedNeighbor = true;
                     }
                 }
             }
@@ -6293,11 +7958,14 @@ public static class AutoNestingEngine
         RectMm cutBoxJ,
         Paths64 cutPolyI,
         Paths64 cutPolyJ,
+        Paths64 exactCutPolyI,
+        Paths64 exactCutPolyJ,
         List<List<PointMm>> cutPtsI,
         List<List<PointMm>> cutPtsJ,
         double baseTrapMm,
         bool neighborHasAlpha,
-        double sheetDiagMm)
+        double sheetDiagMm,
+        bool useFastShells = false)
     {
         double ox = artBoxI.X;
         double oy = artBoxI.Y;
@@ -6334,7 +8002,21 @@ public static class AutoNestingEngine
             localPtsI,
             localPtsJ,
             baseTrapMm,
-            neighborHasAlpha);
+            neighborHasAlpha,
+            useFastShells);
+
+        if (ownedJ is { Count: > 0 })
+        {
+            // Pre-crop & protect exact own cut contour ONCE in cache so per-placement clip is a single batched Difference!
+            var localExI = ReferenceEquals(exactCutPolyI, cutPolyI) ? localCutPolyI : TranslatePaths64(exactCutPolyI, negTx, negTy);
+            var localExJ = ReferenceEquals(exactCutPolyJ, cutPolyJ) ? localCutPolyJ : TranslatePaths64(exactCutPolyJ, negTx, negTy);
+            var localOwnSafe = RectsIntersect(localCutBoxI, localCutBoxJ)
+                ? Clipper.Difference(localExI, localExJ, FillRule.NonZero)
+                : localExI;
+            ownedJ = Clipper.Intersect(ownedJ, localArtI, FillRule.NonZero);
+            if (localOwnSafe.Count > 0 && ownedJ.Count > 0)
+                ownedJ = Clipper.Difference(ownedJ, localOwnSafe, FillRule.NonZero);
+        }
 
         return new CachedNeighborClipOp(IsHalfPlane: false, LocalMask: ownedJ is { Count: > 0 } ? ownedJ : null);
     }
@@ -6487,7 +8169,8 @@ public static class AutoNestingEngine
         List<List<PointMm>> cutPtsI,
         List<List<PointMm>> cutPtsJ,
         double baseTrapMm,
-        bool neighborHasAlpha)
+        bool neighborHasAlpha,
+        bool useFastShells = false)
     {
         var disputed = Clipper.Intersect(regionI, artRectJ, FillRule.NonZero);
         if (disputed.Count == 0)
@@ -6501,7 +8184,9 @@ public static class AutoNestingEngine
         double bh = (dBounds.bottom - dBounds.top) / ClipperScale;
         double maxRadius = Math.Clamp(Math.Sqrt(bw * bw + bh * bh) * 0.65, 0.5, 25.0);
         double startR = Math.Max(0.0, minDist * 0.5);
-        double step = Math.Clamp((maxRadius - startR) / 8.0, 0.25, 1.2);
+        double step = useFastShells
+            ? Math.Clamp((maxRadius - startR) / 6.0, 0.3, 1.5)
+            : Math.Clamp((maxRadius - startR) / 8.0, 0.25, 1.2);
 
         Paths64 ownedI = Clipper.Difference(cutPolyI, cutPolyJ, FillRule.NonZero);
         Paths64 ownedJ = Clipper.Difference(cutPolyJ, cutPolyI, FillRule.NonZero);
@@ -6510,6 +8195,11 @@ public static class AutoNestingEngine
         {
             Paths64 expI = InflatePaths64Mm(cutPolyI, r + effTrap);
             Paths64 expJ = InflatePaths64Mm(cutPolyJ, r);
+            if (useFastShells)
+            {
+                expI = Clipper.Intersect(expI, disputed, FillRule.NonZero);
+                expJ = Clipper.Intersect(expJ, disputed, FillRule.NonZero);
+            }
 
             Paths64 claimI = Clipper.Difference(expI, Clipper.Union(ownedJ, expJ, FillRule.NonZero), FillRule.NonZero);
             Paths64 claimJ = Clipper.Difference(expJ, Clipper.Union(ownedI, expI, FillRule.NonZero), FillRule.NonZero);
@@ -6577,23 +8267,65 @@ public static class AutoNestingEngine
         PointMm bestA = default;
         PointMm bestB = default;
 
+        static (double MinX, double MaxX, double MinY, double MaxY) GetRingBounds(List<PointMm> ring)
+        {
+            double x0 = double.MaxValue, x1 = double.MinValue, y0 = double.MaxValue, y1 = double.MinValue;
+            for (int i = 0; i < ring.Count; i++)
+            {
+                var p = ring[i];
+                if (p.X < x0) x0 = p.X;
+                if (p.X > x1) x1 = p.X;
+                if (p.Y < y0) y0 = p.Y;
+                if (p.Y > y1) y1 = p.Y;
+            }
+            return (x0, x1, y0, y1);
+        }
+
+        static double PointToBoxDistSq(double px, double py, double x0, double x1, double y0, double y1)
+        {
+            double dx = px < x0 ? x0 - px : (px > x1 ? px - x1 : 0.0);
+            double dy = py < y0 ? y0 - py : (py > y1 ? py - y1 : 0.0);
+            return dx * dx + dy * dy;
+        }
+
         foreach (var pa in polysA)
         {
             int na = pa.Count;
             if (na < 2) continue;
+            var aBox = GetRingBounds(pa);
+
             foreach (var pb in polysB)
             {
                 int nb = pb.Count;
                 if (nb < 2) continue;
+                var bBox = GetRingBounds(pb);
+
+                if (bestDistSq < double.MaxValue)
+                {
+                    double bxGap = bBox.MinX > aBox.MaxX ? bBox.MinX - aBox.MaxX : (aBox.MinX > bBox.MaxX ? aBox.MinX - bBox.MaxX : 0.0);
+                    double byGap = bBox.MinY > aBox.MaxY ? bBox.MinY - aBox.MaxY : (aBox.MinY > bBox.MaxY ? aBox.MinY - bBox.MaxY : 0.0);
+                    if (bxGap * bxGap + byGap * byGap >= bestDistSq)
+                        continue;
+                }
 
                 // Vertex-to-edge distance both ways equals exact polygon-to-polygon minimum distance
                 for (int ia = 0; ia < na; ia++)
                 {
                     var va = pa[ia];
+                    if (PointToBoxDistSq(va.X, va.Y, bBox.MinX, bBox.MaxX, bBox.MinY, bBox.MaxY) >= bestDistSq)
+                        continue;
+
                     for (int ib = 0; ib < nb; ib++)
                     {
                         var b0 = pb[ib];
                         var b1 = pb[(ib + 1) % nb];
+                        double ex0 = b0.X < b1.X ? b0.X : b1.X;
+                        double ex1 = b0.X > b1.X ? b0.X : b1.X;
+                        double ey0 = b0.Y < b1.Y ? b0.Y : b1.Y;
+                        double ey1 = b0.Y > b1.Y ? b0.Y : b1.Y;
+                        if (PointToBoxDistSq(va.X, va.Y, ex0, ex1, ey0, ey1) >= bestDistSq)
+                            continue;
+
                         var proj = ProjectPointOntoSegment(va, b0, b1);
                         double dx = va.X - proj.X;
                         double dy = va.Y - proj.Y;
@@ -6610,10 +8342,20 @@ public static class AutoNestingEngine
                 for (int ib = 0; ib < nb; ib++)
                 {
                     var vb = pb[ib];
+                    if (PointToBoxDistSq(vb.X, vb.Y, aBox.MinX, aBox.MaxX, aBox.MinY, aBox.MaxY) >= bestDistSq)
+                        continue;
+
                     for (int ia = 0; ia < na; ia++)
                     {
                         var a0 = pa[ia];
                         var a1 = pa[(ia + 1) % na];
+                        double ex0 = a0.X < a1.X ? a0.X : a1.X;
+                        double ex1 = a0.X > a1.X ? a0.X : a1.X;
+                        double ey0 = a0.Y < a1.Y ? a0.Y : a1.Y;
+                        double ey1 = a0.Y > a1.Y ? a0.Y : a1.Y;
+                        if (PointToBoxDistSq(vb.X, vb.Y, ex0, ex1, ey0, ey1) >= bestDistSq)
+                            continue;
+
                         var proj = ProjectPointOntoSegment(vb, a0, a1);
                         double dx = proj.X - vb.X;
                         double dy = proj.Y - vb.Y;
