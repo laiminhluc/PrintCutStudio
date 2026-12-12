@@ -49,6 +49,12 @@ public sealed class CutOrderOptions
     [JsonIgnore]
     public int FeedRotationCwDegrees { get; set; } = 0;
 
+    /// <summary>
+    /// Optional concurrency override for cut-order optimization. Null uses <see cref="Services.ComputeConcurrencyPolicy"/>.
+    /// </summary>
+    [JsonIgnore]
+    public int? MaxDegreeOfParallelism { get; set; }
+
     public CutOrderOptions Clone() => new()
     {
         Mode = Mode,
@@ -59,7 +65,8 @@ public sealed class CutOrderOptions
         CutPasses = CutPasses,
         SkipPreviewDialogOnCut = SkipPreviewDialogOnCut,
         LastSelectedProfileNames = new List<string>(LastSelectedProfileNames ?? new List<string>()),
-        FeedRotationCwDegrees = FeedRotationCwDegrees
+        FeedRotationCwDegrees = FeedRotationCwDegrees,
+        MaxDegreeOfParallelism = MaxDegreeOfParallelism
     };
 }
 

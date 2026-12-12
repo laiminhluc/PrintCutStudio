@@ -136,6 +136,15 @@ public sealed class NestingOptions
     /// cut contours (while never encroaching inside each sticker's own cut contour when Spacing &lt; 0.2 mm).
     /// </summary>
     public bool AutoClipNeighborIntrusion { get; set; } = true;
+    /// <summary>
+    /// Enables adaptive proxy polygon simplification (with conservative outward padding + morphological closing),
+    /// exact final lattice polish, transparent-PNG neighbor skip, and pairwise Voronoi caching.
+    /// </summary>
+    public bool EnableSpeedOptimization { get; set; } = true;
+    /// <summary>
+    /// Optional concurrency override for nesting &amp; clipping. Null uses <see cref="Services.ComputeConcurrencyPolicy"/>.
+    /// </summary>
+    public int? MaxDegreeOfParallelism { get; set; }
     public PaperSheet Paper { get; set; } = PaperSheet.CreateDefaultA4();
     public RegistrationMarkSpec RegistrationMarks { get; set; } = new();
 }
@@ -466,4 +475,10 @@ public sealed record NestingResult(
     int ClippedPageEdgeCount = 0,
     int ClippedMarkZoneCount = 0,
     int ClippedNeighborCount = 0,
-    string? AutoClipNotice = null);
+    string? AutoClipNotice = null,
+    int WorkerThreadsUsed = 1,
+    long ElapsedMilliseconds = 0,
+    long PrepElapsedMs = 0,
+    long LayoutElapsedMs = 0,
+    long ClippingElapsedMs = 0,
+    bool UsedSpeedOptimization = false);

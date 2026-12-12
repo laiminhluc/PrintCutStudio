@@ -37,6 +37,7 @@ public static class CutPathOptimizer
         double w = Math.Max(1.0, cutWidthMm);
         double h = Math.Max(1.0, cutHeightMm);
         int passes = Math.Clamp(opts.CutPasses, 1, 3);
+        int workerCount = ComputeConcurrencyPolicy.ResolveWorkerCount(opts.MaxDegreeOfParallelism);
         var (startPt, forwardX, startLowY) = ResolveStartCorner(opts.StartCorner, w, h);
 
         var items = BuildPathInfos(machineSpacePaths);
@@ -47,7 +48,7 @@ public static class CutPathOptimizer
         }
 
         if (opts.CutInnerHolesFirst)
-            PopulateInnerHolePrerequisites(items);
+            PopulateInnerHolePrerequisites(items, workerCount);
 
         // Baseline ("None" — simple unidirectional row scan starting from StartCorner, no zig-zag & no start-point shift)
         var noneSinglePass = OrderRowBands(items, startPt, forwardX, startLowY, zigZag: false, optimizeStart: false);
@@ -61,7 +62,7 @@ public static class CutPathOptimizer
         {
             CutOrderMode.ReduceFeed => OrderRowBands(items, startPt, forwardX, startLowY, zigZag: true, opts.OptimizeClosedStartPoint),
             CutOrderMode.StripMode => OrderStripMode(items, w, startPt, forwardX, Math.Clamp(opts.StripWidthMm, 20.0, 250.0), opts.OptimizeClosedStartPoint),
-            CutOrderMode.ReduceTravel => OrderReduceTravel(items, startPt, forwardX, opts.OptimizeClosedStartPoint),
+            CutOrderMode.ReduceTravel => OrderReduceTravel(items, startPt, forwardX, opts.OptimizeClosedStartPoint, workerCount),
             _ => noneSinglePass
         };
 
@@ -113,15 +114,16 @@ public static class CutPathOptimizer
         return list;
     }
 
-    private static void PopulateInnerHolePrerequisites(List<PathInfo> items)
+    private static void PopulateInnerHolePrerequisites(List<PathInfo> items, int workerCount)
     {
         const double eps = 0.05;
         int n = items.Count;
-        for (int outerIdx = 0; outerIdx < n; outerIdx++)
+
+        void CheckOuter(int outerIdx)
         {
             var outer = items[outerIdx];
             if (!outer.Source.IsClosed || outer.Source.Points.Count < 3 || outer.Area < 1.0)
-                continue;
+                return;
 
             for (int innerIdx = 0; innerIdx < n; innerIdx++)
             {
@@ -140,6 +142,15 @@ public static class CutPathOptimizer
                     outer.Prerequisites.Add(innerIdx);
             }
         }
+
+        if (workerCount > 1 && n >= 32)
+        {
+            Parallel.For(0, n, ComputeConcurrencyPolicy.CreateParallelOptions(workerCount), CheckOuter);
+            return;
+        }
+
+        for (int outerIdx = 0; outerIdx < n; outerIdx++)
+            CheckOuter(outerIdx);
     }
 
     // ==================== MODE 0 (NONE) & MODE 1 (REDUCE FEED): Progressive X bands ====================
@@ -302,12 +313,16 @@ public static class CutPathOptimizer
         List<PathInfo> items,
         PointMm startPt,
         bool forwardX,
-        bool optimizeStart)
+        bool optimizeStart,
+        int workerCount)
     {
         int n = items.Count;
         var emitted = new bool[n];
         var result = new List<CutPolyline>(n);
         var pen = startPt;
+        bool useParallel = workerCount > 1 && optimizeStart && n >= 128;
+        var parallelOpts = useParallel ? ComputeConcurrencyPolicy.CreateParallelOptions(workerCount) : null;
+        var gate = new object();
 
         bool ArePrereqsDone(int idx)
         {
@@ -321,19 +336,57 @@ public static class CutPathOptimizer
             int bestIdx = -1;
             double bestScore = double.MaxValue;
 
-            for (int i = 0; i < n; i++)
+            if (useParallel && parallelOpts != null)
             {
-                if (emitted[i] || !ArePrereqsDone(i))
-                    continue;
+                var currentPen = pen;
+                Parallel.For(
+                    0,
+                    n,
+                    parallelOpts,
+                    () => (BestScore: double.MaxValue, BestIdx: -1),
+                    (i, _, local) =>
+                    {
+                        if (emitted[i] || !ArePrereqsDone(i))
+                            return local;
 
-                double dist = ComputeEntryDistance(items[i].Source, pen, optimizeStart);
-                // Mild tie-breaker prefers progressing forward along feed axis when distances are nearly tied
-                double feedBias = (forwardX ? items[i].MinX : -items[i].MaxX) * 0.002;
-                double score = dist + feedBias;
-                if (score < bestScore)
+                        double dist = ComputeEntryDistance(items[i].Source, currentPen, optimizeStart: true);
+                        double feedBias = (forwardX ? items[i].MinX : -items[i].MaxX) * 0.002;
+                        double score = dist + feedBias;
+                        if (score < local.BestScore || (score == local.BestScore && (local.BestIdx < 0 || i < local.BestIdx)))
+                            return (score, i);
+
+                        return local;
+                    },
+                    local =>
+                    {
+                        if (local.BestIdx < 0)
+                            return;
+                        lock (gate)
+                        {
+                            if (local.BestScore < bestScore || (local.BestScore == bestScore && (bestIdx < 0 || local.BestIdx < bestIdx)))
+                            {
+                                bestScore = local.BestScore;
+                                bestIdx = local.BestIdx;
+                            }
+                        }
+                    });
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
                 {
-                    bestScore = score;
-                    bestIdx = i;
+                    if (emitted[i] || !ArePrereqsDone(i))
+                        continue;
+
+                    double dist = ComputeEntryDistance(items[i].Source, pen, optimizeStart);
+                    // Mild tie-breaker prefers progressing forward along feed axis when distances are nearly tied
+                    double feedBias = (forwardX ? items[i].MinX : -items[i].MaxX) * 0.002;
+                    double score = dist + feedBias;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestIdx = i;
+                    }
                 }
             }
 

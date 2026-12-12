@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Win32;
@@ -303,6 +304,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _connectionStatusText = "Máy cắt: Chưa kết nối";
     [ObservableProperty] private bool _isConnectionOk;
     [ObservableProperty] private string _lastTrafficSummary = "Sẵn sàng.";
+    [ObservableProperty] private string _cpuStatusBadgeText = string.Empty;
+    [ObservableProperty] private string _cpuStatusToolTip = string.Empty;
+    [ObservableProperty] private string _cpuSettingsMenuHeader = "Thông tin CPU & Hiệu năng...";
+    [ObservableProperty] private bool _isNestingRunning;
+    [ObservableProperty] private int _currentCpuUsagePercent;
+    [ObservableProperty] private bool _enableNestingSpeedOptimization = true;
+
+    private readonly SystemCpuUsageMonitor _cpuUsageMonitor = new();
+    private DispatcherTimer? _cpuUsageTimer;
+    private int _activeNestingCount;
+    private string _cpuModelName = string.Empty;
+    private int _logicalThreadCount = 1;
+    private int _autoWorkerThreadCount = 1;
+    private long? _lastNestingElapsedMs;
+    private long _lastPrepElapsedMs;
+    private long _lastLayoutElapsedMs;
+    private long _lastClippingElapsedMs;
+    private bool _lastUsedSpeedOptimization = true;
+    private int _lastNestingWorkers;
 
     public bool IsTcpSelected => string.Equals(ConnectionType, "TCP", StringComparison.OrdinalIgnoreCase);
     public bool IsComSelected => string.Equals(ConnectionType, "COM", StringComparison.OrdinalIgnoreCase);
@@ -401,7 +421,102 @@ public partial class MainViewModel : ObservableObject, IDisposable
             : $"{Profiles.Count} máy sẵn sàng";
 
         LastTrafficSummary = "Sẵn sàng · Kéo thả ảnh/PDF hoặc bấm Ctrl+I để bắt đầu";
+        InitializeCpuPerformanceState();
     }
+
+    private void InitializeCpuPerformanceState()
+    {
+        _logicalThreadCount = ComputeConcurrencyPolicy.LogicalProcessorCount;
+        _autoWorkerThreadCount = ComputeConcurrencyPolicy.ResolveWorkerCount();
+        _cpuModelName = DetectCpuModelName(_logicalThreadCount);
+        CpuSettingsMenuHeader = "Thông tin CPU & Hiệu năng...";
+        UpdateCpuStatusDisplay();
+
+        if (Application.Current?.Dispatcher != null)
+        {
+            _cpuUsageTimer = new DispatcherTimer(
+                TimeSpan.FromMilliseconds(750),
+                DispatcherPriority.Background,
+                (_, _) => RefreshRealTimeCpuUsage(),
+                Application.Current.Dispatcher);
+            _cpuUsageTimer.Start();
+        }
+    }
+
+    private void RefreshRealTimeCpuUsage()
+    {
+        CurrentCpuUsagePercent = _cpuUsageMonitor.SamplePercent();
+        UpdateCpuStatusDisplay();
+    }
+
+    private void UpdateCpuStatusDisplay()
+    {
+        CpuStatusBadgeText = IsNestingRunning
+            ? $"Đang xếp khổ · CPU {CurrentCpuUsagePercent}%"
+            : $"CPU {CurrentCpuUsagePercent}%";
+        CpuStatusToolTip = BuildCpuToolTip(IsNestingRunning);
+    }
+
+    private static string DetectCpuModelName(int logicalThreads)
+    {
+        try
+        {
+            var raw = Registry.GetValue(
+                @"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "ProcessorNameString",
+                null) as string;
+            if (!string.IsNullOrWhiteSpace(raw))
+                return string.Join(' ', raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        }
+        catch
+        {
+            // Fall back cleanly if registry access is restricted.
+        }
+
+        return $"CPU {logicalThreads} luồng";
+    }
+
+    private string BuildCpuToolTip(bool isRunning)
+    {
+        int reserved = Math.Max(0, _logicalThreadCount - _autoWorkerThreadCount);
+        string usageLine = $"Mức dùng CPU hiện tại: {CurrentCpuUsagePercent}%";
+        string modeLine = $"Cân bằng tự động: dùng {_autoWorkerThreadCount}/{_logicalThreadCount} luồng (chừa {reserved} luồng cho Windows/UI/RIP)";
+        if (isRunning)
+            return $"{_cpuModelName}\n{usageLine}\n{modeLine}\nTrạng thái: Đang xếp khổ...";
+
+        if (_lastNestingElapsedMs.HasValue)
+        {
+            string durText = FormatElapsed(_lastNestingElapsedMs.Value);
+            string optLabel = _lastUsedSpeedOptimization ? "Bật" : "Tắt";
+            return $"{_cpuModelName}\n{usageLine}\n{modeLine}\nLần xếp gần nhất: {durText} (Chuẩn bị {_lastPrepElapsedMs} ms · Xếp {_lastLayoutElapsedMs} ms · Cắt giáp mí {_lastClippingElapsedMs} ms) · Tối ưu tốc độ: {optLabel}";
+        }
+
+        return $"{_cpuModelName}\n{usageLine}\n{modeLine}";
+    }
+
+    partial void OnEnableNestingSpeedOptimizationChanged(bool value)
+    {
+        UpdateCpuStatusDisplay();
+        if (_suppressAutoUpdate)
+            return;
+
+        if (HasImportedDesigns)
+        {
+            if (IsLayoutEditable)
+            {
+                RunAutoNestingCore(refitCanvas: false);
+            }
+            else
+            {
+                LastTrafficSummary = value
+                    ? "Đã bật Tối ưu tốc độ xếp (sẽ áp dụng ở tab mới hoặc sau khi mở khóa)."
+                    : "Đã tắt Tối ưu tốc độ xếp để đối chiếu (sẽ áp dụng ở tab mới hoặc sau khi mở khóa).";
+            }
+        }
+    }
+
+    private static string FormatElapsed(long elapsedMs)
+        => elapsedMs < 1000 ? $"{elapsedMs} ms" : $"{elapsedMs / 1000.0:0.00}s";
 
     // ==================== MULTI-TAB WORKSPACE MANAGEMENT ====================
 
@@ -678,6 +793,28 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    [RelayCommand]
+    private void ShowCpuPerformanceInfo()
+    {
+        int reserved = Math.Max(0, _logicalThreadCount - _autoWorkerThreadCount);
+        string currentOptLabel = EnableNestingSpeedOptimization ? "Bật (Proxy + Cache Voronoi)" : "Tắt (Đa giác đầy đủ · không cache)";
+        string lastRunLine = _lastNestingElapsedMs.HasValue
+            ? $"Lần xếp khổ gần nhất: {FormatElapsed(_lastNestingElapsedMs.Value)} (Chuẩn bị {_lastPrepElapsedMs} ms · Xếp {_lastLayoutElapsedMs} ms · Cắt giáp mí {_lastClippingElapsedMs} ms · dùng {_lastNestingWorkers} luồng · Tối ưu: {(_lastUsedSpeedOptimization ? "Bật" : "Tắt")})\n"
+            : "Lần xếp khổ gần nhất: Chưa chạy lần nào trong phiên này.\n";
+
+        MessageBox.Show(
+            $"Bộ xử lý: {_cpuModelName}\n" +
+            $"Mức dùng CPU hiện tại: {CurrentCpuUsagePercent}%\n" +
+            $"Tổng số luồng logic: {_logicalThreadCount}\n" +
+            $"Chính sách đa luồng: Tự động cân bằng ({_autoWorkerThreadCount} luồng tính toán, chừa {reserved} luồng cho Windows/UI & phần mềm in)\n" +
+            $"Tối ưu tốc độ xếp (A/B): {currentOptLabel}\n" +
+            lastRunLine +
+            "\nPhạm vi áp dụng: Xếp khổ đa nhân, Proxy bọc ngoài bảo toàn, Phép đóng lấp kẽ chết, Cache cắt giáp mí Voronoi và sắp xếp thứ tự cắt.",
+            "Thông tin CPU & Hiệu năng",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+    }
+
     public void SwitchToTab(WorkspaceDocumentTab targetTab, bool refitCanvas = true)
     {
         if (targetTab == null || ReferenceEquals(targetTab, ActiveTab) || targetTab.IsDisposed)
@@ -844,6 +981,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _cpuUsageTimer?.Stop();
+        _cpuUsageTimer = null;
         foreach (var tab in OpenTabs.ToList())
             tab.Dispose();
         OpenTabs.Clear();
@@ -2523,6 +2662,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AvoidRegistrationMarks = AvoidRegistrationMarks,
             MarkAvoidanceClearanceMm = Math.Max(0.0, MarkAvoidanceClearanceMm),
             AutoClipNeighborIntrusion = AutoClipNeighborIntrusion,
+            EnableSpeedOptimization = EnableNestingSpeedOptimization,
             Paper = BuildCurrentPaperSheet(),
             RegistrationMarks = BuildCurrentMarkSpec()
         };
@@ -2548,6 +2688,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         int generation,
         CancellationToken cancellationToken)
     {
+        _activeNestingCount++;
+        IsNestingRunning = true;
+        UpdateCpuStatusDisplay();
+
         NestingResult result;
         try
         {
@@ -2569,9 +2713,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             return;
         }
+        finally
+        {
+            _activeNestingCount = Math.Max(0, _activeNestingCount - 1);
+            IsNestingRunning = _activeNestingCount > 0;
+            UpdateCpuStatusDisplay();
+        }
 
         if (targetTab.IsDisposed || generation != targetTab.NestingGeneration || cancellationToken.IsCancellationRequested)
             return;
+
+        _lastNestingElapsedMs = result.ElapsedMilliseconds;
+        _lastPrepElapsedMs = result.PrepElapsedMs;
+        _lastLayoutElapsedMs = result.LayoutElapsedMs;
+        _lastClippingElapsedMs = result.ClippingElapsedMs;
+        _lastUsedSpeedOptimization = result.UsedSpeedOptimization;
+        _lastNestingWorkers = result.WorkerThreadsUsed;
+        UpdateCpuStatusDisplay();
 
         // Always commit results strictly to targetTab — NEVER corrupt a different active tab!
         targetTab.NestedSheets = result.Sheets;
