@@ -93,7 +93,8 @@ public static class DesignImportService
                 d.ContourOffsetMm,
                 d.ContourSmoothness,
                 d.IncludeInnerHoles,
-                d.Name);
+                d.Name,
+                keepLargestOuterOnly: d.KeepLargestOuterOnly);
             d.DetectedShape = ContourShapeMode.Freeform;
             d.DetectedCornerRadiusMm = 0.0;
             int bezierNodes = d.CutContoursMm.Sum(c => c.VectorNodeCount);
@@ -108,7 +109,8 @@ public static class DesignImportService
                 BackgroundThreshold: d.BackgroundThreshold,
                 IncludeInnerHoles: d.IncludeInnerHoles,
                 ShapeMode: d.ShapeMode,
-                CornerRadiusMm: d.CornerRadiusMm);
+                CornerRadiusMm: d.CornerRadiusMm,
+                KeepLargestOuterOnly: d.KeepLargestOuterOnly);
 
             var gen = AutoContourEngine.GenerateContoursWithInfo(
                 package.ContourPixelBuffer,
@@ -330,7 +332,7 @@ public static class DesignImportService
         double embeddedBaseWidthMm = 0,
         double embeddedBaseHeightMm = 0)
     {
-        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap);
+        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap, design.WidthMm, design.HeightMm);
         var thumb = CreateWpfThumbnail(sourceBitmap, 52);
 
         var package = new ImportedDesignPackage
@@ -441,7 +443,7 @@ public static class DesignImportService
             };
         }
 
-        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap);
+        var (buf, cw, ch) = BuildContourBuffer(sourceBitmap, savedDesign.WidthMm, savedDesign.HeightMm);
         var thumb = CreateWpfThumbnail(sourceBitmap, 52);
 
         // Rebuild compact opaque pixel mask for mark avoidance if user later edits settings,
@@ -493,31 +495,37 @@ public static class DesignImportService
         return copy;
     }
 
-    private static (byte[] Buffer, int Width, int Height) BuildContourBuffer(SKBitmap src)
+    private static (byte[] Buffer, int Width, int Height) BuildContourBuffer(
+        SKBitmap src,
+        double widthMm = 0.0,
+        double heightMm = 0.0)
     {
         int w = src.Width;
         int h = src.Height;
         int maxEdge = Math.Max(w, h);
+        int targetMaxEdge = widthMm > 1.0 && heightMm > 1.0
+            ? Math.Clamp((int)Math.Round(Math.Max(widthMm, heightMm) * 16.0), 800, 2200)
+            : MaxContourBufferEdgePx;
 
-        SKBitmap working;
-        bool disposeWorking = false;
+        SKBitmap? resizedPremul = null;
+        SKBitmap drawSrc = src;
 
-        if (maxEdge > MaxContourBufferEdgePx)
+        if (maxEdge > targetMaxEdge)
         {
-            double scale = (double)MaxContourBufferEdgePx / maxEdge;
+            double scale = (double)targetMaxEdge / maxEdge;
             int nw = Math.Max(8, (int)Math.Round(w * scale));
             int nh = Math.Max(8, (int)Math.Round(h * scale));
-            working = src.Resize(new SKImageInfo(nw, nh, SKColorType.Bgra8888, SKAlphaType.Unpremul), SKFilterQuality.High)
-                      ?? src;
-            disposeWorking = !ReferenceEquals(working, src);
+            // Resize in Premul with Medium filter before Unpremul to avoid bicubic alpha overshoot/ringing
+            resizedPremul = src.Resize(new SKImageInfo(nw, nh, SKColorType.Bgra8888, SKAlphaType.Premul), SKFilterQuality.Medium);
+            if (resizedPremul != null)
+                drawSrc = resizedPremul;
         }
-        else
+
+        using var working = new SKBitmap(new SKImageInfo(drawSrc.Width, drawSrc.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var canvas = new SKCanvas(working))
         {
-            working = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul));
-            using var canvas = new SKCanvas(working);
             canvas.Clear(SKColors.Transparent);
-            canvas.DrawBitmap(src, 0, 0);
-            disposeWorking = true;
+            canvas.DrawBitmap(drawSrc, 0, 0);
         }
 
         try
@@ -529,8 +537,7 @@ public static class DesignImportService
         }
         finally
         {
-            if (disposeWorking)
-                working.Dispose();
+            resizedPremul?.Dispose();
         }
     }
 

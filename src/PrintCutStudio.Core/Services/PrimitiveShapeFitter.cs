@@ -505,28 +505,36 @@ public static class PrimitiveShapeFitter
             EvaluateAngle(Math.Atan2(dy, dx));
         }
 
-        // Snap near-upright rectangles within 2° to exact 0° so axis-aligned stickers stay 100% straight
+        // Snap near-upright rectangles within 2° (or up to 5° when a single corner blip skewed the hull box).
         double snapped = SnapAngleToRightAngles(bestAngle, toleranceDeg: 2.0);
-        if (Math.Abs(snapped - bestAngle) > 1e-9)
+        if (Math.Abs(snapped - bestAngle) <= 1e-9)
         {
             bestAngle = snapped;
-            double c = Math.Cos(bestAngle);
-            double s = Math.Sin(bestAngle);
-            bestMinU = double.MaxValue; bestMaxU = double.MinValue;
-            bestMinV = double.MaxValue; bestMaxV = double.MinValue;
-            for (int i = 0; i < pts.Count; i++)
+        }
+        else
+        {
+            double snapped5 = SnapAngleToRightAngles(bestAngle, toleranceDeg: 5.0);
+            if (Math.Abs(snapped5 - bestAngle) > 1e-9 &&
+                TrimmedBoxAreaAtAngle(pts, snapped5) <= 1.015 * TrimmedBoxAreaAtAngle(pts, bestAngle))
             {
-                double u = pts[i].X * c + pts[i].Y * s;
-                double v = -pts[i].X * s + pts[i].Y * c;
-                if (u < bestMinU) bestMinU = u;
-                if (u > bestMaxU) bestMaxU = u;
-                if (v < bestMinV) bestMinV = v;
-                if (v > bestMaxV) bestMaxV = v;
+                bestAngle = snapped5;
             }
         }
 
         double cos = Math.Cos(bestAngle);
         double sin = Math.Sin(bestAngle);
+        bestMinU = double.MaxValue; bestMaxU = double.MinValue;
+        bestMinV = double.MaxValue; bestMaxV = double.MinValue;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            double u = pts[i].X * cos + pts[i].Y * sin;
+            double v = -pts[i].X * sin + pts[i].Y * cos;
+            if (u < bestMinU) bestMinU = u;
+            if (u > bestMaxU) bestMaxU = u;
+            if (v < bestMinV) bestMinV = v;
+            if (v > bestMaxV) bestMaxV = v;
+        }
+
         double w = bestMaxU - bestMinU;
         double h = bestMaxV - bestMinV;
         if (w < 1.0 || h < 1.0)
@@ -553,6 +561,38 @@ public static class PrimitiveShapeFitter
             local[i] = (dx * cos + dy * sin, -dx * sin + dy * cos);
         }
 
+        if (strict && TryTrimSingleSideOutlierBlip(local, n, ref halfW, ref halfH, out double shiftU, out double shiftV))
+        {
+            double newW = 2.0 * halfW;
+            double newH = 2.0 * halfH;
+            double newMinSide = Math.Min(newW, newH);
+            var (oldRx, oldRy) = FitRectCornerPair(local, w * 0.5, h * 0.5, polyArea);
+            double oldRms = ComputeEllipticalRoundedRectRms(local, w * 0.5, h * 0.5, oldRx, oldRy);
+
+            var shiftedLocal = new (double U, double V)[n];
+            for (int i = 0; i < n; i++)
+                shiftedLocal[i] = (local[i].U - shiftU, local[i].V - shiftV);
+
+            var (trimRx, trimRy) = FitRectCornerPair(shiftedLocal, halfW, halfH, polyArea);
+            double trimRms = ComputeEllipticalRoundedRectRms(shiftedLocal, halfW, halfH, trimRx, trimRy);
+            if (trimRms < oldRms * 0.98)
+            {
+                w = newW;
+                h = newH;
+                minSide = newMinSide;
+                maxSide = Math.Max(w, h);
+                maxCornerR = 0.5 * minSide;
+                cx += shiftU * cos - shiftV * sin;
+                cy += shiftU * sin + shiftV * cos;
+                local = shiftedLocal;
+            }
+            else
+            {
+                halfW = 0.5 * w;
+                halfH = 0.5 * h;
+            }
+        }
+
         double chosenRx, chosenRy;
         if (manualCornerRadiusMm.HasValue)
         {
@@ -560,46 +600,7 @@ public static class PrimitiveShapeFitter
         }
         else
         {
-            double boxArea = w * h;
-            double missingArea = Math.Max(0.0, boxArea - polyArea);
-            double areaRatioSharp = polyArea / boxArea;
-
-            if (areaRatioSharp >= 0.985)
-            {
-                chosenRx = chosenRy = 0.0;
-            }
-            else
-            {
-                double rEst = Math.Clamp(Math.Sqrt(missingArea / (4.0 - Math.PI)), 0.0, maxCornerR);
-                double isoR = RefineRoundedRectRadius(local, halfW, halfH, rEst, maxCornerR);
-                if (isoR < minSide * 0.025)
-                    isoR = 0.0;
-
-                chosenRx = isoR;
-                chosenRy = isoR;
-
-                // If isotropic circular corners (rx == ry) still leave noticeable shoulder error (e.g. stretched pill /
-                // elliptical-end label like Han.Tea where rx != ry), fit independent elliptical corner radii (rx, ry)!
-                double isoRms = ComputeEllipticalRoundedRectRms(local, halfW, halfH, isoR, isoR);
-                if (isoRms > Math.Min(0.22, minSide * 0.005))
-                {
-                    var (fitRx, fitRy) = FitEllipticalCornerRadii(local, halfW, halfH, missingArea, isoR);
-                    double anisoRms = ComputeEllipticalRoundedRectRms(local, halfW, halfH, fitRx, fitRy);
-                    if (anisoRms < isoRms * 0.72)
-                    {
-                        chosenRx = fitRx;
-                        chosenRy = fitRy;
-                    }
-                }
-
-                // Snap nearly equal radii back to crisp circular corners
-                double maxR = Math.Max(chosenRx, chosenRy);
-                if (maxR > 0.05 && Math.Abs(chosenRx - chosenRy) <= Math.Max(0.4, maxR * 0.06))
-                {
-                    double avgR = Math.Clamp(0.5 * (chosenRx + chosenRy), 0.0, maxCornerR);
-                    chosenRx = chosenRy = avgR;
-                }
-            }
+            (chosenRx, chosenRy) = FitRectCornerPair(local, halfW, halfH, polyArea);
         }
 
         // Evaluate exact (circular or elliptical) Rounded-Rectangle SDF error in BOTH physical mm and relative %
@@ -906,6 +907,142 @@ public static class PrimitiveShapeFitter
         return Score(refined) < bestScore ? refined : bestR;
     }
 
+    private static (double Rx, double Ry) FitRectCornerPair(
+        (double U, double V)[] local,
+        double halfW,
+        double halfH,
+        double polyArea)
+    {
+        double w = 2.0 * halfW;
+        double h = 2.0 * halfH;
+        double minSide = Math.Min(w, h);
+        double maxCornerR = 0.5 * minSide;
+        double boxArea = w * h;
+        double missingArea = Math.Max(0.0, boxArea - polyArea);
+        if (polyArea / Math.Max(1.0, boxArea) >= 0.985)
+            return (0.0, 0.0);
+
+        double rEst = Math.Clamp(Math.Sqrt(missingArea / (4.0 - Math.PI)), 0.0, maxCornerR);
+        double isoR = RefineRoundedRectRadius(local, halfW, halfH, rEst, maxCornerR);
+        if (isoR < minSide * 0.025)
+            isoR = 0.0;
+
+        double chosenRx = isoR;
+        double chosenRy = isoR;
+
+        double isoRms = ComputeEllipticalRoundedRectRms(local, halfW, halfH, isoR, isoR);
+        if (isoRms > Math.Min(0.22, minSide * 0.005))
+        {
+            var (fitRx, fitRy) = FitEllipticalCornerRadii(local, halfW, halfH, missingArea, isoR);
+            double anisoRms = ComputeEllipticalRoundedRectRms(local, halfW, halfH, fitRx, fitRy);
+            if (anisoRms < isoRms * 0.72)
+            {
+                chosenRx = fitRx;
+                chosenRy = fitRy;
+            }
+        }
+
+        double maxR = Math.Max(chosenRx, chosenRy);
+        if (maxR > 0.05 && Math.Abs(chosenRx - chosenRy) <= Math.Max(0.4, maxR * 0.06))
+        {
+            double avgR = Math.Clamp(0.5 * (chosenRx + chosenRy), 0.0, maxCornerR);
+            chosenRx = chosenRy = avgR;
+        }
+
+        return (chosenRx, chosenRy);
+    }
+
+    private static double TrimmedBoxAreaAtAngle(IReadOnlyList<PointMm> pts, double angleRad)
+    {
+        int n = pts.Count;
+        var uVals = new double[n];
+        var vVals = new double[n];
+        double cos = Math.Cos(angleRad);
+        double sin = Math.Sin(angleRad);
+        for (int i = 0; i < n; i++)
+        {
+            uVals[i] = pts[i].X * cos + pts[i].Y * sin;
+            vVals[i] = -pts[i].X * sin + pts[i].Y * cos;
+        }
+        Array.Sort(uVals);
+        Array.Sort(vVals);
+        int lo = Math.Clamp((int)(n * 0.03), 0, n - 1);
+        int hi = Math.Clamp((int)(n * 0.97), lo, n - 1);
+        return Math.Max(0.1, uVals[hi] - uVals[lo]) * Math.Max(0.1, vVals[hi] - vVals[lo]);
+    }
+
+    private static bool TryTrimSingleSideOutlierBlip(
+        (double U, double V)[] local,
+        int n,
+        ref double halfW,
+        ref double halfH,
+        out double shiftU,
+        out double shiftV)
+    {
+        shiftU = 0.0;
+        shiftV = 0.0;
+        if (n < 32)
+            return false;
+
+        var uVals = new double[n];
+        var vVals = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            uVals[i] = local[i].U;
+            vVals[i] = local[i].V;
+        }
+        Array.Sort(uVals);
+        Array.Sort(vVals);
+
+        int maxBlipCount = Math.Max(1, (int)Math.Floor(n * 0.03) - 1);
+        int idxLow = Math.Clamp((int)(n * 0.04), 1, n - 2);
+        int idxHigh = Math.Clamp((int)(n * 0.96), 1, n - 2);
+
+        double uMin = -halfW, uMax = halfW, vMin = -halfH, vMax = halfH;
+        bool changed = false;
+
+        double candUMin = uVals[idxLow];
+        if (candUMin - uMin > 0.15)
+        {
+            int outside = 0;
+            for (int i = 0; i < n && uVals[i] < candUMin - 0.05; i++) outside++;
+            if (outside <= maxBlipCount) { uMin = candUMin; changed = true; }
+        }
+
+        double candUMax = uVals[idxHigh];
+        if (uMax - candUMax > 0.15)
+        {
+            int outside = 0;
+            for (int i = n - 1; i >= 0 && uVals[i] > candUMax + 0.05; i--) outside++;
+            if (outside <= maxBlipCount) { uMax = candUMax; changed = true; }
+        }
+
+        double candVMin = vVals[idxLow];
+        if (candVMin - vMin > 0.15)
+        {
+            int outside = 0;
+            for (int i = 0; i < n && vVals[i] < candVMin - 0.05; i++) outside++;
+            if (outside <= maxBlipCount) { vMin = candVMin; changed = true; }
+        }
+
+        double candVMax = vVals[idxHigh];
+        if (vMax - candVMax > 0.15)
+        {
+            int outside = 0;
+            for (int i = n - 1; i >= 0 && vVals[i] > candVMax + 0.05; i--) outside++;
+            if (outside <= maxBlipCount) { vMax = candVMax; changed = true; }
+        }
+
+        if (!changed || uMax - uMin < 1.0 || vMax - vMin < 1.0)
+            return false;
+
+        shiftU = 0.5 * (uMin + uMax);
+        shiftV = 0.5 * (vMin + vMax);
+        halfW = 0.5 * (uMax - uMin);
+        halfH = 0.5 * (vMax - vMin);
+        return true;
+    }
+
     // ==================== 4 & 5. TRIANGLE (3-GON) & HEXAGON (6-GON) ====================
 
     private static PrimitiveFitResult? TryFitConvexKgon(
@@ -931,6 +1068,12 @@ public static class PrimitiveShapeFitter
         double kgonArea = Math.Abs(SignedArea(reduced));
         if (kgonArea < 2.0)
             return null;
+
+        if (strict && RefineKgonEdgesTrimmed(reduced, pts, Math.Sqrt(kgonArea)) is { } refinedKgon)
+        {
+            reduced = refinedKgon;
+            kgonArea = Math.Abs(SignedArea(reduced));
+        }
 
         // Edge sanity check (no degenerate tiny edges pretending to be extra sides)
         double minEdge = double.MaxValue, maxEdge = 0.0;
@@ -1068,6 +1211,111 @@ public static class PrimitiveShapeFitter
         }
 
         return poly;
+    }
+
+    private static List<PointMm>? RefineKgonEdgesTrimmed(
+        List<PointMm> reduced,
+        List<PointMm> pts,
+        double minSideScale)
+    {
+        int k = reduced.Count;
+        double bandTol = Math.Max(0.5, 0.04 * minSideScale);
+        var edgeLines = new (PointMm A, PointMm B)[k];
+
+        for (int e = 0; e < k; e++)
+        {
+            var a = reduced[e];
+            var b = reduced[(e + 1) % k];
+            double abx = b.X - a.X;
+            double aby = b.Y - a.Y;
+            double lenSq = abx * abx + aby * aby;
+            double len = Math.Sqrt(lenSq);
+            if (len < 1.0)
+                return null;
+
+            double nx = aby / len;
+            double ny = -abx / len;
+
+            var bandPts = new List<PointMm>(pts.Count / k + 4);
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var p = pts[i];
+                double px = p.X - a.X;
+                double py = p.Y - a.Y;
+                double t = (px * abx + py * aby) / lenSq;
+                if (t < 0.12 || t > 0.88)
+                    continue;
+                double d = Math.Abs(px * nx + py * ny);
+                if (d <= bandTol)
+                    bandPts.Add(p);
+            }
+
+            if (bandPts.Count < 4)
+            {
+                edgeLines[e] = (a, b);
+                continue;
+            }
+
+            double mx = 0.0, my = 0.0;
+            foreach (var bp in bandPts) { mx += bp.X; my += bp.Y; }
+            mx /= bandPts.Count;
+            my /= bandPts.Count;
+
+            double sxx = 0.0, sxy = 0.0, syy = 0.0;
+            foreach (var bp in bandPts)
+            {
+                double dx = bp.X - mx;
+                double dy = bp.Y - my;
+                sxx += dx * dx;
+                sxy += dx * dy;
+                syy += dy * dy;
+            }
+
+            double ang = 0.5 * Math.Atan2(2.0 * sxy, sxx - syy);
+            double ux = Math.Cos(ang), uy = Math.Sin(ang);
+            if (ux * abx + uy * aby < 0)
+            {
+                ux = -ux;
+                uy = -uy;
+            }
+
+            edgeLines[e] = (new PointMm(mx, my), new PointMm(mx + ux * len, my + uy * len));
+        }
+
+        var refined = new List<PointMm>(k);
+        for (int i = 0; i < k; i++)
+        {
+            var ePrev = edgeLines[(i - 1 + k) % k];
+            var eCurr = edgeLines[i];
+            if (!TryIntersectLines(ePrev.A, ePrev.B, eCurr.A, eCurr.B, out var inter, out _, out _))
+                return null;
+            refined.Add(inter);
+        }
+
+        if (SignedArea(refined) <= 2.0)
+            return null;
+
+        for (int i = 0; i < k; i++)
+        {
+            var p0 = refined[i];
+            var p1 = refined[(i + 1) % k];
+            var p2 = refined[(i + 2) % k];
+            if (Cross(p1.X - p0.X, p1.Y - p0.Y, p2.X - p1.X, p2.Y - p1.Y) <= 0.0)
+                return null;
+        }
+
+        double ComputeRms(IReadOnlyList<PointMm> poly)
+        {
+            double s = 0.0;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                double d = DistancePointToClosedPolygon(pts[i], poly);
+                s += d * d;
+            }
+            return Math.Sqrt(s / pts.Count);
+        }
+
+        return ComputeRms(refined) < ComputeRms(reduced) ? refined : null;
     }
 
     private static List<PointMm> OffsetConvexPolygonMiter(List<PointMm> ccwVerts, double offsetMm)

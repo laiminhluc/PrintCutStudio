@@ -9,7 +9,8 @@ public sealed record AutoContourOptions(
     int BackgroundThreshold = 240,
     bool IncludeInnerHoles = false,
     ContourShapeMode ShapeMode = ContourShapeMode.AutoDetect,
-    double CornerRadiusMm = 0.0);
+    double CornerRadiusMm = 0.0,
+    bool KeepLargestOuterOnly = false);
 
 public sealed record ContourGenerationResult(
     List<CutPolyline> Contours,
@@ -101,6 +102,10 @@ public static class AutoContourEngine
                 "Khung chữ nhật mặc định",
                 ContourShapeMode.Rectangle,
                 0.0);
+
+        // 2A. Auto-filter tiny backdrop dust specks (< 0.2% of main sticker, max 4 mm²) or keep only largest outer loop
+        potraceLoops = FilterPotraceLoops(potraceLoops, options.KeepLargestOuterOnly, options.IncludeInnerHoles, out double preOuterAreaMm2);
+        int outerLoopCountBeforeOffset = potraceLoops.Count(l => !l.IsHole);
 
         // 2B. Basic-Shape Recognition & Normalization (AutoDetect on single outer loop, or explicit manual shape override)
         if (options.ShapeMode != ContourShapeMode.Freeform)
@@ -224,47 +229,41 @@ public static class AutoContourEngine
         offsetter.AddPaths(cleaned, JoinType.Round, EndType.Polygon);
         var offsetTree = new PolyTree64();
         offsetter.Execute(options.OffsetMm * ClipperScale, offsetTree);
+
         var collectedPaths = CollectPathsFromPolyTree(offsetTree, options.IncludeInnerHoles);
+        if (options.KeepLargestOuterOnly)
+            collectedPaths = KeepLargestOuterComponentInCollected(collectedPaths, options.IncludeInnerHoles);
+
+        if (options.ShapeMode == ContourShapeMode.AutoDetect &&
+            !options.IncludeInnerHoles &&
+            options.OffsetMm > 0.005 &&
+            collectedPaths.Count == 1 &&
+            !collectedPaths[0].IsHole)
+        {
+            double postAreaMm2 = Math.Abs(Clipper.Area(collectedPaths[0].Path)) / (ClipperScale * ClipperScale);
+            if (outerLoopCountBeforeOffset > 1 || postAreaMm2 > preOuterAreaMm2 * 1.25)
+            {
+                var postPts = Path64ToPointMmList(collectedPaths[0].Path);
+                var postFit = PrimitiveShapeFitter.TryFit(
+                    postPts,
+                    ContourShapeMode.AutoDetect,
+                    offsetMm: 0.0,
+                    manualCornerRadiusMm: options.CornerRadiusMm,
+                    $"{contourNamePrefix}_1");
+                if (postFit != null)
+                {
+                    return new ContourGenerationResult(
+                        new List<CutPolyline> { postFit.Contour },
+                        postFit.Label,
+                        postFit.Shape,
+                        postFit.DetectedCornerRadiusMm);
+                }
+            }
+        }
 
         double postOptTolMm = 0.016 + smoothNorm * 0.032;
-        var result = new List<CutPolyline>(collectedPaths.Count);
-        int idx = 1;
-
-        foreach (var (path, isHole) in collectedPaths)
-        {
-            if (path.Count < 3)
-                continue;
-
-            double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
-            if (Math.Abs(areaMm2) < 0.35)
-                continue;
-            if (!options.IncludeInnerHoles && isHole)
-                continue;
-
-            var rawPts = new List<PointMm>(path.Count);
-            foreach (var p64 in path)
-                rawPts.Add(new PointMm(p64.X / ClipperScale, p64.Y / ClipperScale));
-
-            // Re-fit offset polygon into minimal, wobble-free true Cubic Bézier curves!
-            var fittedLoop = PotraceVectorizer.FitBezierToCleanPolygonMm(rawPts, isHole, alphaMax, postOptTolMm);
-            var flatPts = fittedLoop.Segments.Count >= 2
-                ? PotraceVectorizer.FlattenBezierLoopToPolyline(fittedLoop.Start, fittedLoop.Segments, flatnessMm: 0.015)
-                : rawPts;
-
-            if (flatPts.Count < 3)
-                flatPts = rawPts;
-
-            result.Add(new CutPolyline
-            {
-                Name = $"{contourNamePrefix}_{idx++}",
-                LayerName = "CutContour",
-                IsClosed = true,
-                IsVisible = true,
-                Points = flatPts,
-                BezierStart = fittedLoop.Segments.Count >= 2 ? fittedLoop.Start : default,
-                BezierSegments = fittedLoop.Segments.Count >= 2 ? fittedLoop.Segments : null
-            });
-        }
+        var result = ConvertCollectedPathsToCutPolylines(
+            collectedPaths, options.IncludeInnerHoles, alphaMax, postOptTolMm, contourNamePrefix);
 
         return result.Count > 0
             ? new ContourGenerationResult(result, freeformLabel, ContourShapeMode.Freeform, 0.0)
@@ -285,7 +284,8 @@ public static class AutoContourEngine
         double offsetMm,
         double smoothness = 35.0,
         bool includeInnerHoles = true,
-        string contourNamePrefix = "Contour")
+        string contourNamePrefix = "Contour",
+        bool keepLargestOuterOnly = false)
     {
         if (sourceContours == null || sourceContours.Count == 0)
             return new List<CutPolyline>();
@@ -295,6 +295,8 @@ public static class AutoContourEngine
             var keptContours = !includeInnerHoles && sourceContours.Count > 1
                 ? FilterOutEnclosedContours(sourceContours)
                 : sourceContours;
+            if (keepLargestOuterOnly && keptContours.Count > 1)
+                keptContours = KeepSingleLargestCutPolyline(keptContours);
 
             var cloned = new List<CutPolyline>(keptContours.Count);
             int idx0 = 1;
@@ -345,46 +347,15 @@ public static class AutoContourEngine
         var offsetTree = new PolyTree64();
         offsetter.Execute(offsetMm * ClipperScale, offsetTree);
         var collectedPaths = CollectPathsFromPolyTree(offsetTree, includeInnerHoles);
+        if (keepLargestOuterOnly)
+            collectedPaths = KeepLargestOuterComponentInCollected(collectedPaths, includeInnerHoles);
 
         double smoothNorm = Math.Clamp(smoothness, 0.0, 100.0) / 100.0;
         double alphaMax = smoothNorm < 0.02 ? 0.0 : (0.72 + smoothNorm * 0.56);
         double postOptTolMm = 0.016 + smoothNorm * 0.032;
 
-        var result = new List<CutPolyline>(collectedPaths.Count);
-        int idx = 1;
-        foreach (var (path, isHole) in collectedPaths)
-        {
-            if (path.Count < 3)
-                continue;
-
-            double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
-            if (Math.Abs(areaMm2) < 0.35)
-                continue;
-            if (!includeInnerHoles && isHole)
-                continue;
-
-            var rawPts = new List<PointMm>(path.Count);
-            foreach (var p64 in path)
-                rawPts.Add(new PointMm(p64.X / ClipperScale, p64.Y / ClipperScale));
-
-            var fittedLoop = PotraceVectorizer.FitBezierToCleanPolygonMm(rawPts, isHole, alphaMax, postOptTolMm);
-            var flatPts = fittedLoop.Segments.Count >= 2
-                ? PotraceVectorizer.FlattenBezierLoopToPolyline(fittedLoop.Start, fittedLoop.Segments, flatnessMm: 0.015)
-                : rawPts;
-            if (flatPts.Count < 3)
-                flatPts = rawPts;
-
-            result.Add(new CutPolyline
-            {
-                Name = $"{contourNamePrefix}_{idx++}",
-                LayerName = "CutContour",
-                IsClosed = true,
-                IsVisible = true,
-                Points = flatPts,
-                BezierStart = fittedLoop.Segments.Count >= 2 ? fittedLoop.Start : default,
-                BezierSegments = fittedLoop.Segments.Count >= 2 ? fittedLoop.Segments : null
-            });
-        }
+        var result = ConvertCollectedPathsToCutPolylines(
+            collectedPaths, includeInnerHoles, alphaMax, postOptTolMm, contourNamePrefix);
 
         return result.Count > 0 ? result : sourceContours.Select(c => c.Clone()).ToList();
     }
@@ -676,6 +647,9 @@ public static class AutoContourEngine
                     mask[dstRow + x] = true;
             }
         }
+
+        // Remove 1-px isolated JPG ringing specks and fill 1-px interior pinholes without blunting corners
+        DespeckleOpaqueMaskInPlace(mask, pw, ph);
 
         return mask;
     }
@@ -977,5 +951,227 @@ public static class AutoContourEngine
         }
 
         return kept.Count > 0 ? kept : sourceContours;
+    }
+
+    private static List<PointMm> Path64ToPointMmList(Path64 path)
+    {
+        var pts = new List<PointMm>(path.Count);
+        foreach (var p64 in path)
+            pts.Add(new PointMm(p64.X / ClipperScale, p64.Y / ClipperScale));
+        return pts;
+    }
+
+    private static List<CutPolyline> ConvertCollectedPathsToCutPolylines(
+        List<(Path64 Path, bool IsHole)> collectedPaths,
+        bool includeInnerHoles,
+        double alphaMax,
+        double postOptTolMm,
+        string contourNamePrefix)
+    {
+        var result = new List<CutPolyline>(collectedPaths.Count);
+        int idx = 1;
+        foreach (var (path, isHole) in collectedPaths)
+        {
+            if (path.Count < 3)
+                continue;
+
+            double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
+            if (Math.Abs(areaMm2) < 0.35)
+                continue;
+            if (!includeInnerHoles && isHole)
+                continue;
+
+            var rawPts = Path64ToPointMmList(path);
+            var fittedLoop = PotraceVectorizer.FitBezierToCleanPolygonMm(rawPts, isHole, alphaMax, postOptTolMm);
+            var flatPts = fittedLoop.Segments.Count >= 2
+                ? PotraceVectorizer.FlattenBezierLoopToPolyline(fittedLoop.Start, fittedLoop.Segments, flatnessMm: 0.015)
+                : rawPts;
+            if (flatPts.Count < 3)
+                flatPts = rawPts;
+
+            result.Add(new CutPolyline
+            {
+                Name = $"{contourNamePrefix}_{idx++}",
+                LayerName = "CutContour",
+                IsClosed = true,
+                IsVisible = true,
+                Points = flatPts,
+                BezierStart = fittedLoop.Segments.Count >= 2 ? fittedLoop.Start : default,
+                BezierSegments = fittedLoop.Segments.Count >= 2 ? fittedLoop.Segments : null
+            });
+        }
+
+        return result;
+    }
+
+    private static List<PotraceVectorizer.VectorLoop> FilterPotraceLoops(
+        List<PotraceVectorizer.VectorLoop> loops,
+        bool keepLargestOuterOnly,
+        bool includeInnerHoles,
+        out double totalOuterAreaMm2)
+    {
+        var areas = new double[loops.Count];
+        var flattened = new List<PointMm>[loops.Count];
+        int outerCount = 0;
+        int largestIdx = -1;
+        double maxOuterArea = 0.0;
+        totalOuterAreaMm2 = 0.0;
+
+        for (int i = 0; i < loops.Count; i++)
+        {
+            var pts = PotraceVectorizer.FlattenBezierLoopToPolyline(loops[i].Start, loops[i].Segments, flatnessMm: 0.05);
+            flattened[i] = pts;
+            double a = ComputePolyAreaAbsMm2(pts);
+            areas[i] = a;
+            if (!loops[i].IsHole)
+            {
+                outerCount++;
+                totalOuterAreaMm2 += a;
+                if (a > maxOuterArea)
+                {
+                    maxOuterArea = a;
+                    largestIdx = i;
+                }
+            }
+        }
+
+        if (outerCount <= 1 || largestIdx < 0)
+            return loops;
+
+        double dustThreshold = keepLargestOuterOnly
+            ? maxOuterArea - 1e-6
+            : Math.Min(3.5, Math.Max(0.35, maxOuterArea * 0.002));
+
+        var survivingOuters = new List<int>(outerCount);
+        var kept = new List<PotraceVectorizer.VectorLoop>(loops.Count);
+        double keptOuterArea = 0.0;
+
+        for (int i = 0; i < loops.Count; i++)
+        {
+            if (loops[i].IsHole)
+                continue;
+            bool keep = keepLargestOuterOnly ? i == largestIdx : areas[i] >= dustThreshold;
+            if (keep)
+            {
+                survivingOuters.Add(i);
+                kept.Add(loops[i]);
+                keptOuterArea += areas[i];
+            }
+        }
+
+        if (kept.Count == 0)
+            return loops;
+
+        if (includeInnerHoles)
+        {
+            for (int i = 0; i < loops.Count; i++)
+            {
+                if (!loops[i].IsHole || flattened[i].Count == 0)
+                    continue;
+                var testPt = flattened[i][0];
+                foreach (int oi in survivingOuters)
+                {
+                    if (IsPointInPolygonMm(testPt, flattened[oi]))
+                    {
+                        kept.Add(loops[i]);
+                        break;
+                    }
+                }
+            }
+        }
+
+        totalOuterAreaMm2 = keptOuterArea;
+        return kept;
+    }
+
+    private static List<(Path64 Path, bool IsHole)> KeepLargestOuterComponentInCollected(
+        List<(Path64 Path, bool IsHole)> items,
+        bool includeInnerHoles)
+    {
+        int largestIdx = -1;
+        double maxArea = -1.0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i].IsHole) continue;
+            double a = Math.Abs(Clipper.Area(items[i].Path));
+            if (a > maxArea) { maxArea = a; largestIdx = i; }
+        }
+        if (largestIdx < 0)
+            return items;
+
+        var res = new List<(Path64 Path, bool IsHole)> { items[largestIdx] };
+        if (includeInnerHoles)
+        {
+            var outerPath = items[largestIdx].Path;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!items[i].IsHole || items[i].Path.Count == 0) continue;
+                if (Clipper.PointInPolygon(items[i].Path[0], outerPath) != PointInPolygonResult.IsOutside)
+                    res.Add(items[i]);
+            }
+        }
+        return res;
+    }
+
+    private static IReadOnlyList<CutPolyline> KeepSingleLargestCutPolyline(IReadOnlyList<CutPolyline> contours)
+    {
+        int bestIdx = 0;
+        double bestArea = -1.0;
+        for (int i = 0; i < contours.Count; i++)
+        {
+            double a = ComputePolyAreaAbsMm2(contours[i].Points);
+            if (a > bestArea) { bestArea = a; bestIdx = i; }
+        }
+        return new[] { contours[bestIdx] };
+    }
+
+    private static double ComputePolyAreaAbsMm2(IReadOnlyList<PointMm> pts)
+    {
+        if (pts.Count < 3) return 0.0;
+        double sum = 0.0;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            var a = pts[i];
+            var b = pts[(i + 1) % pts.Count];
+            sum += a.X * b.Y - b.X * a.Y;
+        }
+        return Math.Abs(0.5 * sum);
+    }
+
+    private static bool IsPointInPolygonMm(PointMm p, IReadOnlyList<PointMm> poly)
+    {
+        bool inside = false;
+        for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+        {
+            var a = poly[i];
+            var b = poly[j];
+            if (((a.Y > p.Y) != (b.Y > p.Y)) &&
+                (p.X < (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y) + a.X))
+            {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    private static void DespeckleOpaqueMaskInPlace(bool[] mask, int pw, int ph)
+    {
+        var snap = (bool[])mask.Clone();
+        for (int y = 1; y < ph - 1; y++)
+        {
+            int row = y * pw;
+            for (int x = 1; x < pw - 1; x++)
+            {
+                int idx = row + x;
+                int n4 = (snap[idx - pw] ? 1 : 0) +
+                         (snap[idx + pw] ? 1 : 0) +
+                         (snap[idx - 1] ? 1 : 0) +
+                         (snap[idx + 1] ? 1 : 0);
+                if (snap[idx] && n4 <= 1)
+                    mask[idx] = false;
+                else if (!snap[idx] && n4 == 4)
+                    mask[idx] = true;
+            }
+        }
     }
 }

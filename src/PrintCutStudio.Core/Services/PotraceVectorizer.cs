@@ -158,14 +158,13 @@ public static class PotraceVectorizer
 
         // Work in normalized units where 1 unit = 0.1 mm so Potrace's exact dimensionless tolerances apply uniformly at any scale
         const double unitScale = 10.0; // 10 units per mm
-        var clean = RemoveNearDuplicatePts(polygonMm, 0.02);
+        var clean = RemoveNearDuplicatePts(polygonMm, 0.008);
         if (clean.Count < 3)
             return new VectorLoop(clean[0], new List<ContourSegment>(), isHole);
 
-        // Exact bounded Douglas-Peucker between pinned sharp corners (>= 22°):
-        // collapses straight runs and 1-micron Clipper2 quantization blips while mathematically guaranteeing
-        // every discarded vertex lies within <= 0.015 mm of the simplified polygon (zero cascading drift!).
-        clean = SimplifyPreserveCorners(clean, epsMm: 0.015, sharpAngleDeg: 22.0);
+        // Exact bounded Douglas-Peucker between pinned sharp corners (>= 28° across span):
+        // collapses straight runs and 1-micron Clipper2 quantization blips while keeping small offset arcs smooth.
+        clean = SimplifyPreserveCorners(clean, epsMm: 0.015, sharpAngleDeg: 28.0);
         if (clean.Count <= 4)
             return BuildPolygonLineLoop(clean, isHole);
 
@@ -800,21 +799,37 @@ public static class PotraceVectorizer
             double alpha;
             if (useAngleCornerRule)
             {
-                // Vector-space offset polygon: preserve sharp corners (>= 24°) and make gentle arc chords smooth Cubic Béziers!
+                // Vector-space offset polygon: preserve sharp corners and compute exact circular-arc Bézier alpha for smooth curves.
                 var vIn = verts[j] - verts[i];
                 var vOut = verts[k] - verts[j];
                 double l1 = Math.Sqrt(vIn.X * vIn.X + vIn.Y * vIn.Y);
                 double l2 = Math.Sqrt(vOut.X * vOut.X + vOut.Y * vOut.Y);
-                double turnDeg = 0;
+                double turnRad = 0.0;
+                double turnDeg = 0.0;
                 if (l1 > 1e-9 && l2 > 1e-9)
                 {
                     double dot = Math.Clamp((vIn.X * vOut.X + vIn.Y * vOut.Y) / (l1 * l2), -1.0, 1.0);
-                    turnDeg = Math.Acos(dot) * (180.0 / Math.PI);
+                    turnRad = Math.Acos(dot);
+                    turnDeg = turnRad * (180.0 / Math.PI);
                 }
 
-                // Sharp corner threshold scaled gently by alphaMax (alphaMax=1.0 -> 26°, 0.6 -> 18°, 1.3 -> 36°)
-                double sharpDeg = Math.Clamp(26.0 * alphaMax, 16.0, 42.0);
-                alpha = turnDeg >= sharpDeg ? alphaMax + 0.35 : 0.55;
+                // Short chord pairs (< 0.30 mm in unitScale=10) from rounded corners need a higher turn threshold to stay smooth.
+                double sharpDeg = Math.Clamp(26.0 * alphaMax, 18.0, 42.0);
+                if (l1 < 3.0 && l2 < 3.0)
+                    sharpDeg = Math.Max(sharpDeg, 45.0);
+
+                if (turnDeg >= sharpDeg)
+                {
+                    alpha = alphaMax + 0.35;
+                }
+                else
+                {
+                    double halfTheta = turnRad * 0.5;
+                    double arcAlpha = halfTheta > 1e-4 && halfTheta < Math.PI * 0.49
+                        ? (4.0 / 3.0) * (Math.Tan(halfTheta * 0.5) / Math.Tan(halfTheta))
+                        : (2.0 / 3.0);
+                    alpha = Math.Clamp(arcAlpha, 0.55, 1.0);
+                }
             }
             else
             {
@@ -1278,23 +1293,59 @@ public static class PotraceVectorizer
         if (n <= 6)
             return pts;
 
-        // Pin all sharp corners (turning angle >= sharpAngleDeg) so Douglas-Peucker only simplifies smooth chains between them
+        // Pin genuine sharp corners using span-aware turning angle so short offset-arc chords stay smooth
+        static double TurnAngleDeg(PointMm a, PointMm b, PointMm c)
+        {
+            double ax = b.X - a.X, ay = b.Y - a.Y;
+            double bx = c.X - b.X, by = c.Y - b.Y;
+            double la = Math.Sqrt(ax * ax + ay * ay);
+            double lb = Math.Sqrt(bx * bx + by * by);
+            if (la <= 1e-9 || lb <= 1e-9)
+                return 0.0;
+            double dot = Math.Clamp((ax * bx + ay * by) / (la * lb), -1.0, 1.0);
+            return Math.Acos(dot) * (180.0 / Math.PI);
+        }
+
         var cornerIdx = new List<int>();
+        int maxWalk = Math.Min(6, n - 1);
         for (int i = 0; i < n; i++)
         {
             var prev = pts[(i - 1 + n) % n];
             var curr = pts[i];
             var next = pts[(i + 1) % n];
-            double ax = curr.X - prev.X, ay = curr.Y - prev.Y;
-            double bx = next.X - curr.X, by = next.Y - curr.Y;
-            double la = Math.Sqrt(ax * ax + ay * ay);
-            double lb = Math.Sqrt(bx * bx + by * by);
-            if (la > 1e-9 && lb > 1e-9)
+            double localDeg = TurnAngleDeg(prev, curr, next);
+            if (localDeg < 22.0)
+                continue;
+
+            var prevSpan = prev;
+            double backDist = 0.0;
+            for (int step = 1; step <= maxWalk; step++)
             {
-                double dot = Math.Clamp((ax * bx + ay * by) / (la * lb), -1.0, 1.0);
-                double deg = Math.Acos(dot) * (180.0 / Math.PI);
-                if (deg >= sharpAngleDeg)
-                    cornerIdx.Add(i);
+                var pA = pts[(i - step + 1 + n) % n];
+                var pB = pts[(i - step + n) % n];
+                backDist += pA.DistanceTo(pB);
+                prevSpan = pB;
+                if (backDist >= 0.35) break;
+            }
+
+            var nextSpan = next;
+            double fwdDist = 0.0;
+            for (int step = 1; step <= maxWalk; step++)
+            {
+                var pA = pts[(i + step - 1) % n];
+                var pB = pts[(i + step) % n];
+                fwdDist += pA.DistanceTo(pB);
+                nextSpan = pB;
+                if (fwdDist >= 0.35) break;
+            }
+
+            double spanDeg = TurnAngleDeg(prevSpan, curr, nextSpan);
+            double edgeA = prev.DistanceTo(curr);
+            double edgeB = curr.DistanceTo(next);
+            if ((localDeg >= sharpAngleDeg && spanDeg >= sharpAngleDeg * 0.85) ||
+                (edgeA >= 0.35 && edgeB >= 0.35 && localDeg >= 24.0))
+            {
+                cornerIdx.Add(i);
             }
         }
 

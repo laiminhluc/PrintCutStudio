@@ -170,6 +170,7 @@ public sealed class StickerDesign
     public double ContourSmoothness { get; set; } = 35.0;
     public int BackgroundThreshold { get; set; } = 240;
     public bool IncludeInnerHoles { get; set; }
+    public bool KeepLargestOuterOnly { get; set; } = false;
     public ContourShapeMode ShapeMode { get; set; } = ContourShapeMode.AutoDetect;
     public double CornerRadiusMm { get; set; } = 0.0;
     public ContourShapeMode DetectedShape { get; set; } = ContourShapeMode.Freeform;
@@ -254,6 +255,7 @@ public sealed class StickerDesign
         ContourSmoothness = ContourSmoothness,
         BackgroundThreshold = BackgroundThreshold,
         IncludeInnerHoles = IncludeInnerHoles,
+        KeepLargestOuterOnly = KeepLargestOuterOnly,
         ShapeMode = ShapeMode,
         CornerRadiusMm = CornerRadiusMm,
         DetectedShape = DetectedShape,

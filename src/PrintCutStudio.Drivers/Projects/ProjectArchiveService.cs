@@ -144,6 +144,7 @@ public sealed class ProjectArchiveService
                 ContourSmoothness = d.ContourSmoothness,
                 BackgroundThreshold = d.BackgroundThreshold,
                 IncludeInnerHoles = d.IncludeInnerHoles,
+                KeepLargestOuterOnly = d.KeepLargestOuterOnly,
                 ShapeMode = d.ShapeMode,
                 CornerRadiusMm = d.CornerRadiusMm,
                 DetectedShape = d.DetectedShape,

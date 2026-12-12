@@ -102,6 +102,11 @@
                     <MenuItem Header="_Cài đặt">
                         <MenuItem Header="Mật khẩu &amp; Khóa bài cắt..." Command="{Binding OpenSecuritySettingsCommand}"/>
                         <Separator/>
+                        <MenuItem Header="Chỉ giữ viền chính (bỏ mảnh phụ ngoài tem)"
+                                  IsCheckable="True"
+                                  IsChecked="{Binding ContourKeepLargestOuterOnly}"
+                                  IsEnabled="{Binding IsLayoutEditable}"
+                                  ToolTip="Chỉ giữ đường bao ngoài lớn nhất của tem, bỏ toàn bộ mảnh chữ rời hoặc vết thừa bên ngoài."/>
                         <MenuItem Header="Tối ưu tốc độ xếp (Proxy &amp; Cache Voronoi)"
                                   IsCheckable="True"
                                   IsChecked="{Binding EnableNestingSpeedOptimization}"

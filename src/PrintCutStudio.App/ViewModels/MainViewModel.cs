@@ -137,6 +137,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _contourSmoothness = 35.0;
     [ObservableProperty] private int _contourBgThreshold = 240;
     [ObservableProperty] private bool _contourIncludeInnerHoles;
+    [ObservableProperty] private bool _contourKeepLargestOuterOnly;
     [ObservableProperty] private string _contourStatusText = "Nhập file ảnh (PNG, JPG, BMP, WEBP) hoặc PDF để tạo đường bế tự động.";
 
     private bool IsSelectedDesignRectangle
@@ -658,6 +659,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 ContourSmoothness = pkg.Design.ContourSmoothness;
                 ContourBgThreshold = pkg.Design.BackgroundThreshold;
                 ContourIncludeInnerHoles = pkg.Design.IncludeInnerHoles;
+                ContourKeepLargestOuterOnly = pkg.Design.KeepLargestOuterOnly;
                 ContourStatusText = FormatContourStatusText(pkg.Design);
             }
         }
@@ -1373,6 +1375,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ContourSmoothness = pkg.Design.ContourSmoothness;
         ContourBgThreshold = pkg.Design.BackgroundThreshold;
         ContourIncludeInnerHoles = pkg.Design.IncludeInnerHoles;
+        ContourKeepLargestOuterOnly = pkg.Design.KeepLargestOuterOnly;
         ContourStatusText = FormatContourStatusText(pkg.Design);
         _suppressAutoUpdate = false;
         NotifyCornerRoundingStateChanged();
@@ -1524,6 +1527,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 pkg.Design.ContourSmoothness = ContourSmoothness;
                 pkg.Design.BackgroundThreshold = ContourBgThreshold;
                 pkg.Design.IncludeInnerHoles = ContourIncludeInnerHoles;
+                pkg.Design.KeepLargestOuterOnly = ContourKeepLargestOuterOnly;
                 DesignImportService.RecomputeContours(pkg);
 
                 var (minX, minY, maxX, maxY) = pkg.Design.GetCutContourBoundsMm();
@@ -1583,6 +1587,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnContourBgThresholdChanged(int value) => ApplyContourToSelectedLive();
     partial void OnContourIncludeInnerHolesChanged(bool value) => ApplyContourToSelectedLive();
+    partial void OnContourKeepLargestOuterOnlyChanged(bool value) => ApplyContourToSelectedLive();
 
     private void ApplyContourToSelectedLive()
     {
@@ -1595,6 +1600,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         pkg.Design.ContourSmoothness = ContourSmoothness;
         pkg.Design.BackgroundThreshold = ContourBgThreshold;
         pkg.Design.IncludeInnerHoles = ContourIncludeInnerHoles;
+        pkg.Design.KeepLargestOuterOnly = ContourKeepLargestOuterOnly;
 
         DesignImportService.RecomputeContours(pkg);
         ContourStatusText = FormatContourStatusText(pkg.Design);
@@ -2437,6 +2443,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     ContourSmoothness = firstPkg.Design.ContourSmoothness;
                     ContourBgThreshold = firstPkg.Design.BackgroundThreshold;
                     ContourIncludeInnerHoles = firstPkg.Design.IncludeInnerHoles;
+                    ContourKeepLargestOuterOnly = firstPkg.Design.KeepLargestOuterOnly;
                     ContourStatusText = FormatContourStatusText(firstPkg.Design);
                 }
             }
@@ -2521,6 +2528,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             pkg.Design.ContourSmoothness = ContourSmoothness;
             pkg.Design.BackgroundThreshold = ContourBgThreshold;
             pkg.Design.IncludeInnerHoles = ContourIncludeInnerHoles;
+            pkg.Design.KeepLargestOuterOnly = ContourKeepLargestOuterOnly;
             DesignImportService.RecomputeContours(pkg);
         }
 

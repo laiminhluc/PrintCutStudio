@@ -20,7 +20,7 @@ public static class AutoNestingEngine
     private const double MarkCutMinClearanceMm = 1.0;
     private const double MarkBleedReserveMm = 0.5;
     private const double NeighborMicroTrapMm = 0.02;
-    private const int ProxyVertexThreshold = 200;
+    private const int ProxyVertexThreshold = 120;
     private const double ProxySimplifyEpsilonMm = 0.03;
     private const double ExactCleanEpsilonMm = 0.004;
 

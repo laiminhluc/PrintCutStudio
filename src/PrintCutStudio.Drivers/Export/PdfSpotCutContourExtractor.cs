@@ -277,7 +277,10 @@ public static class PdfSpotCutContourExtractor
                norm.StartsWith("thrucut", StringComparison.Ordinal) ||
                norm.StartsWith("kisscut", StringComparison.Ordinal) ||
                norm.StartsWith("perfcut", StringComparison.Ordinal) ||
-               norm is "cut" or "cutline" or "cutpath" or "cutout";
+               norm.StartsWith("duongbe", StringComparison.Ordinal) ||
+               norm.StartsWith("lasercut", StringComparison.Ordinal) ||
+               norm.StartsWith("cutdie", StringComparison.Ordinal) ||
+               norm is "cut" or "cutline" or "cutpath" or "cutout" or "be" or "contour";
     }
 
     private static string DecodePdfName(string name)
@@ -666,6 +669,9 @@ public static class PdfSpotCutContourExtractor
 
         bool isClosed = sp.IsClosed ||
                         (segs.Count > 0 && segs[^1].End.DistanceTo(startMm) <= 0.05);
+
+        if (!isClosed && maxX - minX < 3.0 && maxY - minY < 3.0)
+            return null;
 
         return new CutPolyline
         {
