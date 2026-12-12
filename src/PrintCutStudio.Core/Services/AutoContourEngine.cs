@@ -222,14 +222,15 @@ public static class AutoContourEngine
             MiterLimit = 2.5
         };
         offsetter.AddPaths(cleaned, JoinType.Round, EndType.Polygon);
-        var offsetPaths = new Paths64();
-        offsetter.Execute(options.OffsetMm * ClipperScale, offsetPaths);
+        var offsetTree = new PolyTree64();
+        offsetter.Execute(options.OffsetMm * ClipperScale, offsetTree);
+        var collectedPaths = CollectPathsFromPolyTree(offsetTree, options.IncludeInnerHoles);
 
         double postOptTolMm = 0.016 + smoothNorm * 0.032;
-        var result = new List<CutPolyline>(offsetPaths.Count);
+        var result = new List<CutPolyline>(collectedPaths.Count);
         int idx = 1;
 
-        foreach (var path in offsetPaths)
+        foreach (var (path, isHole) in collectedPaths)
         {
             if (path.Count < 3)
                 continue;
@@ -237,7 +238,6 @@ public static class AutoContourEngine
             double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
             if (Math.Abs(areaMm2) < 0.35)
                 continue;
-            bool isHole = areaMm2 < 0;
             if (!options.IncludeInnerHoles && isHole)
                 continue;
 
@@ -292,9 +292,13 @@ public static class AutoContourEngine
 
         if (Math.Abs(offsetMm) <= 0.005)
         {
-            var cloned = new List<CutPolyline>(sourceContours.Count);
+            var keptContours = !includeInnerHoles && sourceContours.Count > 1
+                ? FilterOutEnclosedContours(sourceContours)
+                : sourceContours;
+
+            var cloned = new List<CutPolyline>(keptContours.Count);
             int idx0 = 1;
-            foreach (var c in sourceContours)
+            foreach (var c in keptContours)
             {
                 var copy = c.Clone();
                 copy.Name = $"{contourNamePrefix}_{idx0++}";
@@ -317,6 +321,11 @@ public static class AutoContourEngine
             var path64 = new Path64(basePts.Count);
             foreach (var pt in basePts)
                 path64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+
+            // Normalize to CCW so pre-existing CW holes are filled solid before offsetting when inner holes are disabled.
+            if (!includeInnerHoles && Clipper.Area(path64) < 0)
+                path64.Reverse();
+
             subject.Add(path64);
         }
 
@@ -333,16 +342,17 @@ public static class AutoContourEngine
             MiterLimit = 2.5
         };
         offsetter.AddPaths(cleaned, JoinType.Round, EndType.Polygon);
-        var offsetPaths = new Paths64();
-        offsetter.Execute(offsetMm * ClipperScale, offsetPaths);
+        var offsetTree = new PolyTree64();
+        offsetter.Execute(offsetMm * ClipperScale, offsetTree);
+        var collectedPaths = CollectPathsFromPolyTree(offsetTree, includeInnerHoles);
 
         double smoothNorm = Math.Clamp(smoothness, 0.0, 100.0) / 100.0;
         double alphaMax = smoothNorm < 0.02 ? 0.0 : (0.72 + smoothNorm * 0.56);
         double postOptTolMm = 0.016 + smoothNorm * 0.032;
 
-        var result = new List<CutPolyline>(offsetPaths.Count);
+        var result = new List<CutPolyline>(collectedPaths.Count);
         int idx = 1;
-        foreach (var path in offsetPaths)
+        foreach (var (path, isHole) in collectedPaths)
         {
             if (path.Count < 3)
                 continue;
@@ -350,7 +360,6 @@ public static class AutoContourEngine
             double areaMm2 = Clipper.Area(path) / (ClipperScale * ClipperScale);
             if (Math.Abs(areaMm2) < 0.35)
                 continue;
-            bool isHole = areaMm2 < 0;
             if (!includeInnerHoles && isHole)
                 continue;
 
@@ -851,5 +860,122 @@ public static class AutoContourEngine
                 }
             }
         };
+    }
+
+    private static List<(Path64 Path, bool IsHole)> CollectPathsFromPolyTree(PolyTree64 tree, bool includeInnerHoles)
+    {
+        var collected = new List<(Path64 Path, bool IsHole)>();
+        if (!includeInnerHoles)
+        {
+            for (int i = 0; i < tree.Count; i++)
+            {
+                var node = tree[i];
+                if (!node.IsHole && node.Polygon is { Count: >= 3 })
+                    collected.Add((node.Polygon, false));
+            }
+            return collected;
+        }
+
+        void Walk(PolyPath64 parent)
+        {
+            for (int i = 0; i < parent.Count; i++)
+            {
+                var child = parent[i];
+                if (child.Polygon is { Count: >= 3 })
+                    collected.Add((child.Polygon, child.IsHole));
+                if (child.Count > 0)
+                    Walk(child);
+            }
+        }
+
+        Walk(tree);
+        return collected;
+    }
+
+    private static IReadOnlyList<CutPolyline> FilterOutEnclosedContours(IReadOnlyList<CutPolyline> sourceContours)
+    {
+        int count = sourceContours.Count;
+        var paths = new Path64?[count];
+        var absAreas = new double[count];
+        var bounds = new Rect64[count];
+        var isClosed = new bool[count];
+
+        for (int i = 0; i < count; i++)
+        {
+            var c = sourceContours[i];
+            var basePts = c.HasBezierCurve
+                ? PotraceVectorizer.FlattenBezierLoopToPolyline(c.BezierStart, c.BezierSegments!, flatnessMm: 0.02)
+                : c.Points;
+            if (basePts == null || basePts.Count < 3)
+                continue;
+
+            var p64 = new Path64(basePts.Count);
+            foreach (var pt in basePts)
+                p64.Add(new Point64((long)Math.Round(pt.X * ClipperScale), (long)Math.Round(pt.Y * ClipperScale)));
+
+            double signedArea = Clipper.Area(p64);
+            if (signedArea < 0)
+                p64.Reverse();
+
+            paths[i] = p64;
+            absAreas[i] = Math.Abs(signedArea);
+            bounds[i] = Clipper.GetBounds(p64);
+            isClosed[i] = c.IsClosed;
+        }
+
+        var kept = new List<CutPolyline>(count);
+        for (int i = 0; i < count; i++)
+        {
+            var pi = paths[i];
+            if (pi == null)
+            {
+                kept.Add(sourceContours[i]);
+                continue;
+            }
+
+            var bi = bounds[i];
+            bool enclosed = false;
+            int sampleCount = Math.Min(16, pi.Count);
+
+            for (int j = 0; j < count; j++)
+            {
+                if (i == j || !isClosed[j] || paths[j] == null)
+                    continue;
+                if (absAreas[j] <= absAreas[i] + 1.0)
+                    continue;
+
+                var bj = bounds[j];
+                if (bj.left > bi.left + 50 || bj.right < bi.right - 50 ||
+                    bj.top > bi.top + 50 || bj.bottom < bi.bottom - 50)
+                    continue;
+
+                var pj = paths[j]!;
+                bool anyOutside = false;
+                bool anyInside = false;
+                for (int s = 0; s < sampleCount; s++)
+                {
+                    var pt = pi[(int)((long)s * pi.Count / sampleCount)];
+                    var pip = Clipper.PointInPolygon(pt, pj);
+                    if (pip == PointInPolygonResult.IsOutside)
+                    {
+                        anyOutside = true;
+                        break;
+                    }
+                    if (pip == PointInPolygonResult.IsInside)
+                        anyInside = true;
+                }
+
+                if (!anyOutside && anyInside)
+                {
+                    enclosed = true;
+                    break;
+                }
+            }
+
+            if (!enclosed)
+                kept.Add(sourceContours[i]);
+        }
+
+        return kept.Count > 0 ? kept : sourceContours;
     }
 }
